@@ -37,8 +37,8 @@ export function handshakeStep(noise, session, data, socket) {
 	return noise.isHandshakeFinished(session)
 }
 
-export function sendControl(noise, session, socket, control) {
-	sendProtected(noise, session, socket, Buffer.from(JSON.stringify(control)))
+export function sendControl(noise, session, socket, control, done) {
+	sendProtected(noise, session, socket, Buffer.from(JSON.stringify(control)), done)
 }
 
 export function readControl(noise, session, data) {

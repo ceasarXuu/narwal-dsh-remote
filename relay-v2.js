@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { PAIR_ID, RelayPairingStore } from './relay-pairing-store.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
+import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError } from './refresh-read.js'
 
 const TOKEN = /^[0-9a-f]{64}$/
 const HANDSHAKE_TIMEOUT_MS = 8_000
@@ -22,7 +23,7 @@ export async function loadRelayV2(bridge) {
 	}
 }
 
-class RelayV2 {
+export class RelayV2 {
 	constructor(bridge, noise) {
 		this.bridge = bridge
 		this.noise = noise
@@ -31,6 +32,7 @@ class RelayV2 {
 		this.highest = new Map()
 		this.dialers = new Map()
 		this.candidates = new Set()
+		this.refreshReader = new RefreshReader(bridge)
 		this.generation = 0
 		this.creating = 0
 		this.closed = false
@@ -69,6 +71,9 @@ class RelayV2 {
 		let offered = 0
 		let timer
 		let handshakeFinished = false
+		// 只读候选：reading 期间禁止转 activate；refreshed 之后永久失去 activate 资格。
+		let refreshing = false
+		let refreshed = false
 		let waiting = transport === 'relay'
 		const offersCompactReplies = waiting
 		const arm = (ms) => {
@@ -118,14 +123,48 @@ class RelayV2 {
 					handshakeFinished = true
 					if (mode === 'pair') return this.enroll(record, noise.remotePublicKey(session), session, socket)
 					offered = ++this.generation
-					sendControl(noise, session, socket, { type: 'offer', ...(offersCompactReplies ? { compactReplies: true } : {}) })
+					// 只对已认证直连 session 候选公布：手机无需向旧桥试探未知帧。
+					sendControl(noise, session, socket, {
+						type: 'offer',
+						...(offersCompactReplies ? { compactReplies: true } : {}),
+						...(refreshCapability(mode, transport) ? { capabilities: { refreshRead: true } } : {}),
+					})
 					return
 				}
 				const current = this.pairings.paired(id)
 				if (!current || current.phoneKey !== record.phoneKey || !offered || offered <= (this.highest.get(id) ?? 0) ||
 					data.length > 4112) throw new Error('Invalid activation')
-				const activation = readControl(noise, session, data)
-				if (activation?.type !== 'activate') throw new Error('Invalid activation')
+				const control = readControl(noise, session, data)
+				if (control?.type === REFRESH_READ_TYPE) {
+					// 单请求原子占位：读取中或已读过都拒绝再读，也拒绝转 activate。
+					if (refreshing || refreshed || !refreshCapability(mode, transport)) {
+						throw new Error('Invalid refresh read')
+					}
+					refreshing = true
+					const stillPaired = () => {
+						const latest = this.pairings.paired(id)
+						return Boolean(latest && latest.phoneKey === record.phoneKey)
+					}
+					const reply = value => {
+						// 版本/状态不支持时回帧说明原因，而不是静默断开；发送失败也要回收候选。
+						try {
+							if (socket.readyState !== 1) return
+							sendControl(noise, session, socket, value, () => {
+								try { socket.close(1000) } catch { socket.terminate() }
+							})
+						} catch { try { socket.terminate() } catch { /* already gone */ } }
+					}
+					void this.refreshReader.read({ day: control.day, stillPaired, isOpen: () => socket.readyState === 1 })
+						.then(reply, error => reply(refreshError(error)))
+						.catch(() => {})
+						.finally(() => { refreshing = false; refreshed = true })
+					return
+				}
+				// 只读候选一旦受理就永久失去 activate 资格：读取中或已读过的 activate 直接踢线，
+				// 既不 attach 也不 setActive，避免半开连接与歧义。
+				if (refreshing || refreshed) throw new Error('Invalid activation')
+				if (control?.type !== 'activate') throw new Error('Invalid activation')
+				const activation = control
 				const compactReplies = offersCompactReplies && activation.compactReplies === true
 				const previous = this.active.get(id)
 				adapter = new RelaySecureSocket(socket, noise, session, transport, () => this.active.get(id) === adapter, compactReplies)
