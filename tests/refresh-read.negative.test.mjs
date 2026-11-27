@@ -119,7 +119,7 @@ test('a slow read cannot exceed the existing candidate bound and never attaches 
 		store: { dir }, log: { info() {}, warn() {} }, config: {}, stopping: false,
 		deps: { WS: WebSocket, WebSocketServer }, v2wss, push: null,
 		attachmentUploads: { revoke() {} },
-		// 永不 resolve 的读取：只能由既有候选超时回收，绝不能回 0 或留下半开连接。
+		// 永不 resolve 的读取：只能由读取窗口回收，绝不能回 0、回 ok:true 或留下半开连接。
 		todayTokenUsage: { read: () => new Promise(() => {}) },
 		rejectUpgrade(socket) { socket.destroy() },
 		async attach() { calls.attach++ },
@@ -158,8 +158,12 @@ test('a slow read cannot exceed the existing candidate bound and never attaches 
 	socket.send(Buffer.from(noise.encrypt(session, Buffer.from(JSON.stringify({ type: 'refreshRead',
 		day: { start: todayStart, end: new Date(new Date(todayStart).setDate(new Date(todayStart).getDate() + 1)).getTime() } })).toString('base64')), 'base64'), { binary: true })
 	const closed = await new Promise(done => { socket.once('close', code => done(code)); setTimeout(() => done('still-open'), 14_000) })
-	assert.notEqual(closed, 'still-open', 'candidate must be reclaimed by the existing bound')
+	assert.notEqual(closed, 'still-open', 'candidate must be reclaimed by the read window')
 	// 绝不因为「读不到」而伪造 refreshUsage ok:true 或 0
 	assert.equal(frames.some(frame => frame.type === 'refreshUsage' && frame.ok === true), false)
+	// 读不完也必须回一帧白名单错误，而不是静默断线：手机据此区分桥超时与网络故障。
+	const failure = frames.find(frame => frame.type === 'refreshUsage' && frame.ok === false)
+	assert.ok(failure, 'a read that never finishes must still be answered with an error frame')
+	assert.equal(failure.error.code, 'narwal/refresh-timeout')
 	assert.equal(calls.attach, 0)
 })

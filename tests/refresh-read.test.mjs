@@ -91,6 +91,8 @@ test('reply never fabricates a zero when the read is missing or invalid', () => 
 	assert.equal(refreshError(Object.assign(new Error('x'), { code: 'gateway/bad-request' })).error.code, 'gateway/bad-request')
 	assert.equal(refreshError(new Error('boom')).error.code, 'narwal/token-usage-unavailable')
 	assert.equal(refreshError(Object.assign(new Error('x'), { code: 'narwal/refresh-unsupported' })).error.code, 'narwal/refresh-unsupported')
+	// 读取超时必须有独立的白名单码：与「用量不可用」区分，否则手机侧只能看到断线。
+	assert.equal(refreshError(Object.assign(new Error('x'), { code: 'narwal/refresh-timeout' })).error.code, 'narwal/refresh-timeout')
 	// 未知错误码不能被原样透传成可被手机当业务含义的东西
 	assert.equal(refreshError(Object.assign(new Error('x'), { code: 'narwal/internal' })).error.code, 'narwal/token-usage-unavailable')
 })
@@ -105,7 +107,7 @@ test('error replies never leak internal messages, paths or identifiers', () => {
 		'x'.repeat(4096),
 	]
 	for (const sentinel of sentinels) {
-		for (const code of ['gateway/bad-request', 'narwal/token-usage-unavailable', 'narwal/refresh-unsupported', 'narwal/internal', undefined]) {
+		for (const code of ['gateway/bad-request', 'narwal/token-usage-unavailable', 'narwal/refresh-unsupported', 'narwal/refresh-timeout', 'narwal/internal', undefined]) {
 			const reply = refreshError(Object.assign(new Error(sentinel), code ? { code } : {}))
 			const text = JSON.stringify(reply)
 			assert.equal(text.includes(sentinel), false, `sentinel leaked for ${String(code)}`)
@@ -113,7 +115,7 @@ test('error replies never leak internal messages, paths or identifiers', () => {
 			assert.ok(reply.error.message.length <= 72)
 			assert.equal(typeof reply.error.message, 'string')
 			// 非白名单 code 一律归一到固定 fallback，不透传原码
-			if (!['gateway/bad-request', 'narwal/token-usage-unavailable', 'narwal/refresh-unsupported'].includes(code)) {
+			if (!['gateway/bad-request', 'narwal/token-usage-unavailable', 'narwal/refresh-unsupported', 'narwal/refresh-timeout'].includes(code)) {
 				assert.equal(reply.error.code, 'narwal/token-usage-unavailable')
 			}
 		}
@@ -173,6 +175,15 @@ function withTimeout(promise, ms, label) {
 		promise.then(value => { clearTimeout(timer); resolvePromise(value) },
 			error => { clearTimeout(timer); rejectPromise(error) })
 	})
+}
+
+/** 客户端先收到 close 是正常的：服务端的 close 处理在同一次事件循环里稍后才跑到。 */
+async function settled(read, label) {
+	for (let attempt = 0; attempt < 100; attempt++) {
+		if (await read()) return
+		await new Promise(done => setTimeout(done, 20))
+	}
+	assert.fail(`timeout: ${label}`)
 }
 
 async function harness(t, { read } = {}) {
@@ -376,6 +387,43 @@ test('revocation during the read is answered as unsupported and leaks no value',
 	assert.equal(reply.error.code, 'narwal/refresh-unsupported')
 	assert.equal(JSON.stringify(reply).includes('123'), false)
 	await c.closed
+})
+
+test('a slow read gets its own read window instead of the handshake deadline', { skip: !hasNoise, timeout: 30_000 }, async t => {
+	// 读取比握手慢（要扫全部会话日志）。旧实现把 8s 握手定时器一直挂在 socket 上：
+	// 这里 9s 的读取会被 terminate，连帧都不发，手机侧只能看到断线。
+	const env = await harness(t, { read: async () => { await new Promise(done => setTimeout(done, 9_000)); return { totalTokens: 4321 } } })
+	const c = await candidate(t, env)
+	const start = new Date(new Date().setHours(0, 0, 0, 0)).getTime()
+	c.send({ type: REFRESH_READ_TYPE, day: { start, end: new Date(new Date(start).setDate(new Date(start).getDate() + 1)).getTime() } })
+	const reply = await withTimeout(c.next(), 12_000, 'refreshUsage reply for a slow but successful read')
+	assert.equal(reply.type, REFRESH_REPLY_TYPE)
+	assert.equal(reply.ok, true)
+	assert.deepEqual(reply.value, { totalTokens: 4321 })
+	await c.closed
+	assert.equal(env.calls.attach, 0, 'a slow read never activates')
+	await settled(() => env.relay.candidates.size === 0, 'a slow read candidate is reclaimed')
+})
+
+test('a read that outlives its read window is answered with a timeout frame, never silently terminated', { skip: !hasNoise, timeout: 30_000 }, async t => {
+	const env = await harness(t, { read: () => new Promise(() => {}) })
+	const c = await candidate(t, env)
+	const start = new Date(new Date().setHours(0, 0, 0, 0)).getTime()
+	c.send({ type: REFRESH_READ_TYPE, day: { start, end: new Date(new Date(start).setDate(new Date(start).getDate() + 1)).getTime() } })
+	// 超时必须回一帧白名单错误码：只有断线会让手机侧把「桥超时」误判成「网络故障」。
+	const reply = await withTimeout(c.next(), 14_000, 'refreshUsage reply for a read that never finishes')
+	assert.equal(reply.type, REFRESH_REPLY_TYPE)
+	assert.equal(reply.ok, false)
+	assert.equal(reply.error.code, 'narwal/refresh-timeout')
+	assert.equal(typeof reply.error.message, 'string')
+	assert.equal(JSON.stringify(reply).includes('totalTokens'), false)
+	await c.closed
+	assert.equal(env.calls.attach, 0, 'a timed-out read never activates')
+	await settled(() => env.relay.candidates.size === 0, 'a timed-out candidate is reclaimed')
+	// 回答超时同样要保住既有语义：这一条候选已被消费，同一配对的新候选照常可读/可 activate。
+	const second = await candidate(t, env)
+	assert.equal(second.offer.capabilities?.refreshRead, true, 'a timeout does not poison later candidates')
+	second.socket.terminate()
 })
 
 test('foreground connection stays really readable before, during and after candidate read', { skip: !hasNoise, timeout: 20_000 }, async t => {

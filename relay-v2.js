@@ -5,10 +5,26 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { PAIR_ID, RelayPairingStore } from './relay-pairing-store.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
-import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError } from './refresh-read.js'
+import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refreshTimeout } from './refresh-read.js'
 
 const TOKEN = /^[0-9a-f]{64}$/
 const HANDSHAKE_TIMEOUT_MS = 8_000
+/**
+ * 只读读取的独立窗口（受理 `refreshRead` 后替换掉握手表）。
+ *
+ * 8s 是**握手**期限：读取要扫全部会话日志，实测会比握手慢一个数量级，绝不能继续挂在
+ * 握手表上（否则 socket 被静默 terminate，连帧都不发，手机只看到断线，把「桥读取超时」
+ * 误判成网络故障）。读取一旦受理就换成这个窗口，到点**先回一帧** `narwal/refresh-timeout`
+ * 再关 socket。
+ *
+ * 取值上下界（两端都是硬约束）：
+ * - 必须 > `HANDSHAKE_TIMEOUT_MS`：否则「慢过握手的读取」仍然拿不到结果；
+ * - 必须 < 手机侧单次唤醒预算 `REFRESH_BUDGET_MS = 12_000`
+ *   （`apps/mobile/src/lib/companion-refresh-glue.ios.ts`），且留出握手与回程余量，
+ *   否则手机先按自己的预算放弃，这一帧就没有意义。
+ * 因此取 10s：比握手宽 2s，比手机预算早 2s。
+ */
+const REFRESH_READ_TIMEOUT_MS = 10_000
 const MAX_CANDIDATES = 32
 
 export async function loadRelayV2(bridge) {
@@ -76,9 +92,9 @@ export class RelayV2 {
 		let refreshed = false
 		let waiting = transport === 'relay'
 		const offersCompactReplies = waiting
-		const arm = (ms) => {
+		const arm = (ms, expire = () => socket.terminate()) => {
 			clearTimeout(timer)
-			timer = setTimeout(() => socket.terminate(), ms).unref()
+			timer = setTimeout(expire, ms).unref()
 		}
 		const begin = () => {
 			session = noise.createSession({
@@ -145,15 +161,23 @@ export class RelayV2 {
 						const latest = this.pairings.paired(id)
 						return Boolean(latest && latest.phoneKey === record.phoneKey)
 					}
+					let replied = false
 					const reply = value => {
+						// 单发单收：超时帧与迟到的读取结果之间只允许一帧。
+						if (replied) return
+						replied = true
 						// 版本/状态不支持时回帧说明原因，而不是静默断开；发送失败也要回收候选。
 						try {
+							clearTimeout(timer)
 							if (socket.readyState !== 1) return
 							sendControl(noise, session, socket, value, () => {
 								try { socket.close(1000) } catch { socket.terminate() }
 							})
 						} catch { try { socket.terminate() } catch { /* already gone */ } }
 					}
+					// 受理读取即脱离握手期限：读取比握手慢得多，继续挂在握手表上会静默断线。
+					// 换成与读取等长的独立窗口，且到点**先回帧再断**，让手机能区分桥超时与网络故障。
+					arm(REFRESH_READ_TIMEOUT_MS, () => reply(refreshError(refreshTimeout())))
 					void this.refreshReader.read({ day: control.day, stillPaired, isOpen: () => socket.readyState === 1 })
 						.then(reply, error => reply(refreshError(error)))
 						.catch(() => {})

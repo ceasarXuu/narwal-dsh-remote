@@ -18,11 +18,15 @@ export const REFRESH_REPLY_TYPE = 'refreshUsage'
 /**
  * 已公布的错误码白名单 + 每条码对应的固定短消息。
  * 绝不把内部 error.message 透传给手机：那可能带路径/内部标识且长度无界。
+ *
+ * `narwal/refresh-timeout` 是读取超时的独立语义：桥超时必须由**一帧错误**表达，
+ * 而不是静默断线——否则手机侧只能看到断线，会把「桥读取超时」误判成网络故障。
  */
 const ERROR_MESSAGES = new Map([
 	['gateway/bad-request', 'Expected today\'s local calendar day'],
 	['narwal/token-usage-unavailable', 'Daily token usage is unavailable'],
 	['narwal/refresh-unsupported', 'Refresh read is not available'],
+	['narwal/refresh-timeout', 'Refresh read timed out'],
 ])
 const FALLBACK_CODE = 'narwal/token-usage-unavailable'
 const MAX_REPLY_TEXT = 72
@@ -40,6 +44,7 @@ export function refreshCapability(mode, transport) {
 const badRequest = () => Object.assign(new Error('Expected today\'s local calendar day'), { code: 'gateway/bad-request' })
 const unavailable = () => Object.assign(new Error('Daily token usage is unavailable'), { code: 'narwal/token-usage-unavailable' })
 export const unsupported = () => Object.assign(new Error('Refresh read is not available'), { code: 'narwal/refresh-unsupported' })
+export const refreshTimeout = () => Object.assign(new Error('Refresh read timed out'), { code: 'narwal/refresh-timeout' })
 
 function localDay(now) {
 	const start = new Date(now)
