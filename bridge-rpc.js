@@ -3,7 +3,7 @@ import { invokeArtifactDownload } from './artifact-downloads.js'
 import { readGitHubProjects } from './github-projects.js'
 import { LIVE_ACTIVITY_METHODS } from './live-activities.js'
 import { invokeLocalWeb, LOCAL_WEB_METHODS } from './local-web.js?websocket-preview'
-import { MAID_COMPANION_METHODS, invokeMaidCompanion } from './maid-companion.js?profile'
+import { MAID_COMPANION_METHODS, invokeMaidCompanion, readMaidReadiness } from './maid-companion.js?profile'
 import { readSessionSummaries } from './session-summaries.js'
 import { sessionControlFilter } from './session-control-filter.js'
 import { projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
@@ -18,7 +18,7 @@ function streamLog(event, details) {
 }
 
 export function handleDeviceFrame(bridge, device, text) {
-	if (device.disposed) return
+	if (bridge.stopping || device.disposed) return
 	let request
 	try {
 		request = device.transport ? text : JSON.parse(text)
@@ -112,14 +112,14 @@ export function handleDeviceFrame(bridge, device, text) {
 		})
 		return
 	}
-	if (ns === 'narwal' && ['getMaid', 'installMaid', 'enableMaid'].includes(method)) {
+	if (ns === 'narwal' && method === 'getMaid') {
 		if (!device.transport || !device.peer) {
 			sendResult({ id, ok: true, value: { kind: 'unavailable' } })
 			return
 		}
-		const installer = bridge.deps.maidInstaller
-		const task = method === 'getMaid' ? installer.availability(args.refresh === true) : installer.start(method === 'enableMaid')
-		void task.then(value => sendResult({ id, ok: true, value })).catch(() => {
+		const task = readMaidReadiness(bridge.ctx.get('maidConversation'))
+		void bridge.trackMaidRequest(task).then(value => sendResult({ id, ok: true, value })).catch(error => {
+			bridge.ctx.logger('narwal-server').warn('Maid conversation unavailable: %s', error?.message)
 			sendResult({ id, ok: true, value: { kind: 'failed' } })
 		})
 		return
@@ -129,7 +129,8 @@ export function handleDeviceFrame(bridge, device, text) {
 			sendResult({ id, ok: false, error: { code: 'narwal/maid-unavailable', message: '当前连接不支持 Maid。' } })
 			return
 		}
-		void Promise.resolve().then(() => invokeMaidCompanion(bridge.ctx.get('maidConversation'), method, args)).then(value => {
+		const task = invokeMaidCompanion(bridge.ctx.get('maidConversation'), method, args)
+		void bridge.trackMaidRequest(task).then(value => {
 			sendResult({ id, ok: true, value })
 		}).catch(error => {
 			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/maid-')

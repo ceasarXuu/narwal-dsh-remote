@@ -23,7 +23,7 @@ You’ll need DeepSeek Harness (DSH) on your desktop and the Narwal iOS app. Kee
 2. On the desktop, open **Settings → Narwal** and create a pairing token.
 3. Scan the pairing QR code or paste the pairing link into Narwal on your iPhone. To disconnect a device and invalidate its saved link, revoke its token in DSH.
 
-Version 0.6.0 introduces automatic bridge updates. Install it once from DSH's plugin settings to enable future updates. Narwal checks the stable npm release by default and restores a working bridge if the new version cannot start. Pairings are kept in the desktop's Narwal data directory.
+Version 0.6.5 adds a version panel that checks for updates and guides the rest. Narwal shows the running version, keeps showing it even when the check cannot reach the network, and asks its published compatibility table for the newest verified version. When the table has no candidate, the panel says you are up to date; it never falls back to the npm `latest` tag. A candidate that only changes runtime files is offered as an in-place switch that starts the new bridge before dropping the old one and rolls back if it will not start. A candidate that changes the entry point, the client, or the updater needs a whole-package update, and the panel only tells you which version to install from DSH plugin settings. After DSH installs a package, restart DSH; when only the DSH interface is stale, refresh that interface instead. Automatic checks are on by default and can be paused in the panel or locked with the plugin's `autoUpdate` config. The plugin never installs anything on its own: automatic installation is left for a later release. Pairings are kept in the desktop's Narwal data directory.
 
 ## Connect over Tailscale
 
@@ -55,6 +55,6 @@ cd /path/to/narwal-dsh-remote
 NARWAL_NOISE_DIR=/path/to/Narwal/packages/relay-crypto/dist/node npm run pack -- /tmp/narwal-relay-private
 ```
 
-Install the archive in your DSH profile. The private archive bundles the native addon and bridge runtime for local distribution. The destination can load the addon directly from the installed package without setting `NARWAL_NOISE_DIR` or checking out Narwal.
+Install the archive in your DSH profile. The private archive bundles the native addon and bridge runtime for local distribution. The destination loads the addon directly from the installed package without setting `NARWAL_NOISE_DIR` or checking out Narwal. A private archive refuses to start if the addon cannot load. For other installs, use `relayV2.requireNative: true` to require encrypted transport; an explicitly set `NARWAL_NOISE_DIR` or `relayV2.noiseDirectory` also makes loading mandatory.
 
 [Privacy policy](https://ceasarxuu.github.io/xuyutech-legal-docs/Products/Narwal/en/privacy.html) · [Terms of service](https://ceasarxuu.github.io/xuyutech-legal-docs/Products/Narwal/en/terms.html) · [MIT license](https://github.com/ceasarXuu/narwal-dsh-remote/blob/main/LICENSE)

@@ -23,7 +23,7 @@
 2. 在桌面端打开「设置 → Narwal」，创建配对令牌。
 3. 在 iPhone 的 Narwal App 中扫描二维码或粘贴配对链接。若要断开设备并让已保存的配对链接失效，在 DSH 中撤销对应令牌。
 
-从 `0.6.0` 起，Narwal 默认自动更新桥接运行时。旧版需在 DSH 的插件设置中安装一次带有新引导壳的版本。更新通过固定的 npm 发布渠道获取。新版启动失败时恢复到可用版本，配对信息继续保存在桌面端的 Narwal 数据目录。
+从 `0.6.5` 起，面板里直接显示版本，并负责「检查与引导」。断网或发布渠道不可用时版本块仍然常驻，只是提示检查失败、动作禁用。Narwal 先查自己的兼容表，只取表里确认兼容的最新版：表有效但没有候选时就是「已是最新」，绝不回退到 npm 的 `latest`。候选分两种——只改运行时文件时提供就地热切换，新桥必须先真正监听成功才丢掉旧桥，起不来就回滚并如实报告；改了入口、客户端或更新器时需要整包更新，面板只告诉你去 DSH 插件管理中安装哪个版本，插件自己不安装。DSH 装完整包后提示重启 DSH；只是前端 shell 没换则提示刷新界面。自动检查默认开启，可以在面板里关掉，也可以用插件的 `autoUpdate` 配置锁定；它只控制自动**检查**，不会自动安装任何版本，自动安装留待后续版本。配对信息继续保存在桌面端的 Narwal 数据目录。
 
 ## 通过 Tailscale 连接
 
@@ -55,6 +55,6 @@ cd /path/to/narwal-dsh-remote
 NARWAL_NOISE_DIR=/path/to/Narwal/packages/relay-crypto/dist/node npm run pack -- /tmp/narwal-relay-private
 ```
 
-将生成的压缩包装入 DSH profile。私有包自带原生扩展和桥接运行时，通过本地压缩包分发。目标主机可以直接加载包内扩展，无需设置 `NARWAL_NOISE_DIR` 或检出 Narwal 源码。
+将生成的压缩包装入 DSH profile。私有包自带原生扩展和桥接运行时，通过本地压缩包分发。目标主机直接加载包内扩展，无需设置 `NARWAL_NOISE_DIR` 或检出 Narwal 源码。如果原生扩展无法加载，私有包会拒绝启动。其他安装可用 `relayV2.requireNative: true` 强制要求加密传输；显式指定 `NARWAL_NOISE_DIR` 或 `relayV2.noiseDirectory` 也会要求加载成功。
 
 [隐私政策](https://ceasarxuu.github.io/xuyutech-legal-docs/Products/Narwal/zh/privacy.html) · [服务条款](https://ceasarxuu.github.io/xuyutech-legal-docs/Products/Narwal/zh/terms.html) · [MIT 许可](LICENSE)

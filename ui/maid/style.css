@@ -1,0 +1,89 @@
+.maid-native-opening, .maid-native-sheet, .maid-native-settings, .maid-native-form {
+  min-width: 0;
+  color: var(--dsw-alias-label-primary);
+}
+.maid-native-opening {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: calc(24px + var(--dsh-frame-top-clearance, 0px)) 24px 24px;
+}
+.maid-native-entry { display: inline-flex; align-items: center; position: relative; }
+.maid-native-count { position: absolute; inset-inline-end: -7px; inset-block-start: -7px; }
+.maid-native-sheet {
+  block-size: 100%;
+  overflow: auto;
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  padding: 12px;
+}
+.maid-native-settings, .maid-native-form, .maid-native-dock-body, .maid-native-section {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+.maid-native-settings > p:empty { display: none; }
+.maid-native-dock { padding-block: 4px; }
+.maid-native-dock-body { padding-inline-start: 20px; }
+.maid-native-activity { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: start; }
+.maid-native-activity p { flex: 1 1 220px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.maid-native-heading, .maid-native-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.maid-native-heading { justify-content: space-between; }
+.maid-native-list { display: grid; list-style: none; margin: 0; padding: 0; }
+.maid-native-form p, .maid-native-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.maid-native-note { padding-block: 6px; }
+.maid-native-note blockquote { margin: 4px 0; padding-inline-start: 8px; color: var(--dsw-alias-label-secondary); }
+.maid-native-row {
+  inline-size: 100%;
+  justify-content: flex-start;
+  min-width: 0;
+}
+.maid-native-row > span:not(:first-child):not(:last-child) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.maid-native-row > span:last-child { margin-inline-start: auto; }
+.maid-native-field { display: grid; justify-items: start; gap: 4px; }
+.maid-native-field > textarea { inline-size: 100%; }
+.maid-native-muted, .maid-native-note small { color: var(--dsw-alias-label-tertiary); }
+
+.maid-avatar {
+  box-sizing: border-box;
+  inline-size: var(--maid-avatar-size);
+  block-size: var(--maid-avatar-size);
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+}
+.maid-avatar > img { inline-size: 100%; block-size: 100%; object-fit: cover; }
+[data-chat-flow-kind]:has(> .maid-turn-avatar) {
+  position: relative;
+  /* The native chat scrollport contributes 16px plus the composer clearance. */
+  margin-inline-start: max(0px, calc(28px - var(--dsh-composer-side-clearance, 0px)));
+}
+.maid-turn-avatar {
+  display: flex;
+  position: absolute;
+  inset-inline-start: -36px;
+  inset-block-start: 0;
+  pointer-events: none;
+}
+
+@scope ([data-maid-conversation]) to ([data-conversation-session]) {
+  [data-turn-tail] > [data-clock="end"] {
+    /* The native footer's first button is Copy. The following native button forks the turn. */
+    & > [data-slot="conversation.chat.assistant-actions"],
+    & > button ~ button,
+    & > button[data-unavailable] + span[id],
+    & > span > span:has(> button[aria-haspopup="dialog"]) {
+      display: none;
+    }
+  }
+}

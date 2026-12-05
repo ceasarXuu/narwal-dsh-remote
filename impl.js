@@ -1,17 +1,15 @@
-import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, STATUS_CODES } from 'node:http'
-import { homedir, hostname, userInfo } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { hostname } from 'node:os'
 import { supportsArtifactDownloads } from './artifact-downloads.js'
 import { AttachmentUploads } from './attachment-uploads.js'
 import { configuredTailnetHost, handlePanelRequest } from './bridge-panel.js?websocket-preview'
 import { handleDeviceFrame } from './bridge-rpc.js?attachment-upload'
 import { createGitHubProjectsInstaller } from './github-projects-install.js'
+import { readDesktopAccount } from './desktop-account.js'
+import { createResponseDrain } from './http-teardown.js'
 import { closeAllLocalWeb, closeLocalWebDevice } from './local-web.js?websocket-preview'
-import { createMaidInstaller } from './maid-install.js?profile'
+import { startMaid } from './maid/host/start.js'
 import { notificationTitles, sendLegacyNotice, taskTurnNotices } from './notification-content.js?final-reply'
 import { createPushNotifications, listenForPushRequests } from './push-notifications.js?live-activity'
 import { encodeArtifactReply } from './relay-secure-socket.js'
@@ -22,46 +20,6 @@ import { TrafficUsage } from './traffic-usage.js'
 import { TodayTokenUsage } from './token-usage.js'
 import { openQuestionEvents, watchPendingQuestions } from './user-questions.js?event-result-args'
 const SESSION_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity', 'api-session/error']
-
-/**
- * 桌面端账户信息:macOS 全名 + 系统头像。
- * 头像来自 dscl 的 JPEGPhoto(十六进制),一次性读入并缓存,作为 data URL 下发给手机。
- */
-function readDesktopAccount() {
-	try {
-		let user = ''
-		try {
-			user = userInfo().username || ''
-		} catch { /* fall through */ }
-		if (!user) user = process.env.USER || process.env.LOGNAME || ''
-		let name = ''
-		try {
-			name = String(execFileSync('id', ['-F'], { encoding: 'utf8' })).trim()
-		} catch { /* fall through */ }
-		if (!name) name = user || 'desktop'
-		let avatar = null
-		let avatarVersion
-		try {
-			const hex = String(execFileSync('dscl', ['.', '-read', `/Users/${user}`, 'JPEGPhoto'], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 }))
-			/* dscl 输出形如 "JPEGPhoto:" 后跟按空格分组的十六进制,需先剔除标签行与空白 */
-			const raw = hex
-				.split('\n')
-				.filter((line) => !line.includes(':'))
-				.join('')
-				.replace(/[^0-9a-fA-F]/g, '')
-			if (raw.length > 256) {
-				const buf = Buffer.from(raw, 'hex')
-				if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8) {
-					avatar = `data:image/jpeg;base64,${buf.toString('base64')}`
-					avatarVersion = createHash('sha256').update(buf).digest('hex')
-				}
-			}
-		} catch { /* no avatar configured */ }
-		return { name, user, avatar, avatarVersion }
-	} catch {
-		return { name: 'desktop', user: '', avatar: null }
-	}
-}
 
 class NarwalBridge {
 	constructor(ctx, config, deps) {
@@ -79,6 +37,7 @@ class NarwalBridge {
 		this.todayTokenUsage = new TodayTokenUsage(ctx)
 		this.attachmentUploads = new AttachmentUploads(this)
 		this.devices = new Map()
+		this.maidRequests = new Set()
 		this.stopping = false
 		this.fanoutOffs = []
 		this.watchPendingQuestions = watchPendingQuestions(ctx.typertGateway, sessionId => {
@@ -147,8 +106,22 @@ class NarwalBridge {
 	}
 
 	async start() {
+		/* 登记在写的响应：卸载时要等它们发完（见 closeServer / http-teardown.js）。 */
+		this.responses = createResponseDrain()
 		this.server = createServer((req, res) => {
-			void handlePanelRequest(this, req, res)
+			this.responses.track(req, res)
+			/*
+			 * 绝不留下未处理的 rejection：`handlePanelRequest` 是 async，而这里是
+			 * 同步回调。抛出去会变成 unhandledRejection——有全局 handler 时请求悬挂，
+			 * 没有时进程直接退出。面板端点自己会收敛并回错误，这里只兜住最后一道。
+			 */
+			void handlePanelRequest(this, req, res).catch((error) => {
+				this.log.warn('panel request failed: %s', error?.stack ?? error?.message ?? String(error))
+				try {
+					if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' }).end()
+					else if (!res.writableEnded) res.destroy?.()
+				} catch { /* socket already gone */ }
+			})
 		})
 		this.server.on('error', (err) => this.log.warn('bridge http error: %s', err?.message))
 
@@ -186,20 +159,35 @@ class NarwalBridge {
 		 * 挂在 ctx.effect 上会逐次累积，这里不再注册。 */
 	}
 
+	/**
+	 * 关掉 HTTP 服务。顺序不能颠倒（见 http-teardown.js）：停止接受新连接 → 只收
+	 * 空闲的 → 等在写的响应收尾 → 才砍掉剩余连接。自更新路径下 `/plugin-update`
+	 * 的 202 正是在这个瞬间发出去的，提前 `closeAllConnections()` 会让面板只看到网络错误。
+	 */
+	closeServer() {
+		if (!this.server) return Promise.resolve()
+		const server = this.server
+		return new Promise((resolve) => {
+			server.close(() => resolve())
+			server.closeIdleConnections?.()
+			void this.responses.drain().then(() => server.closeAllConnections?.())
+		})
+	}
+
+	trackMaidRequest(task) {
+		this.maidRequests.add(task)
+		const settled = () => this.maidRequests.delete(task)
+		void task.then(settled, settled)
+		return task
+	}
+
 	disposeAll() {
 		if (this.stopping) return this.stopTask
 		this.stopping = true
 		closeAllLocalWeb(this)
 		this.watchPendingQuestions(false)
 		this.push?.close()
-		this.stopTask = new Promise((resolve) => {
-			if (!this.server) {
-				resolve()
-				return
-			}
-			this.server.close(() => resolve())
-			this.server.closeAllConnections()
-		})
+		this.stopTask = this.closeServer()
 		try { this.relay?.dispose?.() } catch { /* nop */ }
 		this.relayV2?.stop()
 		for (const off of this.fanoutOffs) {
@@ -216,7 +204,10 @@ class NarwalBridge {
 		this.traffic.close()
 		this.todayTokenUsage.close()
 		this.log.info('bridge stopped; devices disposed')
-		return this.stopTask = Promise.all([this.stopTask, this.attachmentUploads.close()])
+		return this.stopTask = Promise.allSettled([this.stopTask, this.attachmentUploads.close(), ...this.maidRequests])
+			.then(([server, uploads]) => {
+				for (const result of [server, uploads]) if (result.status === 'rejected') throw result.reason
+			})
 	}
 
 	listenForHostEvents() {
@@ -412,14 +403,8 @@ class NarwalBridge {
 }
 
 async function build(ctx, config, runtime) {
-	let wsMod = null
-	try {
-		wsMod = unwrapWs(runtime?.ws) ?? await runtimeWs()
-	} catch { wsMod = null }
-	if (!wsMod?.WebSocketServer) {
-		ctx.logger('narwal-server').warn('ws module unavailable; bridge disabled this session')
-		return null
-	}
+	const wsMod = runtime.ws
+	if (!wsMod?.WebSocketServer || !wsMod?.WebSocket) throw new Error('ws module unavailable; bridge not started')
 	const store = new TokenStore(process.env.NARWAL_PROFILE_HOME || process.env.DSH_HOME, config?.tokens)
 	try {
 		ctx.logger('narwal-server').info('token store: %s (%d tokens)', store.file, store.memory.length)
@@ -435,11 +420,11 @@ async function build(ctx, config, runtime) {
 		stream: (request) => gateway?.stream?.(request),
 		openQuestionEvents: (device) => openQuestionEvents(gateway, questionRpc, device),
 		githubProjectsInstaller: createGitHubProjectsInstaller(() => ctx.get('pluginManager')), store,
-		maidInstaller: createMaidInstaller({ getManager: () => ctx.get('pluginManager'), getConversation: () => ctx.get('maidConversation'), directory: store.dir, log: ctx.logger('narwal-server') }),
 	})
-	runtime?.registerStop?.(() => bridge.disposeAll())
+	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
+	bridge.updates = runtime.updates ?? null
 	try {
-		bridge.relayV2 = await loadRelayV2(bridge)
+		bridge.relayV2 = await loadRelayV2(bridge, runtime.bundledNoiseDirectory, runtime.requireNative)
 		await bridge.start()
 		for (const record of bridge.relayV2?.pairings.list() ?? []) {
 			if (record.phoneKey) bridge.relayV2.startDialer(record)
@@ -455,37 +440,32 @@ async function build(ctx, config, runtime) {
 }
 
 export async function start(ctx, config, runtime) {
-	const bridge = await build(ctx, config, runtime)
-	if (!bridge) throw new Error('ws module unavailable; bridge not started')
-	return {
-		stop() {
-			return bridge.disposeAll()
+	let bridge, closeMaidAdmission, stopTask
+	const maid = ctx.plugin({
+		name: 'narwal-maid-release',
+		async apply(inner) {
+			closeMaidAdmission = await startMaid(inner, runtime.maid, runtime.version, runtime.updates?.snapshot)
 		},
-	}
-}
-/** ws 是 CJS：直接导入 index.js 时命名导出挂在 default 上。 */
-function unwrapWs(mod) {
-	return mod?.WebSocketServer ? mod : mod?.default ?? mod
-}
-
-async function runtimeWs() {
-	const dependency = unwrapWs(await import('ws').catch(() => null))
-	if (dependency?.WebSocketServer) return dependency
-	/* 软链安装时 impl.js 的真实路径在仓库里，裸 import('ws') 解析不到 DSH 的依赖 */
-	for (const base of [process.env.DSH_HOME, join(homedir(), '.dsh')]) {
-		if (!base) continue
+	})
+	const stop = () => stopTask ??= (async () => {
 		try {
-			const mod = unwrapWs(await import(pathToFileURL(join(base, 'profiles', 'node_modules', 'ws', 'index.js')).href))
-			if (mod?.WebSocketServer) return mod
-		} catch { /* try next */ }
-	}
-	try {
-		const argv1 = process.argv[1] ?? ''
-		const cutAt = argv1.indexOf('/node_modules/')
-		if (cutAt > 0) {
-			const root = argv1.slice(0, cutAt)
-			return unwrapWs(await import(`file://${root}/node_modules/ws/index.js`))
+			closeMaidAdmission?.()
+			// The socket loses admission immediately, but accepted RPCs still need Maid's services.
+			await bridge?.disposeAll()
+		} finally {
+			await maid.dispose()
+			// Cordis can already be disposing the child during parent teardown.
+			await maid.await().catch(() => {})
 		}
-	} catch { /* not reachable */ }
-	return null
+	})()
+	runtime.registerStop?.(stop)
+	try {
+		await maid.await()
+		if (!ctx.get('maidConversation')) throw new Error('Maid companion not ready')
+		bridge = await build(ctx, config, runtime)
+		return { stop }
+	} catch (error) {
+		try { await stop() } catch { /* retain startup error */ }
+		throw error
+	}
 }

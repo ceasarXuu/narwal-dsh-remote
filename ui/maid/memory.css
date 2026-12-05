@@ -1,0 +1,63 @@
+.maid-memory {
+  box-sizing: border-box;
+  gap: 12px;
+  padding: 12px;
+}
+.maid-memory-toolbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.maid-memory-search { display: flex; position: relative; min-inline-size: 0; margin: 0; }
+.maid-memory-query { flex: 1; min-inline-size: 0; padding-inline-end: 40px; }
+.maid-memory-search-submit {
+  position: absolute;
+  inset-inline-end: 2px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  border-radius: 6px;
+  inline-size: 32px;
+  min-inline-size: 0;
+}
+.maid-memory-create { min-block-size: 32px; border-radius: 8px; white-space: nowrap; }
+.maid-memory-progress {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--dsw-alias-border-l4);
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-1);
+}
+.maid-memory-projects { padding: 4px 4px 4px 12px; }
+.maid-memory-projects > li { min-inline-size: 0; }
+.maid-memory-project-empty { overflow-wrap: anywhere; padding: 6px 8px 6px 24px; }
+.maid-memory-project-title { overflow: hidden; text-overflow: ellipsis; }
+.maid-memory > p { margin: 0; overflow-wrap: anywhere; }
+.maid-memory-record {
+  display: grid;
+  gap: 6px;
+  min-inline-size: 0;
+  padding-block: 10px;
+  border-block-end: 1px solid var(--dsw-alias-border-l4);
+  overflow-wrap: anywhere;
+}
+.maid-memory-record:first-child { padding-block-start: 1px; }
+.maid-memory-record:last-child { border-block-end: 0; }
+.maid-memory-record-heading { display: flex; align-items: baseline; gap: 8px; min-inline-size: 0; }
+.maid-memory-record-heading h3 { margin: 0; font-size: var(--dsh-content-font-size, 14px); }
+.maid-memory-scope { min-inline-size: 0; max-inline-size: 42%; flex-shrink: 0; }
+.maid-memory-scope > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.maid-memory-record p, .maid-memory-record blockquote { margin: 0; white-space: pre-wrap; }
+.maid-memory-record blockquote {
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--dsw-alias-border-l4);
+  color: var(--dsw-alias-label-secondary);
+}
+.maid-memory-record-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.maid-memory-record-footer small {
+  flex: 1 1 150px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: var(--dsh-content-font-size-secondary, 12px);
+}
+.maid-memory-record-actions { display: flex; flex-wrap: wrap; margin-inline-start: auto; }

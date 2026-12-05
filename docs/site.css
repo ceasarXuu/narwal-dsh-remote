@@ -45,6 +45,10 @@ footer { background: var(--surface); padding-block: 32px; }
 .footer-links > div { display: flex; gap: .65rem 1.2rem; flex-wrap: wrap; }
 .legal { max-width: 72ch; padding-block: clamp(52px, 8vw, 110px); min-height: 68vh; }
 .legal h1 { margin-bottom: 1.4rem; }
+.legal-date { margin-bottom: .8rem; font-size: .88rem; }
+.legal p + p { margin-top: .85rem; }
+.legal ul { padding-inline-start: 1.3rem; }
+.legal li + li { margin-top: .65rem; }
 .legal section { margin-top: 1.9rem; }
 .legal a, .setup a { color: var(--accent); }
 @media (max-width: 810px) {

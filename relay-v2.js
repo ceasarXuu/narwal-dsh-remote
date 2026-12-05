@@ -1,6 +1,6 @@
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { PAIR_ID, RelayPairingStore } from './relay-pairing-store.js'
@@ -9,6 +9,26 @@ import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refr
 
 const TOKEN = /^[0-9a-f]{64}$/
 const HANDSHAKE_TIMEOUT_MS = 8_000
+
+/**
+ * 产品内置的公网 Relay 入口。
+ *
+ * 桌面插件随产品发布，内测用户不需要配置任何环境变量就能用上加密中继：
+ * 面板里填入一次性邀请码，即以这个 origin 兑换凭据。仍是匿名边界（PD4）：
+ * 这里只是公开的 origin，不含任何 token/resume/邀请。
+ */
+export const DEFAULT_RELAY_URL = 'https://astropath.work'
+
+/**
+ * 生效的 Relay origin。优先级：显式环境变量 > 桌面配置 > 产品内置默认。
+ *
+ * 只有 origin 会离开本函数；凭据（host/phone 的 token 与 resume）始终留在
+ * 配对记录里，由 `publicPairing` 决定对外可见的脱敏字段。
+ */
+export function configuredRelayUrl(bridge) {
+	return process.env.NARWAL_RELAY_URL || bridge?.config?.relayV2?.url || DEFAULT_RELAY_URL
+}
+
 /**
  * 只读读取的独立窗口（受理 `refreshRead` 后替换掉握手表）。
  *
@@ -27,13 +47,24 @@ const HANDSHAKE_TIMEOUT_MS = 8_000
 const REFRESH_READ_TIMEOUT_MS = 10_000
 const MAX_CANDIDATES = 32
 
-export async function loadRelayV2(bridge) {
+export async function loadRelayV2(bridge, bundledDirectory, requireNative = false) {
+	const config = bridge.config?.relayV2
+	const envPath = process.env.NARWAL_NOISE_DIR
+	const configPath = config?.noiseDirectory
+	// Presence, not truthiness: an explicitly empty path is a configuration error, not
+	// "unconfigured". Environment wins over the desktop config when both are set.
+	const explicit = envPath !== undefined || configPath !== undefined
+	const configured = (envPath ?? configPath)?.trim()
 	try {
-		const configured = process.env.NARWAL_NOISE_DIR || bridge.config?.relayV2?.noiseDirectory
-		const directory = configured ? resolve(configured) : fileURLToPath(new URL('./vendor/relay-crypto', import.meta.url))
+		if (explicit && !configured) throw new Error('Narwal Noise runtime path is empty')
+		const directory = configured ? resolve(configured) : bundledDirectory
+		if (!directory) throw new Error('No bundled Noise runtime directory')
 		const { loadNodeNoise } = await import(pathToFileURL(join(directory, 'node.mjs')).href)
 		return new RelayV2(bridge, await loadNodeNoise())
-	} catch {
+	} catch (cause) {
+		if (requireNative || explicit || config?.requireNative === true) {
+			throw new Error('Encrypted transport requires a working Narwal Noise runtime', { cause })
+		}
 		bridge.log.info('v2 pairing requires the Narwal Noise runtime')
 		return null
 	}
@@ -58,9 +89,15 @@ export class RelayV2 {
 		if (this.bridge.store.list().length + this.pairings.list().length + this.creating >= MAX_PAIRINGS) return null
 		this.creating++
 		try {
-			const url = process.env.NARWAL_RELAY_URL || this.bridge.config?.relayV2?.url
-			const invite = process.env.NARWAL_RELAY_INVITE
-			const relayConfig = suppliedRelay === undefined && url && invite ? { url, invite } : suppliedRelay
+			// 调用方显式传入 relay（含只给 `{ invite }`）时以调用方为准；
+			// 未传入时只接受环境变量里的一次性邀请码；两者都没有就是纯直连配对。
+			const relayConfig = suppliedRelay === undefined
+				? (process.env.NARWAL_RELAY_INVITE
+					? { url: configuredRelayUrl(this.bridge), invite: process.env.NARWAL_RELAY_INVITE }
+					: null)
+				: suppliedRelay == null
+					? null
+					: { ...suppliedRelay, url: suppliedRelay.url ? suppliedRelay.url : configuredRelayUrl(this.bridge) }
 			const relay = relayConfig == null ? null : await redeem(relayConfig)
 			if (this.closed || this.bridge.stopping) throw new Error('Relay bridge is stopping')
 			return this.pairings.create(label, relay)

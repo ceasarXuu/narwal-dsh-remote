@@ -1,0 +1,47 @@
+.maid-settings {
+  box-sizing: border-box;
+  gap: 0;
+  padding: 0 12px;
+}
+
+.maid-settings-section {
+  display: grid;
+  gap: 10px;
+  min-inline-size: 0;
+  padding: 12px 0;
+}
+
+.maid-settings-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-inline-size: 0;
+}
+
+.maid-settings-copy {
+  display: grid;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.maid-settings-copy h3,
+.maid-settings-copy p,
+.maid-settings-hint {
+  min-inline-size: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.maid-settings-copy h3 {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.maid-settings-copy p,
+.maid-settings-hint {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 18px;
+}

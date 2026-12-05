@@ -5,6 +5,7 @@ import { networkInterfaces } from 'node:os'
 import { grantLocalWeb, localWebStatus, revokeLocalWeb } from './local-web.js?websocket-preview'
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { PAIR_ID, publicPairing } from './relay-pairing-store.js'
+import { configuredRelayUrl } from './relay-v2.js'
 import { MAX_WORKSPACE_EXPANSION_BYTES, publishWorkspaceExpansion } from './workspace-expansion.js'
 
 const MAX_PAIRING_HOSTS = 3
@@ -136,6 +137,97 @@ function readBody(req, limit = Infinity) {
 	})
 }
 
+/**
+ * 面板自更新端点。
+ *
+ * - 只接受本机回环 + 合法 Host/Origin（`localPanel`），不接受配对令牌；
+ * - GET 读状态；POST 只收 `{action:'set-auto'|'check'|'apply'}` 的小 JSON；
+ * - 一律 `no-store`。`apply` 只在**运行时热切换**真正受理时回 202 并异步执行
+ *   （切换会停掉当前桥，绝不能等它跑完再回响应，否则响应会随旧桥一起消失）。
+ *   需要整包更新的候选回 409 + `manual`，由面板引导用户去 DSH 插件管理里安装。
+ *
+ * **202 必须先于启动**：热切换会停掉当前桥，响应还没 flush 就 `activate`，客户端
+ * 只会看到一个被截断的请求。所以受理之后先把响应写完，再放行控制器里的启动闸门。
+ */
+async function pluginUpdateRequest(bridge, req, res, corsHeaders) {
+	const noStore = { ...corsHeaders, 'cache-control': 'no-store' }
+	const updates = bridge.updates
+	if (!updates) return res.writeHead(503, noStore).end()
+	if (req.method === 'GET') return replyJson(res, noStore, updates.snapshot())
+	if (req.method !== 'POST') return res.writeHead(405, noStore).end()
+	if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return res.writeHead(415, noStore).end()
+	let body
+	try {
+		body = JSON.parse(await readBody(req, 1024))
+	} catch (error) {
+		return res.writeHead(error instanceof RangeError ? 413 : 400, noStore).end()
+	}
+	if (bridge.stopping || res.destroyed) return
+	if (body?.action === 'set-auto') {
+		const result = updates.setAuto(body.enabled)
+		if (!result.ok) {
+			const status = result.error === 'locked-by-config' ? 409 : result.error === 'state-unwritable' ? 503 : 400
+			return replyJson(res, noStore, { ok: false, error: result.error }, status)
+		}
+		return replyJson(res, noStore, { ok: true, state: updates.snapshot() })
+	}
+	if (body?.action === 'check') {
+		/* 面板上的按钮是显式意图，跳过节流。 */
+		await updates.check(true)
+		if (res.destroyed) return
+		return replyJson(res, noStore, updates.snapshot())
+	}
+	if (body?.action === 'apply') {
+		/*
+		 * 控制器把两个并列的出口交回来：`start`（响应真的写完了）与 `abort`（写不出去）。
+		 * 只有 202 真的 finish 之后才放行 `start`，客户端因此一定先拿到 202；
+		 * 连接中途断开时走 `abort`，事务收敛成一次明确的「没开始」，绝不换运行时——
+		 * 换了也只会把客户端那条请求截断，用户看不到任何结果。
+		 */
+		let start
+		let abort
+		const accepted = await updates.requestApply({
+			beforeStart: (release, abandon) => { start = release; abort = abandon },
+		})
+		/*
+		 * 202 只在「热切换真的受理并落盘」时给出。写失败、没候选、已有切换正在解析候选、
+		 * 「已落盘只等重启」，以及需要整包更新的候选（插件不安装），都必须让面板看到
+		 * 失败：回 202 加一次状态刷新，用户会以为更新已在跑，重启后却什么都没有。
+		 */
+		const status = accepted.ok ? 202 : accepted.error === 'state-unwritable' ? 503 : 409
+		const payload = { ...accepted, state: updates.snapshot() }
+		delete payload.start
+		if (!accepted.ok) {
+			/* 只有受理成功才有闸门要放行；失败路径一个事务都没建起来。 */
+			if (!res.destroyed) replyJson(res, noStore, payload, status)
+			return
+		}
+		if (res.destroyed) {
+			/* 请求方已经走了：事务不能悬着，但也绝不能启动。 */
+			abort?.('the request socket was already gone')
+			return
+		}
+		/* `end()` 的回调在响应数据交给内核之后触发：这时 202 已经在 wire 上了。 */
+		res.writeHead(status, { ...noStore, 'content-type': 'application/json; charset=utf-8' })
+		res.end(JSON.stringify(payload), () => {
+			/*
+			 * 回调触发不等于客户端收到了：socket 可能在写之前/之中断掉。这里再核一次
+			 * 响应是否真的 finish（`res.writableFinished`）且连接还在，否则放弃启动。
+			 */
+			if (!res.writableFinished || res.destroyed) {
+				abort?.('the 202 response did not reach the client')
+				return
+			}
+			start?.()
+		})
+		res.once('close', () => {
+			if (!res.writableFinished) abort?.('the client closed the connection before the 202 was written')
+		})
+		return
+	}
+	return res.writeHead(400, noStore).end()
+}
+
 function loadToqr(bridge) {
 	bridge.toqrp ||= import('./vendor/toqr.mjs').catch(async () => {
 		const argv1 = process.argv[1] ?? ''
@@ -255,6 +347,27 @@ export async function handlePanelRequest(bridge, req, res) {
 		catch { if (!res.headersSent) res.writeHead(500).end() }
 		return
 	}
+	if (url.pathname === '/plugin-update') {
+		/* 只走本机回环 + 合法 Host/Origin；配对令牌一律不参与（它属于手机侧凭据）。 */
+		if (!localPanel) return res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end()
+		/*
+		 * 这条分流在通用 try/catch **之前**，所以必须自带兜底：`updates.check()` /
+		 * `requestApply()` 会真的碰网络与磁盘，任何没被控制器收敛的异常都会变成
+		 * 未处理的 rejection（`impl.js` 是 `void handlePanelRequest(...)`）。
+		 */
+		try {
+			await pluginUpdateRequest(bridge, req, res, corsHeaders)
+		} catch (error) {
+			bridge.log.warn('plugin update request failed: %s', error?.message ?? String(error))
+			/* 头已发出时只能截断，交给客户端按失败处理；否则给一个明确的 503。 */
+			if (!res.headersSent) {
+				replyJson(res, { ...corsHeaders, 'cache-control': 'no-store' }, { ok: false, error: 'update-endpoint-failed' }, 503)
+			} else if (!res.writableEnded) {
+				res.destroy?.()
+			}
+		}
+		return
+	}
 	const allowed = req.method === 'GET' ? ['/qr.svg', '/stats', '/tokens', '/relay-status'] : req.method === 'POST' ? ['/tokens', '/devices', '/reload'] : []
 	if (!allowed.includes(url.pathname)) {
 		res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
@@ -356,7 +469,9 @@ export async function handlePanelRequest(bridge, req, res) {
 		if (url.pathname === '/tokens') {
 			if (req.method === 'GET') {
 				replyJson(res, corsHeaders, {
-					pairHost: pairHosts(bridge)[0],
+				pairHost: pairHosts(bridge)[0],
+				/* 面板展示的默认中继 origin；只表示入口，绝不代表已兑换的凭据。 */
+				relayUrl: configuredRelayUrl(bridge),
 				tokens: [...bridge.store.list().map(panelToken), ...(v2?.pairings.list().map(record => ({
 					...publicPairing(record), ...(localWebPanel && record.phoneKey ? { localWeb: localWebStatus(bridge, record.id) } : {}),
 				})) ?? [])],

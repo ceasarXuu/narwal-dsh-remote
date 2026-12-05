@@ -1,6 +1,6 @@
 {
   "name": "narwal-dsh-remote",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "Narwal Server connects the iOS client to DeepSeek Harness over Wi-Fi or an end-to-end encrypted relay.",
   "type": "module",
   "license": "MIT",
@@ -18,11 +18,13 @@
     "ios"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.3 <0.3.0-0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0",
     "node": "^24.22.3 || >=26.13.1"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.18.4",
+    "@modelcontextprotocol/client": "2.2.0",
+    "chrome-devtools-mcp": "1.13.0",
     "ws": "8.23.0"
   },
   "publishConfig": {
@@ -31,7 +33,8 @@
     "provenance": false
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.2-rc.3 <0.3.0-0"
+    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.2-rc.3 <0.3.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-deepseek-auth": {
@@ -49,6 +52,8 @@
     "impl.js",
     "bridge-panel.js",
     "bridge-rpc.js",
+    "http-teardown.js",
+    "desktop-account.js",
     "artifact-downloads.js",
     "attachment-uploads.js",
     "local-web.js",
@@ -61,12 +66,34 @@
     "api-balances.js",
     "github-projects.js",
     "github-projects-install.js",
-    "maid-install.js",
     "maid-companion.js",
+    "maid/host/avatar.js",
+    "maid/host/chrome.js",
+    "maid/host/companion.js",
+    "maid/host/memory.js",
+    "maid/host/preferences.js",
+    "maid/host/profile.js",
+    "maid/host/project-evidence.js",
+    "maid/host/project-progress.js",
+    "maid/host/project-summary.js",
+    "maid/host/routes.js",
+    "maid/host/runtime.js",
+    "maid/host/schedules.js",
+    "maid/host/start.js",
+    "maid/host/store.js",
+    "maid/host/tools.js",
     "notification-content.js",
     "push-notifications.js",
     "live-activities.js",
     "runtime-updates.js",
+    "bootstrap-runtime.js",
+    "update-state.js",
+    "plugin-updates.js",
+    "update-policy.js",
+    "plugin-compat.js",
+    "update-scheduler.js",
+    "update-transaction.js",
+    "update-gate.js",
     "traffic-usage.js",
     "token-usage.js",
     "session-summaries.js",
@@ -88,45 +115,78 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": []
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ],
+      "external": ["@deepseek-ai/dsh-client-ui-primitives"]
     }
   },
   "narwalRuntime": {
-    "format": 1,
+    "format": 3,
     "files": [
       "impl.js",
-      "bridge-panel.js",
-      "bridge-rpc.js",
+      "api-balances.js",
       "artifact-downloads.js",
       "attachment-uploads.js",
-      "local-web.js",
-      "local-web-socket.js",
-      "api-balances.js",
-      "github-projects.js",
+      "bridge-panel.js",
+      "bridge-rpc.js",
+      "desktop-account.js",
       "github-projects-install.js",
-      "maid-install.js",
+      "github-projects.js",
+      "http-teardown.js",
+      "live-activities.js",
+      "local-web-socket.js",
+      "local-web.js",
       "maid-companion.js",
+      "maid/host/avatar.js",
+      "maid/host/chrome.js",
+      "maid/host/companion.js",
+      "maid/host/memory.js",
+      "maid/host/preferences.js",
+      "maid/host/profile.js",
+      "maid/host/project-evidence.js",
+      "maid/host/project-progress.js",
+      "maid/host/project-summary.js",
+      "maid/host/routes.js",
+      "maid/host/runtime.js",
+      "maid/host/schedules.js",
+      "maid/host/start.js",
+      "maid/host/store.js",
+      "maid/host/tools.js",
       "notification-content.js",
       "push-notifications.js",
-      "live-activities.js",
-      "token-store.js",
-      "relay-v2.js",
       "refresh-read.js",
       "relay-pairing-store.js",
       "relay-secure-socket.js",
-      "traffic-usage.js",
-      "token-usage.js",
-      "session-summaries.js",
+      "relay-v2.js",
       "session-control-filter.js",
+      "session-summaries.js",
       "session-transcript.js",
-      "workspace-expansion.js",
+      "token-store.js",
+      "token-usage.js",
+      "traffic-usage.js",
       "user-questions.js",
-      "vendor/toqr.mjs"
+      "vendor/toqr.mjs",
+      "workspace-expansion.js"
     ]
   },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "eslint": "10.16.0"
+  },
   "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "dev": "node scripts/build-client.mjs --watch",
     "check": "node scripts/check-client.mjs",
-    "pack": "node scripts/pack.mjs"
+    "pack": "node scripts/pack.mjs",
+    "test": "node --test tests/"
   },
   "private": true
 }

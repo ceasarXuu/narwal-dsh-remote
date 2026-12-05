@@ -1,20 +1,40 @@
 import { mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import * as ws from 'ws'
 
+import { bootRuntime } from './bootstrap-runtime.js'
+import { createPluginUpdates } from './plugin-updates.js'
 import { createRuntimeUpdates } from './runtime-updates.js'
+import { createUpdateScheduler } from './update-scheduler.js'
 
 const IMPL = fileURLToPath(new URL('./impl.js', import.meta.url))
 const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
 const STATUS_DIR = join(process.env.NARWAL_PROFILE_HOME || process.env.DSH_HOME || join(homedir(), '.dsh'), 'narwal-server')
-const FIRST_CHECK_DELAY = 30_000
-const UPDATE_INTERVAL = 6 * 60 * 60_000
+const UPDATE_DIR = join(STATUS_DIR, 'runtime')
+const require = createRequire(import.meta.url)
+
+function maidDependencies() {
+	const chromeManifest = require.resolve('chrome-devtools-mcp/package.json')
+	const chromeCli = join(dirname(chromeManifest), require(chromeManifest).bin['chrome-devtools-mcp'])
+	return { defineTool, Client, StdioClientTransport, chromeCli }
+}
 
 export const Config = z.object({
 	port: z.union([z.number(), z.string()]).default(48317).disabled().volatile(),
+	/* 显式布尔即锁定面板：undefined 表示交给面板持久值，默认开。只影响自动**检查**。 */
+	autoUpdate: z.boolean().volatile().description('Check for Narwal updates automatically. It never installs anything; a set value overrides the settings panel.'),
+	relayV2: z.object({
+		requireNative: z.boolean().description('Fail startup if encrypted transport is unavailable.'),
+		noiseDirectory: z.string().description('Path to the Narwal Noise Node runtime.'),
+	}),
 })
 
 function writeStatus(status) {
@@ -24,7 +44,15 @@ function writeStatus(status) {
 	} catch { /* diagnostics must not stop the bridge */ }
 }
 
-export function apply(ctx, config) {
+/**
+ * 启动这份运行时。
+ *
+ * 这是 cordis 插件入口，**必须是 async 并且真的 await 首启**：cordis 在 `apply()`
+ * resolve 之后才把插件 fiber 标成 active，DSH 把那样的一次安装当成成功。若这里
+ * `void enqueue(...)` 把启动失败吞掉，fiber 照样 active，桥却没在监听——用户既没有
+ * 新版本也没有旧版本。
+ */
+export async function apply(ctx, config) {
 	const log = (msg, error) => {
 		const line = `[narwal] ${msg}${error ? `: ${error.stack ?? error}` : ''}`
 		try { process.stderr.write(`${line}\n`) } catch { /* unavailable */ }
@@ -32,17 +60,21 @@ export function apply(ctx, config) {
 	}
 	const bundled = { version: manifest.version, entry: IMPL }
 	const development = manifest.private === true
-	const updates = development ? null : createRuntimeUpdates(join(STATUS_DIR, 'runtime'), bundled.version)
-	const ws = import('ws').catch(() => undefined)
+	const updates = development ? null : createRuntimeUpdates(UPDATE_DIR, bundled.version)
+	const maid = maidDependencies()
+	const bundledNoiseDirectory = fileURLToPath(new URL('./vendor/relay-crypto', import.meta.url))
+	// The packer lists the addon only in the private native archive (not in development).
+	const requireNative = manifest.files?.includes('vendor/relay-crypto/narwal_noise.node') === true
 	let updateStatus = 'idle'
 	let stopped = false
 	let current
 	let queue = Promise.resolve()
 	let watching
 	let debounce
-	let updateTimer
 	let rejectedVersion
 	let previousRelease
+	/** 自更新控制器：状态、兼容表与运行时热切换都在它里面。 */
+	let updatesController
 	const configuredPort = () => {
 		const port = typeof config?.port?.get === 'function' ? config.port.get() : config?.port
 		return Number(port) || 48317
@@ -62,6 +94,15 @@ export function apply(ctx, config) {
 		})
 		return queue
 	}
+	/** 需要把失败传回调用方（更新事务）时用：排队但**不吞**错误。 */
+	const enqueueStrict = (action) => {
+		const task = queue.then(() => {
+			if (stopped) throw new Error('Narwal bridge is stopping')
+			return action()
+		})
+		queue = task.catch(() => {})
+		return task
+	}
 	const prepare = async (release, reload = false) => {
 		const url = pathToFileURL(release.entry)
 		if (reload) url.searchParams.set('revision', randomUUID())
@@ -70,12 +111,12 @@ export function apply(ctx, config) {
 		return { ...release, start: module.start }
 	}
 	const start = async (release, port = configuredPort()) => {
-		const transport = await ws
 		if (stopped) return
 		let dispose
 		try {
 			const handle = await release.start(ctx, { ...config, port }, {
-				ws: transport,
+				ws, maid, bundledNoiseDirectory, requireNative, version: release.version,
+				updates: updatesController,
 				registerStop(stop) { dispose = stop },
 			})
 			if (typeof handle?.stop !== 'function') throw new Error('Narwal runtime did not return a stop function')
@@ -86,6 +127,10 @@ export function apply(ctx, config) {
 			throw error
 		}
 	}
+	/**
+	 * 热切换运行时。新监听与关键能力就绪才算成功（`start` 里 await 了 listen）；
+	 * 失败时恢复旧运行时并改回原端口。
+	 */
 	const switchRuntime = async (next) => {
 		if (stopped) return
 		const previous = current
@@ -99,32 +144,130 @@ export function apply(ctx, config) {
 		}
 	}
 
-	void enqueue(async () => {
+	updatesController = createPluginUpdates({
+		config,
+		directory: UPDATE_DIR,
+		bundledVersion: bundled.version,
+		/* 真实运行版本按当下读：启动对账不能信状态文件里那份可能撒谎的记录。 */
+		currentVersion: () => current?.version ?? bundled.version,
+		log,
+		runtimeUpdates: updates,
+		/* overlay 成功与否以「新桥真正监听且返回停止句柄」为准，绝不看 HTTP 探测。 */
+		activate: async (release) => {
+			/* 先记下可回退的发行版：失败时 switchRuntime 与 restore 都用得上。 */
+			previousRelease = current
+			const fallback = current
+			try {
+				await enqueueStrict(async () => {
+					await switchRuntime(await prepare(release, true))
+					if (!current || current.version !== release.version) throw new Error('Narwal runtime did not become active')
+					rejectedVersion = undefined
+					updates?.remember(current, fallback)
+					updateStatus = 'updated'
+					report()
+				})
+			} catch (error) {
+				/* 这一版启动失败：记成已拒绝，别在下次检查时再试同一个。 */
+				rejectedVersion = release.version
+				updateStatus = 'rolled-back'
+				try { updates?.remember(current, fallback, rejectedVersion) } catch { /* 缓存写入不影响回滚 */ }
+				report()
+				throw error
+			}
+		},
+		/* 失败恢复：`switchRuntime` 已经在原地切回旧运行时与原端口，这里只补记状态。 */
+		restore: async () => {
+			const fallback = previousRelease
+			if (!fallback) return
+			if (current && current.version === fallback.version && current.port === fallback.port) {
+				updateStatus = 'rolled-back'
+				report()
+				return
+			}
+			await enqueueStrict(async () => {
+				await switchRuntime(await prepare(fallback, true))
+				updateStatus = 'rolled-back'
+				report()
+			})
+		},
+		onState: (state) => {
+			updateStatus = state.status
+			report()
+			/*
+			 * 排程只看**生效**值：`state.autoUpdate` 是持久原始值（面板可能写下 false），
+			 * 而显式 Cordis 配置优先级更高。控制器在 `onState` 里已经把生效值算好
+			 * （`autoUpdateEffective`），这里绝不能退回读原始持久值——那会让
+			 * 「持久 false + 配置 true」的启动永远排不上检查，也会让配置打开后
+			 * 取消掉本该存在的定时器。
+			 */
+			scheduler?.onState({ autoUpdate: state.autoUpdateEffective })
+		},
+	})
+	/* 排程器在控制器之后建：它读控制器的快照决定该不该排。 */
+	const scheduler = createUpdateScheduler({ controller: updatesController, log, isStopped: () => stopped })
+
+	/*
+	 * 首启必须 await。
+	 *
+	 * `apply` 是 cordis 插件入口：它 resolve 之后 cordis 才把 fiber 标成 active。
+	 * 如果这里 `void enqueue(...)` 提前返回，桥没监听、缓存运行时全挂、连本地 bundle
+	 * 都起不来，DSH 却已经认为这次更新成功——用户既没有新版本也没有旧版本。
+	 * 所以用不吞错的 `enqueueStrict` 并把它 await 出去，让关键失败传播给宿主。
+	 */
+	await enqueueStrict(async () => {
 		const cached = updates?.installed() ?? { releases: [] }
 		rejectedVersion = cached.rejected
-		let rolledBack = false
-		for (const [index, release] of cached.releases.entries()) {
-			try {
-				await switchRuntime(await prepare(release))
-				previousRelease = cached.releases[index + 1]
-				break
-			} catch (error) {
-				if (stopped) return
-				if (!rolledBack) rejectedVersion = release.version
-				rolledBack = true
-				log(`cached runtime ${release.version} failed`, error)
-			}
+		const booted = await bootRuntime({
+			releases: cached.releases,
+			prepare,
+			switchRuntime,
+			bundled,
+			development,
+			hasCurrent: () => Boolean(current),
+			isStopped: () => stopped,
+			log,
+		})
+		if (booted.stopped) return
+		if (booted.rejected) rejectedVersion = booted.rejected
+		previousRelease = booted.previous
+		if (booted.rolledBack) {
+			updateStatus = 'rolled-back'
+			updates?.remember(current, previousRelease, rejectedVersion)
 		}
-		if (!current && !stopped) await switchRuntime(await prepare(bundled, development))
-		if (!stopped) {
-			if (rolledBack && current) {
-				updateStatus = 'rolled-back'
-				updates?.remember(current, previousRelease, rejectedVersion)
-			}
-			report()
-		}
+		/*
+		 * 启动对账之前先**发布已发生的回退事实**：缓存里的新版起不来、已经回到旧版时，
+		 * `update.json` 里还留着上一次成功写下的 `updated / stagedVersion`。对账只比对
+		 * 磁盘与运行版本，回退之后两者相等，于是它会把那条早已过时的「已更新」原样
+		 * 保留下来，面板继续宣称一个根本没在跑的版本。`reportBoot()` 把已知事实写进去，
+		 * 对账随后才对得上。
+		 *
+		 * `dropped` 是另一种回退事实：`installed()` 的预过滤把整条 overlay 滤掉了，
+		 * `bootRuntime` 从头到尾没见过它，所以它自己的 `rejected` 是空的。少了这一项，
+		 * 同一份 `updated / 0.6.6` 在缓存版本被篡改后会被继续当真。
+		 */
+		updatesController.reportBoot({
+			rejected: booted.rejected, dropped: cached.dropped, rolledBack: booted.rolledBack,
+		})
+		/* 启动对账：上次没做完的事务在这里收敛成明确状态。 */
+		updatesController.reconcile()
+		report()
+	}).catch(async error => {
+		stopped = true
+		scheduler.disarm()
+		try { await current?.stop() } catch (stopError) { log('failed runtime could not stop', stopError) }
+		// A failed start must not leave the last successful status.json behind: the
+		// diagnostics would claim a bridge that is not listening.
+		writeStatus({ ok: false, version: current?.version, impl: current?.entry ?? IMPL, update: updateStatus, failedVersion: rejectedVersion })
+		throw error
 	})
+	scheduler.arm()
 	ctx.on('loader/volatile-update', () => {
+		/*
+		 * volatile 变化意味着 Cordis 配置被重新读到：端口可能要换，自动检查的显式值
+		 * 也可能刚被设上或撤掉。两件事都要重新对齐——只重绑端口会让排程停留在
+		 * 变更之前的决定上（配置关掉了却还在定时检查，或配置打开了却一条链都没有）。
+		 */
+		scheduler?.sync()
 		void enqueue(async () => {
 			if (!current || current.port === configuredPort()) return
 			await switchRuntime(current)
@@ -132,44 +275,6 @@ export function apply(ctx, config) {
 		})
 	})
 
-	async function checkForUpdate() {
-		if (!updates || stopped) return
-		try {
-			const next = await updates.stage(current?.version ?? bundled.version, rejectedVersion)
-			if (next) await enqueue(async () => {
-				const previous = current
-				try {
-					await switchRuntime(await prepare(next))
-					if (!stopped) {
-						previousRelease = previous
-						rejectedVersion = undefined
-						updates.remember(next, previous)
-						updateStatus = 'updated'
-						log(`activated runtime ${next.version}`)
-					}
-				} catch (error) {
-					rejectedVersion = next.version
-					updateStatus = current?.version === next.version ? 'cache-write-failed' : 'rolled-back'
-					if (!stopped && current && current.version !== next.version) {
-						try { updates.remember(current, previousRelease, rejectedVersion) }
-						catch (cacheError) { log('cannot save runtime rollback', cacheError) }
-					}
-					log(`runtime ${next.version} update failed`, error)
-				}
-				report()
-			})
-		} catch (error) {
-			updateStatus = 'check-failed'
-			if (!stopped) report()
-			log('runtime update check failed', error)
-		} finally {
-			if (!stopped) updateTimer = setTimeout(checkForUpdate, UPDATE_INTERVAL).unref()
-		}
-	}
-
-	if (updates && config?.autoUpdate !== false) {
-		updateTimer = setTimeout(checkForUpdate, FIRST_CHECK_DELAY).unref()
-	}
 	if (development) {
 		try {
 			watching = watch(dirname(IMPL), (_event, filename) => {
@@ -191,7 +296,7 @@ export function apply(ctx, config) {
 	return async () => {
 		stopped = true
 		clearTimeout(debounce)
-		clearTimeout(updateTimer)
+		scheduler?.disarm()
 		watching?.close()
 		await queue
 		const previous = current
@@ -201,4 +306,5 @@ export function apply(ctx, config) {
 	}
 }
 
-export const inject = ['connection', 'typertGateway']
+export const inject = ['connection', 'typertGateway', 'profileContext', 'webServer', 'agents', 'sessions',
+	'sessionController', 'sessionPersistence', 'sessionQuery', 'tools', 'systemPrompt', 'workspaceRegistry']

@@ -11,6 +11,26 @@ export const MAID_COMPANION_METHODS = new Map([
 ])
 
 const AVATAR_CHUNK_SIZE = 192 * 1024 // Align base64 chunks to three-byte groups.
+const preparing = new WeakMap()
+
+// getMaid only prepares the active generation's existing companion; it never manages bundles.
+export async function readMaidReadiness(companion) {
+	if (typeof companion?.prepare !== 'function') return { kind: 'unavailable' }
+	let pending = preparing.get(companion)
+	if (!pending) {
+		pending = Promise.resolve().then(() => companion.prepare()).finally(() => preparing.delete(companion))
+		preparing.set(companion, pending)
+	}
+	const result = await pending
+	if (typeof result?.sessionId !== 'string' || !result.sessionId || result.sessionId.length > 200) {
+		throw new Error('Maid did not return a valid conversation')
+	}
+	const profile = companion.readProfile?.()
+	return {
+		kind: 'ready', sessionId: result.sessionId,
+		...(profile ? { profile: { name: profile.name, avatarVersion: profile.version } } : {}),
+	}
+}
 
 function maidError(code, message) {
 	return Object.assign(new Error(message), { code })

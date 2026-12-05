@@ -1,0 +1,496 @@
+import { randomUUID } from 'node:crypto'
+import { createSessionMessages, openPreferences } from './preferences.js'
+import { InputError, required } from './store.js'
+
+const CONCURRENCY = 3
+const DELIVERY_RETRIES = 2
+const STANDARD_PRESET = 'standard'
+const now = () => Date.now()
+const sessionId = () => 'session-' + randomUUID()
+const textContent = content => content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+const job = (target, text, mode = 'queue', id = randomUUID()) =>
+  ({ id, target, text, mode, at: now(), delivered: false, error: '' })
+const addEvent = (task, text) => task.history.push({ id: randomUUID(), at: now(), text })
+const addNotice = (task, kind, text) => {
+  task.notices ??= []
+  task.notices.push({ id: randomUUID(), at: now(), text, taskId: task.id, kind })
+}
+
+export function createRuntime(ctx, { store, persona, memory }) {
+  const main = store.read().sessionId
+  const closing = new AbortController()
+  const active = new Map()
+  const callbacks = new Set()
+  const opening = new Map()
+  let driving = false
+  let timer
+  let schedules
+  const preferences = openPreferences(store)
+  const sendSessionMessage = createSessionMessages({ ctx, store, settings: preferences.settings, signal: closing.signal })
+
+  function background(operation, label) {
+    if (closing.signal.aborted) return
+    const pending = Promise.resolve().then(operation).catch(error => ctx.logger?.warn('Maid ' + label + ': ' + error.message))
+    callbacks.add(pending)
+    void pending.finally(() => callbacks.delete(pending))
+  }
+
+  function workspaces() {
+    return ctx.workspaceRegistry.list().map(item => ({ id: item.id, title: item.title || item.path }))
+  }
+
+  function belongs(id) {
+    return id === main || store.read().tasks.some(task => task.sessionId === id)
+  }
+
+  async function workspaceSessions(id, signal) {
+    const workspace = ctx.workspaceRegistry.get(id)
+    if (!workspace) throw new InputError('找不到所选项目。')
+    const members = new Set(workspace.sessionIds)
+    const { items } = await ctx.sessionController.list({}, signal)
+    return items.filter(item => members.has(item.sessionId) && !item.blank).slice(0, 50).map(item => ({
+      id: item.sessionId, title: item.projections?.values.title ?? item.sessionId,
+      status: item.running ? 'running' : item.agentAvailable ? 'idle' : 'inactive',
+    }))
+  }
+
+  function readTask(id, state = store.read()) {
+    const task = state.tasks.find(item => item.id === id)
+    if (!task) throw new InputError('找不到这项任务。')
+    return task
+  }
+
+  async function events(id) {
+    const live = ctx.sessions.get(id)
+    if (live) return live.snapshotEvents()
+    if (!await ctx.sessionPersistence.stat(id)) return []
+    const view = await ctx.sessionQuery.observeSession(id, { signal: closing.signal, projectionMode: 'none' })
+    try { return [...view.events] } finally { view[Symbol.dispose]() }
+  }
+
+  function ensureSession(id) {
+    if (opening.has(id)) return opening.get(id)
+    const operation = openSession(id).finally(() => opening.delete(id))
+    opening.set(id, operation)
+    return operation
+  }
+
+  async function openSession(id) {
+    closing.signal.throwIfAborted()
+    if (ctx.sessions.get(id) || await ctx.sessionPersistence.stat(id)) return
+    const task = store.read().tasks.find(item => item.sessionId === id)
+    if (task?.workspaceId && !workspaces().some(item => item.id === task.workspaceId)) {
+      throw new InputError('任务绑定的工作区已不可用。')
+    }
+    const location = task?.workspaceId ? { workspaceId: task.workspaceId } : { cwd: store.root }
+    const result = await ctx.sessionController.create({
+      sessionId: id, ...location,
+      ...(id === main && ctx.get?.('agentPresets') ? { agentPreset: STANDARD_PRESET } : {}),
+    })
+    if (result.sessionId !== id) throw new Error('DSH 返回了不同的会话 ID。')
+    const session = ctx.sessions.get(id)
+    if (session && id === main) ctx.get?.('sessionTitle')?.rename(session, 'Maid')
+    if (session && !await ctx.sessions.flush(session)) throw new Error('DSH 会话尚未写入磁盘。')
+  }
+
+  async function resolveMainConversation() {
+    await ensureSession(main)
+    const result = await ctx.sessionController.resolveAgent(main)
+    if (result.error) throw result.error
+    const presets = ctx.get?.('agentPresets')
+    if (presets && presets.presetForSession(result.agent.session) !== STANDARD_PRESET) {
+      try {
+        await presets.select(result.agent, STANDARD_PRESET)
+      } catch (error) {
+        // DSH locks the preset after the first turn. Keep the existing session and its history.
+        if (error?.code !== 'agent-preset/locked') throw error
+        return { sessionId: main }
+      }
+      if (!await ctx.sessions.flush(result.agent.session)) throw new Error('Maid 模式尚未写入磁盘。')
+    }
+    return { sessionId: main }
+  }
+
+  async function deliver(input) {
+    try {
+      if (input.target === main) await resolveMainConversation()
+      else await ensureSession(input.target)
+      closing.signal.throwIfAborted()
+      if (input.target !== main && !store.read().tasks.some(task => task.sessionId === input.target && task.status === 'running')) return
+      const result = await ctx.sessionController.prompt({
+        sessionId: input.target, requestId: input.id, mode: input.mode,
+        content: [{ type: 'text', text: input.text }],
+      }, closing.signal)
+      if (!result.accepted) throw new Error('DSH 尚未接收该消息。')
+      if (store.read().tasks.some(task => task.sessionId === input.target && task.status === 'cancelled')) stopSession(input.target)
+      const session = ctx.sessions.get(input.target)
+      if (!session || !await ctx.sessions.flush(session)) throw new Error('DSH 尚未保存该消息。')
+      await store.mutate(state => {
+        const saved = state.inputs.find(item => item.id === input.id)
+        if (saved) Object.assign(saved, { delivered: true, error: '' })
+        if (input.target !== main) state.inputs = state.inputs.filter(item => item.id !== input.id)
+      })
+    } catch (error) {
+      if (closing.signal.aborted) return
+      await store.mutate(state => {
+        const saved = state.inputs.find(item => item.id === input.id)
+        if (!saved) return
+        saved.attempts = (saved.attempts ?? 0) + 1
+        const retry = !(error instanceof InputError) && saved.attempts <= DELIVERY_RETRIES
+        if (retry) saved.retryAt = now() + 1200 * 2 ** (saved.attempts - 1)
+        else saved.error = error.message
+        const task = state.tasks.find(item => item.sessionId === input.target)
+        if (task && task.status === 'running') {
+          task.status = retry ? 'queued' : 'blocked'
+          if (retry) return
+          addEvent(task, '消息待重新投递。' + error.message)
+        }
+      })
+    }
+  }
+
+  function wake() {
+    if (driving || closing.signal.aborted) return
+    driving = true
+    background(async () => {
+      try {
+        const state = store.read()
+        const seen = new Set()
+        const workers = new Set([...active.keys()].filter(id => id !== main))
+        for (const task of state.tasks) {
+          if (task.status === 'running') workers.add(task.sessionId)
+        }
+        for (const input of state.inputs) {
+          if (input.delivered || input.error || seen.has(input.target)) continue
+          seen.add(input.target)
+          if (input.retryAt > now() || active.has(input.target)) continue
+          if (input.target !== main) {
+            if (workers.size >= CONCURRENCY || ctx.agents.get(input.target)?.status === 'running'
+              || !state.tasks.some(task => task.sessionId === input.target && task.status === 'queued')) continue
+            workers.add(input.target)
+          }
+          const run = Promise.resolve().then(async () => {
+            if (input.target !== main) {
+              const status = await store.mutate(state => {
+                const task = state.tasks.find(item => item.sessionId === input.target)
+                if (task?.status !== 'queued') return false
+                task.status = 'running'
+                return true
+              })
+              if (!status) return
+            }
+            await deliver(input)
+          }).catch(error => ctx.logger?.warn('Maid 投递失败：' + error.message)).finally(() => {
+            active.delete(input.target)
+            wake()
+          })
+          active.set(input.target, run)
+        }
+      } finally {
+        driving = false
+      }
+    }, '投递')
+  }
+
+  async function submit({ id, text, mode }) {
+    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new InputError('消息 ID 无效。')
+    text = required(text, '消息', 32000)
+    if (!['queue', 'steer'].includes(mode)) throw new InputError('消息发送方式无效。')
+    await store.mutate(state => {
+      const previous = state.inputs.find(item => item.id === id)
+      if (previous) {
+        if (previous.target !== main || previous.text !== text || previous.mode !== mode) throw new InputError('消息 ID 已使用。')
+        if (previous.error) Object.assign(previous, { error: '', attempts: 0, retryAt: 0 })
+      } else state.inputs.push(job(main, text, mode, id))
+    })
+    wake()
+  }
+
+  async function taskCreate(input, origin) {
+    const title = required(input.title, '任务名称', 120)
+    const goal = required(input.goal, '任务目标', 12000)
+    const workspaceId = input.workspaceId || null
+    if (workspaceId && !workspaces().some(item => item.id === workspaceId)) throw new InputError('找不到所选项目。')
+    const result = await store.mutate(state => {
+      const duplicate = origin && state.tasks.find(item => item.origin === origin && item.title === title && item.goal === goal)
+      if (duplicate) return duplicate
+      const task = { id: randomUUID(), sessionId: sessionId(), title, goal, workspaceId, origin,
+        kind: 'task', status: 'queued', createdAt: now(), history: [], result: '', recoveries: 0 }
+      addEvent(task, '已接手')
+      state.tasks.push(task)
+      state.inputs.push(job(task.sessionId, goal))
+      return task
+    })
+    wake()
+    return result
+  }
+
+  async function watchSession(input, origin) {
+    const workspaceId = required(input.workspaceId, '工作区 ID', 120)
+    const watched = required(input.sessionId, '会话 ID', 120)
+    const workspace = ctx.workspaceRegistry.get(workspaceId)
+    if (!workspace?.sessionIds.includes(watched) || belongs(watched)) {
+      throw new InputError('只能跟进所选工作区里的普通 DSH 会话。')
+    }
+    const title = required(input.title, '跟进名称', 120)
+    const afterSeq = (await events(watched)).at(-1)?.seq ?? -1
+    const task = await store.mutate(state => {
+      const previous = origin && state.tasks.find(item => item.origin === origin && item.watched === watched)
+      if (previous) return previous
+      const row = { id: randomUUID(), kind: 'watch', title, watched, workspaceId, afterSeq, origin,
+        goal: '等待这个 DSH 会话在登记之后的下一轮成功结束，届时通知你。',
+        status: 'waiting', createdAt: now(), history: [], result: '' }
+      addEvent(row, '已开始跟进该会话')
+      state.tasks.push(row)
+      return row
+    })
+    const live = ctx.sessions.get(watched)
+    if (!live || await ctx.sessions.flush(live)) await confirmWatch(watched, await events(watched))
+    return task
+  }
+
+  async function confirmWatch(watched, log) {
+    const matching = store.read().tasks.some(task => task.watched === watched && task.status === 'waiting')
+    if (!matching || !log.some(event => event.type === 'turn/end' && event.data.reason.kind === 'completed')) return
+    await store.mutate(state => {
+      for (const task of state.tasks.filter(item => item.watched === watched && item.status === 'waiting')) {
+        const event = log.find(entry => entry.seq > task.afterSeq && entry.type === 'turn/end'
+          && entry.data.reason.kind === 'completed')
+        if (!event) continue
+        task.status = 'completed'
+        task.result = '跟进的 DSH 会话已成功结束一轮。'
+        addEvent(task, task.result)
+        addNotice(task, 'completed', task.title + '：' + task.result)
+      }
+    })
+  }
+
+  async function taskReply(id, text) {
+    text = required(text, '补充内容', 12000)
+    await store.mutate(state => {
+      const task = readTask(id, state)
+      if (!['blocked', 'waiting'].includes(task.status) || task.kind !== 'task') throw new InputError('当前任务无需接续。')
+      state.inputs = state.inputs.filter(item => item.target !== task.sessionId)
+      state.inputs.push(job(task.sessionId, '原任务目标：' + task.goal + '\n\n补充：' + text))
+      task.status = 'queued'
+      task.recoveries = 0
+      addEvent(task, '你补充了：' + text)
+    })
+    wake()
+  }
+
+  function stopSession(id) {
+    if (ctx.agents.get(id)?.status === 'running') ctx.sessionController.cancel({ sessionId: id })
+  }
+
+  async function taskCancel(id) {
+    const target = await store.mutate(state => {
+      const task = readTask(id, state)
+      if (task.kind === 'schedule') throw new InputError('请从定时安排暂停此任务。')
+      if (['completed', 'cancelled'].includes(task.status)) return undefined
+      task.status = 'cancelled'
+      addEvent(task, '你停止了跟进')
+      state.inputs = state.inputs.filter(item => item.target !== task.sessionId)
+      return task.sessionId
+    })
+    if (target) stopSession(target)
+    wake()
+  }
+
+  async function taskReport(target, kind, text) {
+    text = required(text, '进展', 16000)
+    if (!['progress', 'waiting', 'completed'].includes(kind)) throw new InputError('进展类型无效。')
+    return store.mutate(state => {
+      const task = state.tasks.find(item => item.sessionId === target)
+      if (!task || task.status !== 'running') throw new InputError('这项任务当前没有执行中的轮次。')
+      if (task.history.at(-1)?.text === text && kind === 'progress') return task
+      addEvent(task, text)
+      if (kind === 'waiting') {
+        task.status = 'waiting'
+        state.inputs = state.inputs.filter(item => item.target !== target)
+        addNotice(task, kind, text)
+      }
+      if (kind === 'completed') {
+        task.status = task.kind === 'schedule' ? 'waiting' : 'completed'
+        task.result = text
+        state.inputs = state.inputs.filter(item => item.target !== target)
+        addNotice(task, kind, text)
+      }
+      return task
+    })
+  }
+
+  async function onEvent(session, event) {
+    const target = session.id
+    if (event.type === 'turn/end' && event.data.reason.kind === 'completed'
+      && store.read().tasks.some(task => task.watched === target && task.status === 'waiting')) {
+      if (await ctx.sessions.flush(session)) await confirmWatch(target, [event])
+    }
+    if (target === main || !belongs(target)) return
+    if (event.type === 'user/message' && event.data.source.kind === 'schedule') {
+      await store.mutate(state => {
+        const task = state.tasks.find(item => item.sessionId === target)
+        if (task.kind !== 'schedule' || task.occurrence === event.data.id) return
+        task.occurrence = event.data.id
+        task.status = 'running'
+        addEvent(task, '定时任务已开始')
+      })
+    }
+    if (event.type === 'turn/end') {
+      await store.mutate(state => {
+        const task = state.tasks.find(item => item.sessionId === target)
+        if (task.status !== 'running') return
+        task.status = 'blocked'
+        const text = event.data.reason.kind === 'completed'
+          ? '执行会话已结束，等待确认任务结果。'
+          : '执行会话已中断，可以接着处理。'
+        addEvent(task, text)
+        addNotice(task, 'waiting', text)
+      })
+      wake()
+    }
+  }
+
+  async function memorySource(id) {
+    const entry = await memory.read(id)
+    if (!entry || !entry.source.startsWith(main + '#')) throw new InputError('这条事实没有可打开的对话原文。')
+    const index = Number(entry.source.slice(main.length + 1))
+    const original = (await events(main)).find(event => event.seq === index && event.type === 'user/message'
+      && event.data.source.kind === 'user')
+    if (!original) throw new InputError('原始对话已不可用。')
+    return { text: textContent(original.data.content) }
+  }
+
+  async function notebook(state = store.read()) {
+    const notices = state.tasks.flatMap(task => task.notices ?? []).sort((a, b) => b.at - a.at)
+    return {
+      sessionId: main, tasks: state.tasks.map(({ history, notices, ...task }) => ({
+        ...task, latest: history.at(-1)?.text || '',
+      })).reverse(),
+      notices: notices.slice(0, 30),
+      interruptedInputs: state.inputs.filter(input => input.target === main && input.error),
+      notes: [...state.notes].reverse(), workspaces: workspaces(),
+      schedules: await schedules?.list(state) ?? [], scheduleAvailable: Boolean(schedules?.available()),
+    }
+  }
+
+  async function snapshot(before) {
+    const state = store.read()
+    const delivered = await events(main)
+    const messages = new Map()
+    for (const input of state.inputs.filter(item => item.target === main)) {
+      messages.set(input.id, { id: input.id, role: 'user', text: input.text, at: input.at, error: input.error, mode: input.mode })
+    }
+    for (const event of delivered) {
+      if (event.type === 'user/message' && event.data.source.kind === 'user') {
+        const id = event.data.source.rpcId || event.data.id
+        if (!messages.has(id)) messages.set(id, { id, role: 'user', text: textContent(event.data.content), at: event.time })
+      }
+      if (event.type === 'assistant/message' && event.surfaceOp === 'append') {
+        const text = textContent(event.data.message.content)
+        if (text) messages.set(event.data.message.id, { id: event.data.message.id, role: 'maid', text, at: event.time })
+      }
+    }
+    for (const task of state.tasks) {
+      for (const entry of task.notices ?? []) {
+        messages.set(entry.id, { ...entry, role: 'maid' })
+      }
+    }
+    const sorted = [...messages.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+    const end = before ? sorted.findIndex(row => row.id === before) : sorted.length
+    const index = end < 0 ? sorted.length : end
+    const live = ctx.agents.get(main)
+    const latestTurn = delivered.findLast(event => event.type === 'turn/end' || event.type === 'turn/start')
+    return {
+      ...await notebook(state), messages: sorted.slice(Math.max(0, index - 60), index), earlier: index > 60,
+      running: live?.status === 'running', chatError: latestTurn?.data.reason?.kind === 'error'
+        ? 'Maid 的会话执行失败：' + (latestTurn.data.reason.error?.message || '') : '',
+      pending: state.inputs.filter(item => item.target === main && !item.delivered && !item.error).length,
+    }
+  }
+
+  async function recover() {
+    const interrupted = store.read().tasks.filter(task => task.kind === 'task' && task.status === 'running'
+      && ctx.agents.get(task.sessionId)?.status !== 'running')
+    if (interrupted.length) await store.mutate(state => {
+      for (const { id } of interrupted) {
+        const task = readTask(id, state)
+        if (task.status !== 'running') continue
+        const pending = state.inputs.find(item => item.target === task.sessionId)
+        if (!pending && task.recoveries > 0) {
+          task.status = 'blocked'
+          addEvent(task, '已恢复过一次，请确认下一步。')
+          continue
+        }
+        if (!pending) {
+          task.recoveries++
+          state.inputs.push(job(task.sessionId, '从上一执行记录继续。先检查已经得到的结果，再完成剩余工作。'))
+        }
+        task.status = 'queued'
+      }
+    })
+    wake()
+    const watched = new Set(store.read().tasks.filter(task => task.kind === 'watch' && task.status === 'waiting').map(task => task.watched))
+    for (const id of watched) {
+      try { await confirmWatch(id, await events(id)) }
+      catch (error) { ctx.logger?.warn('Maid 关注事项待恢复：' + error.message) }
+    }
+  }
+
+  return {
+    main, store, persona, memory, memorySource, belongs, workspaces, workspaceSessions, watchSession,
+    settings: preferences.settings, saveSettings: preferences.saveSettings,
+    messageSession: sendSessionMessage,
+    readTask, taskCreate, taskReply, taskCancel, taskReport, ensureSession,
+    setSchedules: service => { schedules = service },
+    get schedules() { return schedules },
+    runEvent(session, event) {
+      if (session.id === main && event.type === 'agent/inbox/spliced' &&
+        event.data.inserted.some(message => message.source.kind === 'user')) {
+        background(async () => {
+          if (!await ctx.sessions.flush(session)) throw new Error('原生收件箱尚未落盘。')
+        }, '保存收件箱')
+      }
+      if (event.type === 'turn/end' || (event.type === 'user/message' && event.data.source.kind === 'schedule')) {
+        background(() => onEvent(session, event), '会话事件')
+      }
+    },
+    recover,
+    snapshot,
+    notebook,
+    async prepareConversation() {
+      if (ctx.workspaceRegistry.archivedSessionIds.includes(main)) {
+        await ctx.workspaceRegistry.unarchiveSession(main)
+      }
+      return resolveMainConversation()
+    },
+    attention() {
+      return { sessionId: main, count: store.read().tasks.filter(task => task.kind === 'task'
+        && ['waiting', 'blocked'].includes(task.status)).length }
+    },
+    submit,
+    note(text, origin) {
+      text = required(text, '笔记', 12000)
+      return store.mutate(state => {
+        const saved = origin && state.notes.find(item => item.origin === origin && item.text === text)
+        if (saved) return saved
+        const note = { id: randomUUID(), text, origin, at: now() }
+        state.notes.push(note)
+        return note
+      })
+    },
+    interrupt() { stopSession(main) },
+    start() {
+      background(recover, '恢复')
+      timer = setInterval(wake, 2000)
+      timer.unref()
+    },
+    async close() {
+      closing.abort()
+      clearInterval(timer)
+      await Promise.allSettled([...active.values(), ...callbacks])
+      await Promise.allSettled(opening.values())
+      await store.settle()
+    },
+  }
+}

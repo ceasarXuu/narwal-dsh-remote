@@ -1,0 +1,59 @@
+.maid-profile {
+  box-sizing: border-box;
+  gap: 0;
+  padding: 0 12px;
+}
+
+.maid-profile-section {
+  display: grid;
+  gap: 8px;
+  min-inline-size: 0;
+  padding: 12px 0;
+}
+
+.maid-profile-section + .maid-profile-section {
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+}
+
+.maid-profile-section h3,
+.maid-profile-section p {
+  min-inline-size: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.maid-profile-section h3,
+.maid-profile-name .maid-native-field > span:first-child {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.maid-profile-heading,
+.maid-profile-avatar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+
+.maid-profile-heading { justify-content: space-between; }
+.maid-profile-editor { min-inline-size: 0; }
+.maid-profile-name .maid-native-field { justify-items: stretch; }
+
+.maid-profile-editor .maid-native-field > span,
+.maid-profile-status {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.maid-profile-editor textarea {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: 96px;
+  max-block-size: 240px;
+  overflow-y: auto;
+}

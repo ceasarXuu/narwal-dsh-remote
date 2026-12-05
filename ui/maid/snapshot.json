@@ -1,0 +1,6 @@
+{
+  "repository": "https://github.com/ceasarXuu/dsh-maid",
+  "baseCommit": "c177da0f37c3c6b4c75db6df869db2617b9843f1",
+  "version": "0.1.23",
+  "notes": "Base commit was 0.1.22. Vendored from the 0.1.23 working tree alongside maid/host. The upstream settings-panel JSX/CSS and API had local standalone update UI changes; the merged panel retains the version and settings but delegates updates to Narwal. The standalone update-view.js and its API helper are not shipped."
+}

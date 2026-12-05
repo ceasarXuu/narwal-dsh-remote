@@ -116,6 +116,17 @@ export class RelayPairingStore {
 	}
 }
 
+/**
+ * 面板可见的配对摘要。
+ *
+ * 匿名边界（PD4）：只对外暴露是否启用中继与到期时间，**绝不**带出
+ * `token`、`resume`、`secret`、`host` 等任何可用凭据。
+ */
 export function publicPairing(record) {
-	return record ? { id: record.id, label: record.label, createdAt: record.createdAt, expiresAt: record.expiresAt, protocol: 2 } : null
+	if (!record) return null
+	return {
+		id: record.id, label: record.label, createdAt: record.createdAt, expiresAt: record.expiresAt, protocol: 2,
+		relayEnabled: Boolean(record.relay?.url),
+		...(record.relay?.expiresAt ? { relayExpiresAt: record.relay.expiresAt } : {}),
+	}
 }
