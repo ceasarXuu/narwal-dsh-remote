@@ -192,7 +192,8 @@ test('access-v1：0700/0600、format 1、水位同事务、revision 串行与防
 	assert.equal((await store.resetAccess(emptyAccessState(), { reason: 'access-corrupt-recovery' })).format, 1)
 	assert.equal(store.verify().format, 1)
 })
-const epochs = op => ({ expectedAccountEpoch: op.expectedAccountEpoch, expectedDesktopEpoch: op.expectedDesktopEpoch, expectedRouteEpoch: op.expectedRouteEpoch })
+const epochs = op => ({ expectedAccountEpoch: op.expectedAccountEpoch, expectedDesktopEpoch: op.expectedDesktopEpoch,
+	expectedRouteEpoch: op.expectedRouteEpoch, expectedEpoch: op.expectedEpoch })
 test('待办操作：主体/请求哈希/幂等回执，晚到提交不得覆盖新授权，拒绝跨 origin 串单', async t => {
 	const { store: plain } = await accessProfile(t)
 	const redeem = (extra = {}) => ({ kind: 'redeem', opOrigin: ORIGIN, expectedEpoch: 0, ...extra })
@@ -236,6 +237,57 @@ test('待办操作：主体/请求哈希/幂等回执，晚到提交不得覆盖
 	const again = await plain.prepareOperation({ ...pendingOps[0] })
 	assert.deepEqual([again.pendingOps.length, again.receipts[0].operationId], [0, pendingOps[0].operationId])
 	await rejectsCode(plain.prepareOperation({ ...pendingOps[0], routeId: '4'.repeat(32) }), 'ACCESS_OPERATION_CONFLICT')
+})
+
+test('路由提交：请求 expectedEpoch 须等于 prepare 记录值并与当前代际一致', async t => {
+	const { store } = await accessProfile(t, { [PAIR_ID]: device() })
+	const expectedRevision = store.load().devices[PAIR_ID].revision
+	const route = { origin: ORIGIN, routeId: PAIR_ID, routeEpoch: 1, phoneToken: PHONE_TOKEN, phase: 'ready' }
+	const prepare = (expectedEpoch = 0, extra = {}) => store.prepareOperation({ kind: 'route-create', opOrigin: ORIGIN, expectedEpoch, routeId: PAIR_ID,
+		subject: { pairId: PAIR_ID, phoneKey: PHONE_KEY }, candidates: { phoneToken: PHONE_TOKEN, resume: PHONE_RESUME }, expectedRevision, ...extra })
+	const created = (await prepare()).pendingOps.at(-1)
+	assert.equal(created.expectedRouteEpoch, created.expectedEpoch, '请求 expectedEpoch 必须原样记成路由代际')
+	const mismatch = (await prepare(4)).pendingOps.at(-1)
+	assert.equal(mismatch.expectedRouteEpoch, 4, '记录值来自请求而不是本地现况')
+	await rejectsCode(store.commitOperation(mismatch.operationId, { device: PAIR_ID, route: { ...route, routeEpoch: 5 }, hash: mismatch.requestHash, ...epochs(mismatch) }), 'ACCESS_EPOCH_CONFLICT')
+	// 提交复述的请求 epoch 与 prepare 记录不一致：冲突，且不落回执、不消费待办。
+	await rejectsCode(store.commitOperation(created.operationId, { device: PAIR_ID, route, hash: created.requestHash, ...epochs(created), expectedEpoch: 1 }), 'ACCESS_EPOCH_CONFLICT')
+	// 旧写入方留下的分叉记录（路由代际被本地现况顶替）同样按冲突拒绝，不得照单全收。
+	const legacyId = '5'.repeat(32)
+	await store.update(() => store.load(), current => ({ state: { ...current, pendingOps: [...current.pendingOps,
+		{ ...created, operationId: legacyId, expectedRouteEpoch: 3 }] } }))
+	await rejectsCode(store.commitOperation(legacyId, { device: PAIR_ID, route: { ...route, routeEpoch: 4 }, hash: created.requestHash,
+		...epochs({ ...created, expectedRouteEpoch: 3 }) }), 'ACCESS_EPOCH_CONFLICT')
+	assert.equal(store.load().receipts.length, 0)
+	await store.update(() => store.load(), current => ({ state: { ...current, devices: { [PAIR_ID]: { ...current.devices[PAIR_ID], route: { ...route, routeEpoch: 2 } } } } }))
+	const stale = (await prepare()).pendingOps.at(-1)
+	const pendingBefore = store.load().pendingOps.length
+	assert.equal(stale.expectedRouteEpoch, 0, '不得用本地现况顶替请求 epoch')
+	await rejectsCode(store.commitOperation(stale.operationId, { device: PAIR_ID, route: { ...route, routeEpoch: 3 }, hash: stale.requestHash, ...epochs(stale) }), 'ACCESS_EPOCH_CONFLICT')
+	assert.deepEqual([store.load().pendingOps.length, store.load().receipts.length], [pendingBefore, 0], '被拒的提交不得写回执也不得消费待办')
+	assert.deepEqual([store.load().receipts.length, store.load().devices[PAIR_ID].route.routeEpoch], [0, 2])
+})
+
+test('轮换：缺 account 绑定即参数错误不落回执，双代际都 CAS，无旧账户不得新造授权', async t => {
+	const account = { origin: ORIGIN, ownerId: 'owner_1', relayDesktopId: 'desk_1', accountToken: HOST_TOKEN, desktopToken: HOST_RESUME, accountEpoch: 1, desktopEpoch: 1 }
+	const { store } = await accessProfile(t)
+	const redeem = (await store.prepareOperation({ kind: 'redeem', opOrigin: ORIGIN, expectedEpoch: 0, subject: { ownerId: 'owner_1' }, candidates: { accountToken: HOST_TOKEN, desktopToken: HOST_RESUME } })).pendingOps.at(-1)
+	await store.commitOperation(redeem.operationId, { account, requestHash: redeem.requestHash, ...epochs(redeem) })
+	const op = async (kind, candidates) => (await store.prepareOperation({ kind, opOrigin: ORIGIN, expectedEpoch: 1, subject: { ownerId: 'owner_1' }, candidates })).pendingOps.at(-1)
+	const desktop = await op('rotate-desktop', { desktopToken: PHONE_TOKEN })
+	await rejectsCode(store.commitOperation(desktop.operationId, { requestHash: desktop.requestHash, ...epochs(desktop) }), 'ACCESS_ARGUMENT_INVALID')
+	assert.deepEqual([store.load().pendingOps.length, store.load().receipts.length], [1, 1], '缺绑定不得落回执，也不得消费待办')
+	await rejectsCode(store.commitOperation(desktop.operationId, { account, requestHash: desktop.requestHash, ...epochs(desktop) }), 'ACCESS_EPOCH_CONFLICT')
+	const rotated = await store.commitOperation(desktop.operationId, { account: { ...account, desktopToken: PHONE_TOKEN, desktopEpoch: 2 }, requestHash: desktop.requestHash, ...epochs(desktop) })
+	assert.deepEqual([rotated.accounts[ORIGIN].desktopEpoch, rotated.receipts[0].account.ownerId], [2, 'owner_1'])
+	const acct = await op('rotate-account', { accountToken: KEY_A })
+	await store.update(() => store.load(), current => ({ state: { ...current, accounts: { [ORIGIN]: { ...current.accounts[ORIGIN], accountEpoch: 2 } } } }))
+	await rejectsCode(store.commitOperation(acct.operationId, { account: { ...account, accountToken: KEY_A, accountEpoch: 3 }, requestHash: acct.requestHash, ...epochs(acct) }), 'ACCESS_EPOCH_CONFLICT')
+	assert.equal(store.load().accounts[ORIGIN].accountEpoch, 2)
+	const { store: fresh } = await accessProfile(t)
+	const orphan = (await fresh.prepareOperation({ kind: 'rotate-desktop', opOrigin: ORIGIN, expectedEpoch: 0, subject: { ownerId: 'owner_1' }, candidates: { desktopToken: PHONE_TOKEN } })).pendingOps.at(-1)
+	await rejectsCode(fresh.commitOperation(orphan.operationId, { account: { ...account, desktopEpoch: 2 }, requestHash: orphan.requestHash, ...epochs(orphan) }), 'ACCESS_EPOCH_CONFLICT')
+	assert.deepEqual([fresh.load().accounts[ORIGIN], fresh.load().receipts.length], [undefined, 0], '无旧账户不得靠轮换新造授权')
 })
 
 test('落盘边界：逐写点崩溃不丢内容，软链接/越权路径被拒，锁超时不强删', async t => {

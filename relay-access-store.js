@@ -26,7 +26,7 @@ export const ACCESS_STATES = Object.freeze(['unconfigured', 'provisioning', 'rea
 const MIGRATION_PHASES = new Set(['prepared', 'committed'])
 const DECISION_PHASES = new Set(['preparing', 'awaiting_phone', 'committed'])
 const DECISION_KINDS = new Set(['keep_legacy', 'keep_current', 'use_account', 'migrate_to_account'])
-const ROUTE_KINDS = new Set(['route-create', 'route-state'])
+const ROUTE_KINDS = new Set(['route-create', 'route-state']), ROTATE_KINDS = new Set(['rotate-desktop', 'rotate-account'])
 const ROUTE_STATE_SET = new Set(['active', 'paused', 'revoked'])
 // pendingOps 只接受这几种操作；候选按 kind 白名单收，邀请码永不落盘。
 export const OPERATION_KINDS = Object.freeze(['redeem', 'recover', 'rotate-desktop', 'rotate-account', 'route-create', 'route-state'])
@@ -49,8 +49,7 @@ export class RelayAccessError extends Error {
 }
 
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-const broken = (code, message) => new RelayAccessError(code, message)
-const fail = message => { throw broken('ACCESS_INVALID', message) }
+const broken = (code, message) => new RelayAccessError(code, message), fail = message => { throw broken('ACCESS_INVALID', message) }
 
 /** 首次提交与回执重放都要证明「同 ID 同参」：缺哈希/决定即没证明，异值即另一次操作。 */
 function assertSameAs(recorded, { requestHash, decision }, where) {
@@ -69,16 +68,9 @@ function assertSameEpochs(operation, binding) {
 	}
 }
 const matches = pattern => value => typeof value === 'string' && pattern.test(value)
-const isToken = matches(KEY)
-const isPairId = matches(PAIR_ID)
-const isAuthority = matches(AUTHORITY_ID)
-const isServerId = matches(SERVER_ID)
-const isBool = value => typeof value === 'boolean'
-const isText = value => typeof value === 'string'
-const isPlain = value => plain(value)
-const isList = value => Array.isArray(value)
-const isCount = value => Number.isSafeInteger(value) && value >= 0
-const isPositive = value => Number.isSafeInteger(value) && value >= 1
+const isToken = matches(KEY), isPairId = matches(PAIR_ID), isAuthority = matches(AUTHORITY_ID), isServerId = matches(SERVER_ID)
+const isBool = value => typeof value === 'boolean', isText = value => typeof value === 'string', isPlain = plain, isList = Array.isArray
+const isCount = value => Number.isSafeInteger(value) && value >= 0, isPositive = value => Number.isSafeInteger(value) && value >= 1
 const nullable = rule => value => value === null || rule(value)
 const oneOf = (choices, where) => value => choices.includes(value) || fail(`${where} is not allowed`)
 const isState = oneOf(ACCESS_STATES, 'state')
@@ -230,10 +222,8 @@ const bindingsFrom = (next, previous = {}, { reset = false } = {}) => {
 	const bindings = structuredClone(previous.bindings ?? {})
 	for (const [pairId, device] of Object.entries(next.devices)) {
 		const entry = reset ? undefined : bindings[pairId]
-		bindings[pairId] = {
-			phoneKey: entry?.phoneKey ?? device.phoneKey ?? null, authorityId: device.authorityId,
-			maxRevision: Math.max(entry?.maxRevision ?? device.revision, device.revision),
-		}
+		bindings[pairId] = { phoneKey: entry?.phoneKey ?? device.phoneKey ?? null, authorityId: device.authorityId,
+			maxRevision: Math.max(entry?.maxRevision ?? device.revision, device.revision) }
 	}
 	return bindings
 }
@@ -407,7 +397,8 @@ export class RelayAccessStore {
 				// 默认从当前状态推导「准备时看到的代际」；推导不到落 0 而非 undefined，否则提交端会跳过 CAS。
 				expectedAccountEpoch: buried.expectedAccountEpoch ?? current.accounts[buried.opOrigin]?.accountEpoch ?? 0,
 				expectedDesktopEpoch: buried.expectedDesktopEpoch ?? current.accounts[buried.opOrigin]?.desktopEpoch ?? 0,
-				expectedRouteEpoch: buried.expectedRouteEpoch ?? current.devices[buried.subject.pairId]?.route?.routeEpoch ?? 0,
+				expectedRouteEpoch: ROUTE_KINDS.has(buried.kind) ? buried.expectedEpoch
+					: buried.expectedRouteEpoch ?? current.devices[buried.subject.pairId]?.route?.routeEpoch ?? 0,
 			})
 			operationRule(prepared)
 			return { state: { ...current, pendingOps: [...current.pendingOps, prepared] } }
@@ -428,6 +419,11 @@ export class RelayAccessStore {
 			// 回包须复述准备时的哈希、三代际与决定，否则无法证明「这就是那次出网的结果」。
 			assertSameAs(operation, { ...binding, requestHash }, 'commitOperation')
 			assertSameEpochs(operation, binding)
+			if (ROTATE_KINDS.has(operation.kind) && !binding.account) throw broken('ACCESS_ARGUMENT_INVALID', 'rotation requires the account binding')
+			// 路由提交必须复述请求的 expectedEpoch，且须同时等于 prepare 记下的请求值与路由代际：另一次请求的
+			// epoch 不得借同一条待办落库。记录若来自旧写入方（两者分叉），同样按冲突拒绝而不是照单全收。
+			if (ROUTE_KINDS.has(operation.kind) && (binding.expectedEpoch !== operation.expectedEpoch
+				|| operation.expectedRouteEpoch !== operation.expectedEpoch)) throw broken('ACCESS_EPOCH_CONFLICT', 'route expectedEpoch does not match the prepared operation')
 			const next = structuredClone(current)
 			const receipt = { operationId, requestHash: operation.requestHash, committedAt: Date.now(), account: null, route: null,
 				routeDecision: operation.routeDecision ?? null }
@@ -454,11 +450,13 @@ function bindAccount(state, operation, account, receipt) {
 	if (canonicalOrigin(account.origin) !== operation.opOrigin) throw broken('ACCESS_ORIGIN_MISMATCH', 'account origin does not match the operation')
 	if (operation.subject.ownerId !== undefined && operation.subject.ownerId !== account.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner does not match the operation subject')
 	const previous = state.accounts[operation.opOrigin]
-	// 桌面轮换两个代际都要核对：只比 account 代会把「同 account 代、desktop 已换代」的旧回包确认回来。
-	if (previous && operation.kind === 'rotate-desktop') {
+	// 轮换必须双 CAS：只比 account 代会把「同 account 代、desktop 已换代」的旧回包确认回来；无旧账户就没有可 CAS 的基线。
+	if (ROTATE_KINDS.has(operation.kind)) {
+		if (!previous) throw broken('ACCESS_EPOCH_CONFLICT', 'rotation requires an existing account')
 		if (previous.accountEpoch !== operation.expectedAccountEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
 		if (previous.desktopEpoch !== operation.expectedDesktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop epoch changed since preparation')
-		if (account.desktopEpoch <= previous.desktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop rotation did not advance the desktop epoch')
+		const field = operation.kind === 'rotate-desktop' ? 'desktopEpoch' : 'accountEpoch'
+		if (account[field] <= previous[field]) throw broken('ACCESS_EPOCH_CONFLICT', `rotation did not advance the ${field}`)
 	} else if (previous && previous.accountEpoch !== operation.expectedEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
 	state.accounts[operation.opOrigin] = {
 		ownerId: account.ownerId, relayDesktopId: account.relayDesktopId, accountEpoch: account.accountEpoch,
@@ -480,6 +478,7 @@ function bindRoute(state, operation, binding, receipt) {
 	// 路由必须仍属于准备时核对过的 origin/owner：A 的 route/preparedSecrets 不能被 B 接管。
 	const owner = state.accounts[operation.opOrigin]
 	if (operation.subject.ownerId !== undefined && owner && owner.ownerId !== operation.subject.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner changed since preparation')
+	if (owner && owner.accountEpoch !== operation.expectedAccountEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
 	// 路由代际同样要 CAS：准备后 routeEpoch 已被推进（晚到回包/并发换 token）就不得再写结果。
 	const previousEpoch = device.route?.routeEpoch ?? 0
 	if (operation.expectedRouteEpoch !== previousEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'route epoch changed since preparation')
