@@ -1,6 +1,5 @@
-// 中继访问材料（access-v1.json）与发布水位（access-watermark-v1.json），设计见
-// /tmp/9-relay-decouple-design-v2.md §3.1：durable 候选 → durable 水位 → rename →
-// fsync 目录，摘要吻合才算发布；重启只前滚精确匹配的候选，不降号、不猜数据。纯加法。
+// 中继访问材料（access-v1.json）与发布水位（access-watermark-v1.json），见 §3.1：
+// durable 候选 → durable 水位 → rename → fsync 目录，摘要吻合才发布；重启只前滚精确匹配的候选。
 import { randomBytes } from 'node:crypto'
 import { existsSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -29,7 +28,6 @@ const DECISION_PHASES = new Set(['preparing', 'awaiting_phone', 'committed'])
 const DECISION_KINDS = new Set(['keep_legacy', 'keep_current', 'use_account', 'migrate_to_account'])
 const ROUTE_KINDS = new Set(['route-create', 'route-state'])
 const ROUTE_STATE_SET = new Set(['active', 'paused', 'revoked'])
-
 // pendingOps 只接受这几种操作；候选按 kind 白名单收，邀请码永不落盘。
 export const OPERATION_KINDS = Object.freeze(['redeem', 'recover', 'rotate-desktop', 'rotate-account', 'route-create', 'route-state'])
 export const OPERATION_CANDIDATES = Object.freeze({
@@ -54,6 +52,22 @@ const plain = value => Boolean(value) && typeof value === 'object' && !Array.isA
 const broken = (code, message) => new RelayAccessError(code, message)
 const fail = message => { throw broken('ACCESS_INVALID', message) }
 
+/** 首次提交与回执重放都要证明「同 ID 同参」：缺哈希/决定即没证明，异值即另一次操作。 */
+function assertSameAs(recorded, { requestHash, decision }, where) {
+	if (requestHash === undefined) throw broken('ACCESS_ARGUMENT_INVALID', `${where} requires the request hash`)
+	if (requestHash !== recorded.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', `${where} hash does not match the prepared operation`)
+	if (recorded.routeDecision == null && decision === undefined) return
+	if (decision === undefined) throw broken('ACCESS_ARGUMENT_INVALID', `${where} requires the prepared route decision`)
+	if (recorded.routeDecision == null || stable(decision) !== stable(recorded.routeDecision)) throw broken('ACCESS_OPERATION_CONFLICT', `${where} decision does not match the prepared operation`)
+}
+/** 授权变更还要逐项复述 prepare 记下的三代际：记录缺项或请求缺项都不得跳过 CAS。 */
+function assertSameEpochs(operation, binding) {
+	for (const field of ['expectedAccountEpoch', 'expectedDesktopEpoch', 'expectedRouteEpoch']) {
+		if (!Number.isSafeInteger(operation[field])) throw broken('ACCESS_ARGUMENT_INVALID', `prepared operation is missing ${field}`)
+		if (binding[field] === undefined) throw broken('ACCESS_ARGUMENT_INVALID', `commitOperation requires ${field}`)
+		if (binding[field] !== operation[field]) throw broken('ACCESS_REVISION_CONFLICT', `${field} does not match the prepared operation`)
+	}
+}
 const matches = pattern => value => typeof value === 'string' && pattern.test(value)
 const isToken = matches(KEY)
 const isPairId = matches(PAIR_ID)
@@ -113,7 +127,9 @@ const deviceRule = v => shape(v, { 'phoneKey?': isToken, allowRelay: isBool, 'au
 	'legacy?': legacyRule, 'route?': routeRule }, 'device')
 const receiptRule = v => shape(v, { operationId: isPairId, requestHash: isToken, committedAt: isCount,
 	account: nullable(r => shape(r, { origin: isOrigin, ownerId: isServerId, relayDesktopId: isServerId }, 'receipt.account')),
-	route: nullable(r => shape(r, { device: isPairId, origin: isOrigin, routeId: isPairId }, 'receipt.route')) }, 'receipt')
+	route: nullable(r => shape(r, { device: isPairId, origin: isOrigin, routeId: isPairId }, 'receipt.route')),
+	// 回执要记住首次提交带过的决定：重放缺它就无法证明「同 ID 同参」，只能当新提交放行。
+	'routeDecision?': nullable(decisionRule) }, 'receipt')
 
 const subjectRule = v => shape(v, { 'pairId?': isPairId, 'phoneKey?': isToken, 'ownerId?': isServerId }, 'pendingOp.subject')
 function operationRule(v) {
@@ -247,14 +263,12 @@ export class RelayAccessStore {
 		this.hooks = options.hooks ?? {}
 		this.waitMs = options.waitMs ?? 2_000
 	}
-
 	#read(file) {
 		try { return readPrivateFile(file) } catch (error) {
 			if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null
 			throw new RelayAccessError('ACCESS_UNSAFE', `access state file is not safe: ${error.message}`, { cause: error })
 		}
 	}
-
 	#parse(raw, watermark = false) {
 		let state
 		try { state = JSON.parse(raw.toString('utf8')) } catch {
@@ -276,11 +290,8 @@ export class RelayAccessStore {
 
 	#candidatePath(transactionId) { return transactionId ? join(this.dir, `${ACCESS_FILE}.${transactionId}.candidate`) : null }
 
-	/**
-	 * access 必须与水位属于同一次发布。前滚是「读校验 + rename」的复合动作，必须在持有
-	 * state.lock 时做；公开的 verify() 只读校验（不 adopt），否则锁外 rename 会与并发发布
-	 * 互相覆盖。持锁路径（update/writeLocked/repair）走 adopt 版本。
-	 */
+	/** access 必须与水位属于同一次发布；前滚（读校验 + rename）只能在 state.lock 内做，故公开的
+	 * verify() 不 adopt，持锁路径（update/writeLocked/repair）才走 adopt。 */
 	#verify(watermark, { adopt = false } = {}) {
 		const reset = (message, missing = false) => new RelayAccessError('ACCESS_RESET_REQUIRED', message, { missing })
 		const hasDigest = watermark.accessSha256 !== null && watermark.transactionId !== null
@@ -309,15 +320,12 @@ export class RelayAccessStore {
 		return state
 	}
 
-	/** 只读视图（null = 从未发布；不匹配抛 ACCESS_RESET_REQUIRED），不写入。 */
+	/** 只读视图（null = 从未发布）；不 adopt，且不匹配时抛 ACCESS_RESET_REQUIRED。 */
 	verify() { return this.#verify(this.loadWatermark(), { adopt: false }) }
-
-	/** 锁内视图：调用方已持有 state.lock，允许把与水位精确匹配的崩溃候选前滚落盘。 */
+	/** 锁内视图：调用方已持有 state.lock，可把与水位精确匹配的崩溃候选前滚落盘。 */
 	verifyLocked() { return this.#verify(this.loadWatermark(), { adopt: true }) }
-
-	/** 只在已持有共享 state.lock 时调用（迁移流程用）；否则请走 update()。 */
+	/** 迁移流程专用；须已持有共享 state.lock，否则请走 update()。 */
 	writeLocked(state) { return this.#publishLocked(state) }
-
 	/** 锁内前滚崩溃窗口（水位已 durable、rename 未完成）。 */
 	async repair() { return this.#locked(async () => this.verifyLocked()) }
 
@@ -396,9 +404,9 @@ export class RelayAccessStore {
 			const prepared = defined({
 				...buried,
 				expectedRevision: operation?.expectedRevision ?? current.devices[buried.subject.pairId]?.revision ?? 0,
-				// 默认从当前状态推导「准备时看到的代际」，使回包端无需重复传参也能 CAS。
-				expectedAccountEpoch: buried.expectedAccountEpoch ?? current.accounts[buried.opOrigin]?.accountEpoch,
-				expectedDesktopEpoch: buried.expectedDesktopEpoch ?? current.accounts[buried.opOrigin]?.desktopEpoch,
+				// 默认从当前状态推导「准备时看到的代际」；推导不到落 0 而非 undefined，否则提交端会跳过 CAS。
+				expectedAccountEpoch: buried.expectedAccountEpoch ?? current.accounts[buried.opOrigin]?.accountEpoch ?? 0,
+				expectedDesktopEpoch: buried.expectedDesktopEpoch ?? current.accounts[buried.opOrigin]?.desktopEpoch ?? 0,
 				expectedRouteEpoch: buried.expectedRouteEpoch ?? current.devices[buried.subject.pairId]?.route?.routeEpoch ?? 0,
 			})
 			operationRule(prepared)
@@ -414,19 +422,15 @@ export class RelayAccessStore {
 			if (!operation) {
 				const receipt = current.receipts.find(item => item.operationId === operationId)
 				if (!receipt) throw new RelayAccessError('ACCESS_OPERATION_UNKNOWN', 'pending operation not found', { operationId })
-				if (requestHash !== undefined && requestHash !== receipt.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'replay carries a different request hash')
+				assertSameAs(receipt, { ...binding, requestHash }, 'replay')
 				return current
 			}
-			// 回包必须携带准备时的请求哈希：省略即无法证明「这就是那次出网的结果」，
-			// 任何晚到/串单回包都会被当成合法提交。
-			if (requestHash === undefined) throw broken('ACCESS_ARGUMENT_INVALID', 'commitOperation requires the prepared request hash')
-			if (requestHash !== operation.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'request hash does not match the prepared operation')
-			const decision = binding.decision
-			// 迁移类决定必须随回包显式带上并逐一比对：省略等于允许把别的决定写进这条 intent。
-			if (operation.routeDecision !== undefined && decision === undefined) throw broken('ACCESS_ARGUMENT_INVALID', 'commitOperation requires the prepared route decision')
-			if (decision !== undefined && stable(decision) !== stable(operation.routeDecision ?? null)) throw broken('ACCESS_OPERATION_CONFLICT', 'route decision does not match the prepared operation')
+			// 回包须复述准备时的哈希、三代际与决定，否则无法证明「这就是那次出网的结果」。
+			assertSameAs(operation, { ...binding, requestHash }, 'commitOperation')
+			assertSameEpochs(operation, binding)
 			const next = structuredClone(current)
-			const receipt = { operationId, requestHash: operation.requestHash, committedAt: Date.now(), account: null, route: null }
+			const receipt = { operationId, requestHash: operation.requestHash, committedAt: Date.now(), account: null, route: null,
+				routeDecision: operation.routeDecision ?? null }
 			if (binding.account) bindAccount(next, operation, binding.account, receipt)
 			if (binding.route) bindRoute(next, operation, binding, receipt)
 			next.pendingOps = next.pendingOps.filter(item => item.operationId !== operationId)
@@ -450,10 +454,9 @@ function bindAccount(state, operation, account, receipt) {
 	if (canonicalOrigin(account.origin) !== operation.opOrigin) throw broken('ACCESS_ORIGIN_MISMATCH', 'account origin does not match the operation')
 	if (operation.subject.ownerId !== undefined && operation.subject.ownerId !== account.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner does not match the operation subject')
 	const previous = state.accounts[operation.opOrigin]
-	// 桌面轮换必须同时核对 account 与 desktop 两个代际：只比 account 代会让「同一 account
-	// 代、desktop 已换代」的旧回包把一次已被取代的轮换确认回来。
+	// 桌面轮换两个代际都要核对：只比 account 代会把「同 account 代、desktop 已换代」的旧回包确认回来。
 	if (previous && operation.kind === 'rotate-desktop') {
-		if (operation.expectedAccountEpoch !== undefined && previous.accountEpoch !== operation.expectedAccountEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
+		if (previous.accountEpoch !== operation.expectedAccountEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
 		if (previous.desktopEpoch !== operation.expectedDesktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop epoch changed since preparation')
 		if (account.desktopEpoch <= previous.desktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop rotation did not advance the desktop epoch')
 	} else if (previous && previous.accountEpoch !== operation.expectedEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
@@ -474,8 +477,7 @@ function bindRoute(state, operation, binding, receipt) {
 	if (operation.subject.pairId !== undefined && operation.subject.pairId !== binding.device) throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'route device does not match the operation subject')
 	if (operation.subject.phoneKey !== undefined && operation.subject.phoneKey !== device.phoneKey) throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'phoneKey does not match the operation subject')
 	if (canonicalOrigin(route.origin) !== operation.opOrigin) throw broken('ACCESS_ORIGIN_MISMATCH', 'route origin does not match the operation')
-	// 路由落在某个已恢复账户的 origin 上时，必须仍是准备时核对过的该 origin/owner：
-	// A 的 route/preparedSecrets 不能被 B 或换主后的同 origin 账户接管。
+	// 路由必须仍属于准备时核对过的 origin/owner：A 的 route/preparedSecrets 不能被 B 接管。
 	const owner = state.accounts[operation.opOrigin]
 	if (operation.subject.ownerId !== undefined && owner && owner.ownerId !== operation.subject.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner changed since preparation')
 	// 路由代际同样要 CAS：准备后 routeEpoch 已被推进（晚到回包/并发换 token）就不得再写结果。

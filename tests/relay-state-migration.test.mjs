@@ -192,6 +192,7 @@ test('access-v1：0700/0600、format 1、水位同事务、revision 串行与防
 	assert.equal((await store.resetAccess(emptyAccessState(), { reason: 'access-corrupt-recovery' })).format, 1)
 	assert.equal(store.verify().format, 1)
 })
+const epochs = op => ({ expectedAccountEpoch: op.expectedAccountEpoch, expectedDesktopEpoch: op.expectedDesktopEpoch, expectedRouteEpoch: op.expectedRouteEpoch })
 test('待办操作：主体/请求哈希/幂等回执，晚到提交不得覆盖新授权，拒绝跨 origin 串单', async t => {
 	const { store: plain } = await accessProfile(t)
 	const redeem = (extra = {}) => ({ kind: 'redeem', opOrigin: ORIGIN, expectedEpoch: 0, ...extra })
@@ -202,11 +203,11 @@ test('待办操作：主体/请求哈希/幂等回执，晚到提交不得覆盖
 	const { pendingOps } = await plain.prepareOperation({ kind: 'redeem', opOrigin: ORIGIN, expectedEpoch: 0, subject: { ownerId: 'owner_1' }, candidates: { accountToken: HOST_TOKEN, desktopToken: HOST_RESUME } })
 	assert.deepEqual([/^[0-9a-f]{64}$/.test(pendingOps[0].requestHash), (await plain.prepareOperation(pendingOps[0])).pendingOps.length], [true, 1], '同一 operation 重复准备幂等')
 	const account = { origin: ORIGIN, ownerId: 'owner_1', relayDesktopId: 'desk_1', accountToken: HOST_TOKEN, desktopToken: HOST_RESUME, accountEpoch: 1, desktopEpoch: 1 }
-	const committed = await plain.commitOperation(pendingOps[0].operationId, { account, requestHash: pendingOps[0].requestHash })
+	const committed = await plain.commitOperation(pendingOps[0].operationId, { account, requestHash: pendingOps[0].requestHash, ...epochs(pendingOps[0]) })
 	assert.deepEqual([committed.pendingOps.length, committed.accounts[ORIGIN].ownerId, committed.receipts[0].operationId], [0, 'owner_1', pendingOps[0].operationId])
-	assert.equal((await plain.commitOperation(pendingOps[0].operationId, { account, requestHash: pendingOps[0].requestHash })).accounts[ORIGIN].ownerId, 'owner_1')
+	assert.equal((await plain.commitOperation(pendingOps[0].operationId, { account, requestHash: pendingOps[0].requestHash, ...epochs(pendingOps[0]) })).accounts[ORIGIN].ownerId, 'owner_1')
 	await rejectsCode(plain.commitOperation(pendingOps[0].operationId, { requestHash: 'b'.repeat(64) }), 'ACCESS_OPERATION_CONFLICT')
-	await rejectsCode(plain.commitOperation('3'.repeat(32)), 'ACCESS_OPERATION_UNKNOWN')
+	await rejectsCode(plain.commitOperation('3'.repeat(32), { requestHash: 'c'.repeat(64) }), 'ACCESS_OPERATION_UNKNOWN')
 	const { store } = await accessProfile(t, { [PAIR_ID]: device() })
 	const expectedRevision = store.load().devices[PAIR_ID].revision
 	const route = { origin: ORIGIN, routeId: PAIR_ID, routeEpoch: 1, phoneToken: PHONE_TOKEN, phase: 'ready' }
@@ -214,23 +215,23 @@ test('待办操作：主体/请求哈希/幂等回执，晚到提交不得覆盖
 		subject: { pairId: PAIR_ID, phoneKey: PHONE_KEY }, candidates: { phoneToken: PHONE_TOKEN, resume: PHONE_RESUME }, expectedRevision, ...extra })
 	const first = (await prepare()).pendingOps[0], hash = first.requestHash
 	await rejectsCode(store.commitOperation(first.operationId, { device: PAIR_ID, route }), 'ACCESS_ARGUMENT_INVALID')
-	const badBindings = [[{ device: PAIR_ID, route, hash: 'b'.repeat(64) }, 'ACCESS_OPERATION_CONFLICT'],
-		[{ device: PAIR_ID, route: { ...route, origin: 'https://other.example' }, hash }, 'ACCESS_ORIGIN_MISMATCH'],
-		[{ device: PAIR_ID, route: { ...route, routeId: '3'.repeat(32) }, hash }, 'ACCESS_OPERATION_CONFLICT'],
+	const badBindings = [[{ device: PAIR_ID, route, hash: 'b'.repeat(64), ...epochs(first) }, 'ACCESS_OPERATION_CONFLICT'],
+		[{ device: PAIR_ID, route: { ...route, origin: 'https://other.example' }, hash, ...epochs(first) }, 'ACCESS_ORIGIN_MISMATCH'],
+		[{ device: PAIR_ID, route: { ...route, routeId: '3'.repeat(32) }, hash, ...epochs(first) }, 'ACCESS_OPERATION_CONFLICT'],
 		// 路由代际要与准备时一致：晚到的旧代结果不得写出。
-		[{ device: PAIR_ID, route: { ...route, routeEpoch: 5 }, hash }, 'ACCESS_EPOCH_CONFLICT']]
+		[{ device: PAIR_ID, route: { ...route, routeEpoch: 5 }, hash, ...epochs(first) }, 'ACCESS_EPOCH_CONFLICT']]
 	for (const [binding, code] of badBindings) await rejectsCode(store.commitOperation(first.operationId, binding), code)
 	const wrongPhone = (await prepare({ subject: { pairId: PAIR_ID, phoneKey: '7'.repeat(64) } })).pendingOps.at(-1)
-	await rejectsCode(store.commitOperation(wrongPhone.operationId, { device: PAIR_ID, route, hash: wrongPhone.requestHash }), 'ACCESS_SUBJECT_MISMATCH')
+	await rejectsCode(store.commitOperation(wrongPhone.operationId, { device: PAIR_ID, route, hash: wrongPhone.requestHash, ...epochs(wrongPhone) }), 'ACCESS_SUBJECT_MISMATCH')
 	const decision = { kind: 'keep_legacy', sourceRef: 'format2:test' }
 	const migrating = (await prepare({ routeDecision: decision })).pendingOps.at(-1)
-	await rejectsCode(store.commitOperation(migrating.operationId, { device: PAIR_ID, route, hash: migrating.requestHash }), 'ACCESS_ARGUMENT_INVALID')
-	await rejectsCode(store.commitOperation(migrating.operationId, { device: PAIR_ID, route, hash: migrating.requestHash, decision: { ...decision, kind: 'keep_current' } }), 'ACCESS_OPERATION_CONFLICT')
+	await rejectsCode(store.commitOperation(migrating.operationId, { device: PAIR_ID, route, hash: migrating.requestHash, ...epochs(migrating) }), 'ACCESS_ARGUMENT_INVALID')
+	await rejectsCode(store.commitOperation(migrating.operationId, { device: PAIR_ID, route, hash: migrating.requestHash, decision: { ...decision, kind: 'keep_current' }, ...epochs(migrating) }), 'ACCESS_OPERATION_CONFLICT')
 	await store.update(() => store.load(), current => ({ state: { ...current, devices: { [PAIR_ID]: { ...current.devices[PAIR_ID], allowRelay: false } } } }))
-	await rejectsCode(store.commitOperation(first.operationId, { device: PAIR_ID, route, hash }), 'ACCESS_REVISION_CONFLICT')
+	await rejectsCode(store.commitOperation(first.operationId, { device: PAIR_ID, route, hash, ...epochs(first) }), 'ACCESS_REVISION_CONFLICT')
 	assert.deepEqual([store.load().devices[PAIR_ID].allowRelay, store.load().devices[PAIR_ID].route], [false, undefined])
 	const later = (await prepare({ expectedRevision: undefined })).pendingOps.at(-1)
-	const routed = await store.commitOperation(later.operationId, { device: PAIR_ID, route, hash: later.requestHash })
+	const routed = await store.commitOperation(later.operationId, { device: PAIR_ID, route, hash: later.requestHash, ...epochs(later) })
 	assert.deepEqual([routed.devices[PAIR_ID].allowRelay, routed.devices[PAIR_ID].route], [false, { ...route, resume: PHONE_RESUME }])
 	const again = await plain.prepareOperation({ ...pendingOps[0] })
 	assert.deepEqual([again.pendingOps.length, again.receipts[0].operationId], [0, pendingOps[0].operationId])
