@@ -71,8 +71,13 @@ function archiveLegacy(record, now) {
 function deviceFromRecord(record, previousDevice, now) {
 	const archived = archiveLegacy(record, now)
 	const legacy = archived.device
-	// 领取后配对记录不再带 relay.phone，已归档的 pendingPhone 必须原样保留。
-	const pendingPhone = legacy?.pendingPhone ?? previousDevice?.legacy?.pendingPhone
+	// 领取后配对记录不再带 relay.phone，已归档的 pendingPhone 可以沿用；但**只能在同一
+	// 原入口内沿用**：换了 origin 的旧 pending 属于 A，不能当作 B 的候选交付。
+	const pendingPhone = legacy?.pendingPhone ?? sameOriginPending(legacy, previousDevice?.legacy, now)
+	// 首次迁移必须显式落盘决定与选路：合法旧路线默认 keep_legacy 并保持原入口，
+	// 没有旧路线则留空（不因默认值批量授权）。已有决定一律保留，不重写目标。
+	const decision = previousDevice?.routeDecision ?? (legacy ? { kind: 'keep_legacy', sourceRef: `format2:${record.id}` } : undefined)
+	const selected = previousDevice?.selectedRoute ?? (legacy ? { kind: 'legacy', origin: legacy.origin } : undefined)
 	const device = {
 		...(record.phoneKey ? { phoneKey: record.phoneKey } : {}),
 		allowRelay: legacy ? legacy.allow : (previousDevice?.allowRelay ?? false),
@@ -84,10 +89,23 @@ function deviceFromRecord(record, previousDevice, now) {
 			},
 		} : {}),
 		...(previousDevice?.route ? { route: previousDevice.route } : {}),
-		...(previousDevice?.routeDecision ? { routeDecision: previousDevice.routeDecision } : {}),
-		...(previousDevice?.selectedRoute ? { selectedRoute: previousDevice.selectedRoute } : {}),
+		...(decision ? { routeDecision: decision } : {}),
+		...(selected ? { selectedRoute: selected } : {}),
 	}
 	return { device, issue: archived.issue }
+}
+
+/**
+ * 历史 pendingPhone 的跨源保护：只有与当前 legacy.origin 完全一致时才沿用。
+ * 父 origin 缺失（该记录本次没有可归档的 relay 分支）同样不沿用，避免把 A 的待领
+ * 材料挂到 B（或凭空挂到一条没有 origin 的设备）上。
+ */
+function sameOriginPending(legacy, previousLegacy, now) {
+	if (!legacy || !previousLegacy?.pendingPhone) return undefined
+	const pending = previousLegacy.pendingPhone
+	if (pending.origin !== legacy.origin) return undefined
+	if (!Number.isFinite(pending.expiresAt) || pending.expiresAt <= now) return undefined
+	return pending
 }
 
 /** 由 format 2 快照与既有 access 状态对账出新 devices（保留已有 route/策略/收据）。 */
@@ -118,7 +136,8 @@ export function reconcileAccessFromFormat2(state, previous, { now = Date.now() }
 /** 严格读取（format 2 分支）：无法确认的 access 绝不按空状态继续写盘。 */
 function readAccessForMigration(access) {
 	try {
-		return access.verify() ?? emptyAccessState()
+		// 迁移全程持 state.lock：这里允许前滚与水位精确匹配的候选。
+		return access.verifyLocked() ?? emptyAccessState()
 	} catch (error) {
 		throw new RelayAccessError('ACCESS_UNREADABLE', `relay access state cannot be read: ${error.message}`, { cause: error })
 	}
@@ -126,7 +145,7 @@ function readAccessForMigration(access) {
 
 /** format 3 分支：access/水位不可用时仍只运行直连，迁移返回 none 且不写任何文件。 */
 function readAccessOrNull(access) {
-	return access.verify()
+	return access.verifyLocked()
 }
 
 function readPairingSnapshot(paths) {
@@ -150,15 +169,25 @@ function backupDigest(paths) {
 	}
 }
 
-/** 按摘要命名的归档副本：已存在即视为已归档（幂等）。 */
+/**
+ * 按摘要命名的归档副本：已存在即视为已归档（幂等），但必须**回读校验摘要**。
+ *
+ * 同名归档可能是上一次写到一半的残留或别的字节；不校验就返回会让随后的「删除正式
+ * 备份」把唯一可恢复副本一起抹掉。摘要不符即视为不可恢复，抛错并保留正式备份。
+ */
 function keepArchivedBackup(paths, digest, raw, hooks) {
 	const archive = paths.archive(digest)
-	try { writeFileDurableSync(archive, raw, { mode: 0o600, exclusive: true, hooks }) } catch (error) {
+	try {
+		writeFileDurableSync(archive, raw, { mode: 0o600, exclusive: true, hooks })
+	} catch (error) {
 		if (error?.code !== 'EEXIST') throw error
-		return archive
 	}
-	// 独占创建成功后立刻校验摘要，保证崩溃时也留得下可恢复的旧引用。
-	if (sha256Hex(readPrivateFile(archive)) !== digest) {
+	// 无论新写还是 EEXIST 都回读校验：坏归档不得让后续删除成为唯一副本的丢失。
+	let archived
+	try { archived = sha256Hex(readPrivateFile(archive)) } catch {
+		throw new RelayAccessError('ACCESS_BACKUP_UNWRITABLE', 'archived pairing backup is unreadable')
+	}
+	if (archived !== digest) {
 		throw new RelayAccessError('ACCESS_BACKUP_UNWRITABLE', 'archived pairing backup failed verification')
 	}
 	return archive
@@ -173,7 +202,15 @@ function rotateBackup(paths, sourceSha256, sourceRaw, hooks) {
 	const existing = backupDigest(paths)
 	if (existing === sourceSha256) return
 	if (existing !== null) {
-		keepArchivedBackup(paths, existing, readPrivateFile(paths.backup), hooks)
+		const previousRaw = readPrivateFile(paths.backup)
+		// 先确认归档真的落盘且摘要吻合，才允许删除正式备份；任一步失败都保留原件。
+		const archive = keepArchivedBackup(paths, existing, previousRaw, hooks)
+		if (sha256Hex(readPrivateFile(archive)) !== existing) {
+			throw new RelayAccessError('ACCESS_BACKUP_UNWRITABLE', 'archived pairing backup changed before rotation')
+		}
+		if (sha256Hex(readPrivateFile(paths.backup)) !== existing) {
+			throw new RelayAccessError('ACCESS_BACKUP_UNWRITABLE', 'pairing backup changed during rotation')
+		}
 		rmSync(paths.backup, { force: true })
 	}
 	writeFileDurableSync(paths.backup, sourceRaw, { mode: 0o600, exclusive: true, hooks })
@@ -189,6 +226,53 @@ function rotateBackup(paths, sourceSha256, sourceRaw, hooks) {
 function assertJournalOwnsBackup(paths, migration) {
 	if (backupMatches(paths, migration.sourceSha256) || archivedMatches(paths, migration.sourceSha256)) return
 	throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', 'access journal does not belong to a kept pairing backup')
+}
+
+/** journal 指向的 format 2 字节：正式备份优先，其次按摘要命名的归档；都缺失即拒绝。 */
+function journalSourceBytes(paths, migration) {
+	const wanted = migration.sourceSha256
+	for (const file of [paths.backup, paths.archive(wanted)]) {
+		try {
+			const raw = readPrivateFile(file)
+			if (sha256Hex(raw) === wanted) return raw
+		} catch (error) {
+			if (error?.code !== 'ENOENT') throw error
+		}
+	}
+	return null
+}
+
+/**
+ * format 3 + prepared 的同一事务核对：当前 core 的身份与记录必须与 journal 指向的
+ * 源快照投影完全一致，且 access 设备索引与 core 记录一一对应（同一 pairId/phoneKey）。
+ * 只凭「旧备份存在」不足以证明当前 core 属于这次迁移——core 可能来自别的写入。
+ */
+function assertCoreMatchesJournal(paths, currentCore, access) {
+	const raw = journalSourceBytes(paths, access.migration)
+	if (raw === null) throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', 'access journal has no recoverable source backup')
+	let source
+	try { source = validatePairingState(JSON.parse(raw.toString('utf8'))) } catch {
+		throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', 'access journal source backup is not a valid pairing store')
+	}
+	const expected = format3FromFormat2(source.state)
+	const sameRecords = (a, b) => JSON.stringify(a.records) === JSON.stringify(b.records) &&
+		a.identity.privateKey === b.identity.privateKey && a.identity.publicKey === b.identity.publicKey
+	if (!sameRecords(currentCore, expected)) {
+		throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', 'pairing core does not belong to the access journal transaction')
+	}
+	const indexed = new Set(Object.keys(access.devices))
+	for (const record of currentCore.records) {
+		if (!indexed.has(record.id)) throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', `access journal lacks the migrated device ${record.id}`)
+		const device = access.devices[record.id]
+		if ((device.phoneKey ?? null) !== (record.phoneKey ?? null)) {
+			throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', `access journal device binding differs for ${record.id}`)
+		}
+	}
+	for (const pairId of indexed) {
+		if (!currentCore.records.some(record => record.id === pairId)) {
+			throw new RelayAccessError('ACCESS_MIGRATION_MISMATCH', `access journal has a device absent from the pairing core: ${pairId}`)
+		}
+	}
 }
 
 function backupMatches(paths, sourceSha256) {
@@ -225,6 +309,8 @@ export async function preparePairingUpgrade(profileDir, { accessStore, hooks = {
 				return { phase: 'committed', sourceSha256: current.migration.sourceSha256, format: 3, reentrant: true, issues: [] }
 			}
 			assertJournalOwnsBackup(paths, current.migration)
+			// 与 commit 同一门禁：当前 core 必须属于这份 journal 的同一事务。
+			assertCoreMatchesJournal(paths, snapshot.validated.state, current)
 			access.writeLocked({ ...current, migration: { ...current.migration, phase: 'committed' } })
 			return { phase: 'committed', sourceSha256: current.migration.sourceSha256, format: 3, reentrant: true, issues: [] }
 		}
@@ -273,6 +359,9 @@ export async function commitPairingUpgrade(profileDir, { accessStore, hooks = {}
 			if (!current?.migration) return { phase: 'none', sourceSha256: snapshot.sourceSha256, reentrant: true }
 			if (current.migration.phase === 'committed') return { phase: 'committed', sourceSha256: current.migration.sourceSha256, reentrant: true }
 			assertJournalOwnsBackup(paths, current.migration)
+			// 同一事务的另一半：当前 format 3 core 必须正好是 journal 指向的那份 format 2
+			// 的投影（身份+记录逐字一致），否则说明 core 已被别的写入替换，不得补标记。
+			assertCoreMatchesJournal(paths, snapshot.validated.state, current)
 			access.writeLocked({ ...current, migration: { ...current.migration, phase: 'committed' } })
 			return { phase: 'committed', sourceSha256: current.migration.sourceSha256, reentrant: true }
 		}
@@ -323,6 +412,9 @@ export function readLegacyPendingPhone(access, pairingRecord, now = Date.now()) 
 	if (!pending || !KEY.test(pairingRecord?.phoneKey ?? '')) return null
 	// 归属必须已持久绑定：本地索引缺失或不同一律不交付（绝不凭 pending 自身发放）。
 	if (device.phoneKey !== pairingRecord.phoneKey) return null
+	// 交付 origin 必须与当前 legacy 父 origin 一致：pending 自身的 origin 不能作为权威，
+	// 否则跨源沿用来的旧待领会把 A 的材料交付到 B。
+	if (!device.legacy?.origin || pending.origin !== device.legacy.origin) return null
 	if (!Number.isFinite(pending.expiresAt) || pending.expiresAt <= now) return null
 	return { url: pending.origin.replace(/^https:/, 'wss:'), token: pending.token, resume: pending.resume }
 }

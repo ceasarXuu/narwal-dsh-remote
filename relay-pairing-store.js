@@ -11,6 +11,8 @@ const KEY = /^[0-9a-f]{64}$/
 const QR_TTL_MS = 10 * 60_000
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0
 const O_DIRECTORY = constants.O_DIRECTORY ?? 0
+// open 可能被指向 FIFO/设备等会阻塞读的对象：一律非阻塞打开，再按 fd 类型拒绝。
+const O_NONBLOCK = constants.O_NONBLOCK ?? 0
 const UID = typeof process.getuid === 'function' ? process.getuid() : undefined
 
 // format 3 只允许身份 + 设备记录白名单字段。
@@ -92,11 +94,11 @@ function unsafe(kind, path, cause) {
 	return error
 }
 
-/** no-follow 打开并核对 fd：拒绝软链接、非目标类型、组/其他可访问、他人所有。 */
+/** no-follow 非阻塞打开并核对 fd：拒软链接、非目标类型（FIFO/设备/套接字）、组或其他可读写、他人所有。 */
 export function openPrivateSync(path, { kind = 'state file', directory = false } = {}) {
 	let fd
 	try {
-		fd = openSync(path, constants.O_RDONLY | NOFOLLOW | (directory ? O_DIRECTORY : 0))
+		fd = openSync(path, constants.O_RDONLY | NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0))
 	} catch (error) {
 		if (['ELOOP', 'ENOTDIR', 'EMLINK'].includes(error?.code)) throw unsafe(kind, path, error)
 		throw error
@@ -227,19 +229,11 @@ function holderExited(record) {
 	}
 }
 
-/** 锁记录 no-follow 读取：软链接/非普通文件一律视为「不可接管」。 */
+/** 锁记录 no-follow 非阻塞读取：软链接/非普通文件一律视为「不可接管」。 */
 function readLockRecord(lockPath) {
-	let fd
-	try {
-		fd = openSync(lockPath, constants.O_RDONLY | NOFOLLOW)
-	} catch { return undefined }
-	try {
-		return fstatSync(fd).isFile() ? readFileSync(fd, 'utf8') : undefined
-	} catch {
-		return undefined
-	} finally {
-		closeSync(fd)
-	}
+	let opened
+	try { opened = openPrivateSync(lockPath, { kind: 'state lock' }) } catch { return undefined }
+	try { return readFileSync(opened.fd, 'utf8') } catch { return undefined } finally { closeSync(opened.fd) }
 }
 
 /** 只有锁记录持有进程确认退出（ESRCH）才接管；锁年龄不作删除依据，超时一律报错保留。 */
@@ -337,20 +331,22 @@ export class RelayPairingStore {
 		this.baselineSha256 = null
 		assertPrivateDirectory(this.dir)
 		const saved = this.load()
-		if (!saved) {
-			this.identity = noise.generateKeypair()
-			this.validateIdentity()
-			this.writeFormat = options.format ?? 2
-			try {
-				this.save([], true)
-				return
-			} catch (error) { if (error?.code !== 'EEXIST') throw error }
-			const raced = this.load()
-			if (!raced) throw new Error('Invalid v2 pairing store')
-			this.adopt(raced)
+		if (saved) { this.adopt(saved); return }
+		this.identity = noise.generateKeypair()
+		this.validateIdentity()
+		this.writeFormat = options.format ?? 2
+		try {
+			this.save([], true)
 			return
+		} catch (error) {
+			// 首建并发：败方看到的可能是独占创建冲突（EEXIST），也可能是 save 的磁盘代际核对
+			// 抛出的 PAIRING_WRITER_STALE（基线为空、磁盘已被胜方写出）。两种都必须接管胜方文件，
+			// 否则并发首建会直接让第二个实例启动失败。
+			if (error?.code !== 'EEXIST' && error?.code !== 'PAIRING_WRITER_STALE') throw error
 		}
-		this.adopt(saved)
+		const raced = this.load()
+		if (!raced) throw new Error('Invalid v2 pairing store')
+		this.adopt(raced)
 	}
 
 	adopt(saved) {

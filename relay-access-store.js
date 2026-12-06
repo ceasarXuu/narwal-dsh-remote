@@ -17,15 +17,13 @@ export const ACCESS_DIR = 'relay-v2'
 const PAIR_ID = /^[0-9a-f]{32}$/
 const KEY = /^[0-9a-f]{64}$/
 const AUTHORITY_ID = /^[0-9a-f]{32}$/
+const CANDIDATE = new RegExp(`^${ACCESS_FILE.replace(/\./g, '\\.')}\\.[0-9a-f]{32}\\.candidate$`)
 const SERVER_ID = /^[A-Za-z0-9._~-]{1,128}$/
 const MAX_ORIGIN = 512
 const RECEIPTS_LIMIT = 16
 
-export const ACCESS_STATES = Object.freeze([
-	'unconfigured', 'provisioning', 'ready', 'legacy-retained', 'legacy-ready',
-	'paused', 'quota_exhausted', 'expired', 'revoked', 'unavailable',
-])
-const STATE_SET = new Set(ACCESS_STATES)
+export const ACCESS_STATES = Object.freeze(['unconfigured', 'provisioning', 'ready', 'legacy-retained', 'legacy-ready',
+	'paused', 'quota_exhausted', 'expired', 'revoked', 'unavailable'])
 const MIGRATION_PHASES = new Set(['prepared', 'committed'])
 const DECISION_PHASES = new Set(['preparing', 'awaiting_phone', 'committed'])
 const DECISION_KINDS = new Set(['keep_legacy', 'keep_current', 'use_account', 'migrate_to_account'])
@@ -33,9 +31,7 @@ const ROUTE_KINDS = new Set(['route-create', 'route-state'])
 const ROUTE_STATE_SET = new Set(['active', 'paused', 'revoked'])
 
 // pendingOps 只接受这几种操作；候选按 kind 白名单收，邀请码永不落盘。
-export const OPERATION_KINDS = Object.freeze([
-	'redeem', 'recover', 'rotate-desktop', 'rotate-account', 'route-create', 'route-state',
-])
+export const OPERATION_KINDS = Object.freeze(['redeem', 'recover', 'rotate-desktop', 'rotate-account', 'route-create', 'route-state'])
 export const OPERATION_CANDIDATES = Object.freeze({
 	redeem: ['accountToken', 'desktopToken'],
 	recover: ['accountToken', 'desktopToken'],
@@ -57,8 +53,6 @@ export class RelayAccessError extends Error {
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 const broken = (code, message) => new RelayAccessError(code, message)
 const fail = message => { throw broken('ACCESS_INVALID', message) }
-
-/* ------------------------------ 字段校验 ------------------------------ */
 
 const matches = pattern => value => typeof value === 'string' && pattern.test(value)
 const isToken = matches(KEY)
@@ -91,9 +85,7 @@ function shape(value, spec, where) {
 /** 只接受完整根 origin；明文仅回环，canonical 统一为 https（回环保留 http）。 */
 export function canonicalOrigin(value) {
 	const bad = message => new RelayAccessError('ACCESS_ORIGIN_INVALID', message)
-	if (typeof value !== 'string' || value.length === 0 || value.length > MAX_ORIGIN) {
-		throw bad('relay origin must be a non-empty string')
-	}
+	if (typeof value !== 'string' || value.length === 0 || value.length > MAX_ORIGIN) throw bad('relay origin must be a non-empty string')
 	let url
 	try { url = new URL(value) } catch { throw bad('relay origin is not a URL') }
 	const secure = url.protocol === 'https:' || url.protocol === 'wss:'
@@ -128,6 +120,7 @@ function operationRule(v) {
 	shape(v, { operationId: isPairId, kind: oneOf([...OPERATION_KINDS], 'pendingOp.kind'), opOrigin: isOrigin,
 		subject: subjectRule, expectedEpoch: isCount, requestHash: isToken, phase: oneOf(['prepared'], 'pendingOp.phase'),
 		expectedRevision: isCount, 'routeId?': isPairId, 'state?': oneOf([...ROUTE_STATE_SET], 'pendingOp.state'),
+		'expectedAccountEpoch?': isCount, 'expectedDesktopEpoch?': isCount, 'expectedRouteEpoch?': isCount,
 		'routeDecision?': decisionRule, candidates: plain => plain }, 'pendingOp')
 	if (Object.keys(v.subject).length === 0) fail('pendingOp.subject must name a pairId/phoneKey/ownerId')
 	if (v.state !== undefined && v.kind !== 'route-state') fail('pendingOp.state is only for route-state')
@@ -144,14 +137,8 @@ export function validateAccessState(state) {
 	shape(state, { format: oneOf([ACCESS_FORMAT], 'access.format'), migration: nullable(migrationRule),
 		policy: r => shape(r, { enabled: isBool, defaultAllowRelay: isBool, targetOrigin: nullable(isOrigin) }, 'policy'),
 		accounts: isPlain, devices: isPlain, pendingOps: isList, receipts: isList }, 'access')
-	for (const [key, value] of Object.entries(state.accounts)) {
-		isOrigin(key)
-		accountRule(value)
-	}
-	for (const [key, value] of Object.entries(state.devices)) {
-		isPairId(key)
-		deviceRule(value)
-	}
+	for (const [key, value] of Object.entries(state.accounts)) { isOrigin(key); accountRule(value) }
+	for (const [key, value] of Object.entries(state.devices)) { isPairId(key); deviceRule(value) }
 	for (const [list, where, validate] of [[state.pendingOps, 'pendingOps', operationRule], [state.receipts, 'receipts', receiptRule]]) {
 		const seen = new Set()
 		for (const item of list) {
@@ -197,9 +184,7 @@ function assertExpected(base, expected) {
 		if (base.devices[pairId]?.revision === revision) continue
 		throw new RelayAccessError('ACCESS_REVISION_CONFLICT', `stale revision for ${pairId}`, { pairId, expected: revision })
 	}
-	if (expected?.migrationPhase !== undefined && base.migration?.phase !== expected.migrationPhase) {
-		throw new RelayAccessError('ACCESS_REVISION_CONFLICT', 'stale migration phase')
-	}
+	if (expected?.migrationPhase !== undefined && base.migration?.phase !== expected.migrationPhase) throw new RelayAccessError('ACCESS_REVISION_CONFLICT', 'stale migration phase')
 }
 
 /** 补齐 authorityId 并递增 revision：新设备从 1 开始；内容变化 +1；不得回退或换 authorityId。 */
@@ -212,9 +197,7 @@ export function applyRevisionBumps(base, next) {
 			continue
 		}
 		if (!isAuthority(device.authorityId ?? '')) device.authorityId = previous.authorityId
-		if (device.authorityId !== previous.authorityId) {
-			throw new RelayAccessError('ACCESS_AUTHORITY_CONFLICT', `authorityId for ${pairId} may not be replaced`, { pairId })
-		}
+		if (device.authorityId !== previous.authorityId) throw new RelayAccessError('ACCESS_AUTHORITY_CONFLICT', `authorityId for ${pairId} may not be replaced`, { pairId })
 		if (device.revision < previous.revision) throw new RelayAccessError('ACCESS_REVISION_CONFLICT', `revision for ${pairId} went backwards`, { pairId })
 		if (device.revision === previous.revision && deviceProjection(previous) !== deviceProjection(device)) device.revision += 1
 	}
@@ -226,16 +209,31 @@ function stable(value) {
 	return JSON.stringify(value)
 }
 
-const bindingsFrom = state => Object.fromEntries(Object.entries(state.devices).map(([pairId, d]) =>
-	[pairId, { phoneKey: d.phoneKey ?? null, authorityId: d.authorityId, maxRevision: d.revision }]))
+/** 水位按「每配对历史最高」重造而非按 next.devices 重建：删设备不得抹掉高水位（否则可低号复活）。 */
+const bindingsFrom = (next, previous = {}, { reset = false } = {}) => {
+	const bindings = structuredClone(previous.bindings ?? {})
+	for (const [pairId, device] of Object.entries(next.devices)) {
+		const entry = reset ? undefined : bindings[pairId]
+		bindings[pairId] = {
+			phoneKey: entry?.phoneKey ?? device.phoneKey ?? null, authorityId: device.authorityId,
+			maxRevision: Math.max(entry?.maxRevision ?? device.revision, device.revision),
+		}
+	}
+	return bindings
+}
 
+/** 去掉 undefined 字段；undefined 不能进规范化内容，否则 relabel 前后哈希会漂移。 */
+const defined = object => Object.fromEntries(Object.entries(object).filter(([, value]) => value !== undefined))
+
+/** 只有「要发出去什么」进哈希；expected* 代际是本地 CAS 守卫不参与。哈希由内容重算，不信任传入值。 */
 function operationFrom(input) {
-	const content = { kind: input?.kind, opOrigin: input?.opOrigin, subject: { ...(input?.subject ?? {}) },
+	const content = defined({ kind: input?.kind, opOrigin: input?.opOrigin, subject: { ...(input?.subject ?? {}) },
 		expectedEpoch: input?.expectedEpoch, routeId: input?.routeId, state: input?.state,
-		routeDecision: input?.routeDecision, candidates: input?.candidates ?? {} }
-	for (const key of Object.keys(content)) if (content[key] === undefined) delete content[key]
-	return { operationId: input?.operationId ?? randomBytes(16).toString('hex'), ...content,
-		requestHash: input?.requestHash ?? sha256Hex(Buffer.from(stable(content), 'utf8')),
+		routeDecision: input?.routeDecision, candidates: input?.candidates ?? {} })
+	const epochs = defined({ expectedAccountEpoch: input?.expectedAccountEpoch,
+		expectedDesktopEpoch: input?.expectedDesktopEpoch, expectedRouteEpoch: input?.expectedRouteEpoch })
+	return { operationId: input?.operationId ?? randomBytes(16).toString('hex'), ...content, ...epochs,
+		requestHash: sha256Hex(Buffer.from(stable(content), 'utf8')),
 		phase: 'prepared', expectedRevision: input?.expectedRevision ?? 0 }
 }
 
@@ -276,11 +274,14 @@ export class RelayAccessStore {
 		return raw === null ? emptyWatermark() : this.#parse(raw, true)
 	}
 
-	#candidatePath(transactionId) {
-		return transactionId ? join(this.dir, `${ACCESS_FILE}.${transactionId}.candidate`) : null
-	}
-	/** access 必须与水位属于同一次发布；匹配的暂存候选会被前滚落盘（adopt=false 仅校验）。 */
-	#verify(watermark, { adopt = true } = {}) {
+	#candidatePath(transactionId) { return transactionId ? join(this.dir, `${ACCESS_FILE}.${transactionId}.candidate`) : null }
+
+	/**
+	 * access 必须与水位属于同一次发布。前滚是「读校验 + rename」的复合动作，必须在持有
+	 * state.lock 时做；公开的 verify() 只读校验（不 adopt），否则锁外 rename 会与并发发布
+	 * 互相覆盖。持锁路径（update/writeLocked/repair）走 adopt 版本。
+	 */
+	#verify(watermark, { adopt = false } = {}) {
 		const reset = (message, missing = false) => new RelayAccessError('ACCESS_RESET_REQUIRED', message, { missing })
 		const hasDigest = watermark.accessSha256 !== null && watermark.transactionId !== null
 		let bytes = this.#read(this.file)
@@ -302,58 +303,52 @@ export class RelayAccessStore {
 		const state = this.#parse(bytes)
 		for (const [pairId, device] of Object.entries(state.devices)) {
 			const entry = watermark.bindings[pairId]
-			if (!entry || entry.authorityId !== device.authorityId || entry.phoneKey !== (device.phoneKey ?? null)) {
-				throw reset(`access binding for ${pairId} does not match its watermark`)
-			}
+			if (!entry || entry.authorityId !== device.authorityId || entry.phoneKey !== (device.phoneKey ?? null)) throw reset(`access binding for ${pairId} does not match its watermark`)
 			if (device.revision > entry.maxRevision) throw reset(`revision for ${pairId} is ahead of its watermark`)
 		}
 		return state
 	}
 
-	/** 水位校验并前滚后的视图：null 表示从未发布；摘要/事务不匹配抛 ACCESS_RESET_REQUIRED。 */
-	verify() {
-		return this.#verify(this.loadWatermark())
-	}
+	/** 只读视图（null = 从未发布；不匹配抛 ACCESS_RESET_REQUIRED），不写入。 */
+	verify() { return this.#verify(this.loadWatermark(), { adopt: false }) }
+
+	/** 锁内视图：调用方已持有 state.lock，允许把与水位精确匹配的崩溃候选前滚落盘。 */
+	verifyLocked() { return this.#verify(this.loadWatermark(), { adopt: true }) }
 
 	/** 只在已持有共享 state.lock 时调用（迁移流程用）；否则请走 update()。 */
-	writeLocked(state) {
-		return this.#publishLocked(state)
-	}
+	writeLocked(state) { return this.#publishLocked(state) }
 
-	/** 发布事务：durable 候选 → durable 水位 → rename → fsync 目录；陈旧写入直接拒绝。 */
+	/** 锁内前滚崩溃窗口（水位已 durable、rename 未完成）。 */
+	async repair() { return this.#locked(async () => this.verifyLocked()) }
+
+	/** 发布事务：durable 候选 → durable 水位 → rename → fsync 目录。 */
 	#publishLocked(state, { reset = false } = {}) {
 		const previous = this.loadWatermark()
 		const next = structuredClone(state)
 		for (const [pairId, device] of Object.entries(next.devices)) {
-			if (!isAuthority(device.authorityId ?? '')) {
-				device.authorityId = (reset ? undefined : previous.bindings[pairId]?.authorityId) ?? newAuthorityId()
-			}
+			if (!isAuthority(device.authorityId ?? '')) device.authorityId = (reset ? undefined : previous.bindings[pairId]?.authorityId) ?? newAuthorityId()
 		}
 		validateAccessState(next)
 		if (!reset) {
-			this.#verify(previous)
+			// 持锁发布：先前滚水位匹配的候选，再按同一基线校验并写下一份。
+			this.#verify(previous, { adopt: true })
 			for (const [pairId, device] of Object.entries(next.devices)) {
 				const entry = previous.bindings[pairId]
 				if (!entry) continue
-				if (entry.authorityId !== device.authorityId) {
-					throw new RelayAccessError('ACCESS_AUTHORITY_CONFLICT', `authorityId for ${pairId} may not change without reset`, { pairId })
-				}
-				if (device.revision < entry.maxRevision) {
-					throw new RelayAccessError('ACCESS_REVISION_REGRESSION', `revision for ${pairId} is below the watermark`, { pairId })
-				}
+				if (entry.authorityId !== device.authorityId) throw new RelayAccessError('ACCESS_AUTHORITY_CONFLICT', `authorityId for ${pairId} may not change without reset`, { pairId })
+				if (device.revision < entry.maxRevision) throw new RelayAccessError('ACCESS_REVISION_REGRESSION', `revision for ${pairId} is below the watermark`, { pairId })
 			}
 		}
 		assertPrivateDirectory(this.dir)
-		for (const name of readdirNames(this.dir)) {
-			if (/^access-v1\.json\.[0-9a-f]{32}\.candidate$/.test(name)) rmSync(join(this.dir, name), { force: true })
-		}
+		for (const name of readdirNames(this.dir)) if (CANDIDATE.test(name)) rmSync(join(this.dir, name), { force: true })
 		const payload = JSON.stringify(next)
 		const transactionId = randomBytes(16).toString('hex')
 		const candidate = this.#candidatePath(transactionId)
 		writeFileDurableSync(candidate, payload, { mode: 0o600, hooks: this.hooks })
 		const watermark = validateWatermark({
 			format: 1, commitSeq: previous.commitSeq + 1, transactionId,
-			accessSha256: sha256Hex(Buffer.from(payload, 'utf8')), bindings: bindingsFrom(next),
+			accessSha256: sha256Hex(Buffer.from(payload, 'utf8')),
+			bindings: bindingsFrom(next, previous, { reset }),
 		})
 		writeFileDurableSync(this.watermarkFile, JSON.stringify(watermark), { mode: 0o600, hooks: this.hooks })
 		this.hooks.publishAfterWatermark?.(this.file, 'publishAfterWatermark')
@@ -369,14 +364,12 @@ export class RelayAccessStore {
 		return withStateLock(this.lockPath, operation, { waitMs: this.waitMs })
 	}
 
-	/** 串行读改写：`mutate` 返回 `{state, expected}`；基线已过水位校验与前滚，revision 不符即冲突。 */
+	/** 串行读改写：`mutate` 返回 `{state, expected}`；基线已过水位校验/前滚，revision 不符即冲突。 */
 	async update(readCurrent, mutate) {
-		if (typeof readCurrent !== 'function' || typeof mutate !== 'function') {
-			throw new RelayAccessError('ACCESS_ARGUMENT_INVALID', 'update requires readCurrent and mutate functions')
-		}
+		if (typeof readCurrent !== 'function' || typeof mutate !== 'function') throw new RelayAccessError('ACCESS_ARGUMENT_INVALID', 'update requires readCurrent and mutate functions')
 		return this.#locked(async () => {
 			// 锁内以「水位校验并已前滚」的状态为准，避免崩溃窗口里读到旧文件后按旧基线写回。
-			const base = validateAccessState(this.#verify(this.loadWatermark()) ?? (await readCurrent()) ?? emptyAccessState())
+			const base = validateAccessState(this.verifyLocked() ?? (await readCurrent()) ?? emptyAccessState())
 			const result = await mutate(structuredClone(base))
 			const next = validateAccessState(result?.state ?? result)
 			assertExpected(base, result?.expected)
@@ -385,19 +378,29 @@ export class RelayAccessStore {
 		})
 	}
 
-	/** 出网前持久化操作 intent（主体/预期代际/请求哈希/候选）；未知 origin 与邀请码一律拒绝。 */
+	/** 出网前持久化 intent；未知 origin 与邀请码一律拒绝。先查已完成回执，已确认过就幂等返回不再出网。 */
 	async prepareOperation(operation) {
 		const buried = operationFrom(operation)
 		return this.update(() => this.load(), current => {
-			if (!knownOrigin(current, buried.opOrigin)) {
-				throw new RelayAccessError('ACCESS_ORIGIN_UNKNOWN', 'pending operation targets an unknown origin')
+			const receipt = current.receipts.find(item => item.operationId === buried.operationId)
+			if (receipt) {
+				if (receipt.requestHash !== buried.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'operationId already completed with different content')
+				return current
 			}
+			if (!knownOrigin(current, buried.opOrigin)) throw new RelayAccessError('ACCESS_ORIGIN_UNKNOWN', 'pending operation targets an unknown origin')
 			const existing = current.pendingOps.find(item => item.operationId === buried.operationId)
 			if (existing) {
 				if (existing.requestHash !== buried.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'operationId reused with different content')
 				return current
 			}
-			const prepared = { ...buried, expectedRevision: operation?.expectedRevision ?? current.devices[buried.subject.pairId]?.revision ?? 0 }
+			const prepared = defined({
+				...buried,
+				expectedRevision: operation?.expectedRevision ?? current.devices[buried.subject.pairId]?.revision ?? 0,
+				// 默认从当前状态推导「准备时看到的代际」，使回包端无需重复传参也能 CAS。
+				expectedAccountEpoch: buried.expectedAccountEpoch ?? current.accounts[buried.opOrigin]?.accountEpoch,
+				expectedDesktopEpoch: buried.expectedDesktopEpoch ?? current.accounts[buried.opOrigin]?.desktopEpoch,
+				expectedRouteEpoch: buried.expectedRouteEpoch ?? current.devices[buried.subject.pairId]?.route?.routeEpoch ?? 0,
+			})
 			operationRule(prepared)
 			return { state: { ...current, pendingOps: [...current.pendingOps, prepared] } }
 		})
@@ -405,22 +408,23 @@ export class RelayAccessStore {
 
 	/** 服务确认后绑定：核对主体/代际/请求哈希/决定，按 prepare 时 revision 做 CAS 并写幂等回执。 */
 	async commitOperation(operationId, binding = {}) {
+		const requestHash = binding.requestHash ?? binding.hash
 		return this.update(() => this.load(), current => {
 			const operation = current.pendingOps.find(item => item.operationId === operationId)
 			if (!operation) {
 				const receipt = current.receipts.find(item => item.operationId === operationId)
 				if (!receipt) throw new RelayAccessError('ACCESS_OPERATION_UNKNOWN', 'pending operation not found', { operationId })
-				if (binding.requestHash !== undefined && binding.requestHash !== receipt.requestHash) {
-					throw broken('ACCESS_OPERATION_CONFLICT', 'replay carries a different request hash')
-				}
+				if (requestHash !== undefined && requestHash !== receipt.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'replay carries a different request hash')
 				return current
 			}
-			if (binding.requestHash !== undefined && binding.requestHash !== operation.requestHash) {
-				throw broken('ACCESS_OPERATION_CONFLICT', 'request hash does not match the prepared operation')
-			}
-			if (binding.decision !== undefined && stable(binding.decision) !== stable(operation.routeDecision ?? null)) {
-				throw broken('ACCESS_OPERATION_CONFLICT', 'route decision does not match the prepared operation')
-			}
+			// 回包必须携带准备时的请求哈希：省略即无法证明「这就是那次出网的结果」，
+			// 任何晚到/串单回包都会被当成合法提交。
+			if (requestHash === undefined) throw broken('ACCESS_ARGUMENT_INVALID', 'commitOperation requires the prepared request hash')
+			if (requestHash !== operation.requestHash) throw broken('ACCESS_OPERATION_CONFLICT', 'request hash does not match the prepared operation')
+			const decision = binding.decision
+			// 迁移类决定必须随回包显式带上并逐一比对：省略等于允许把别的决定写进这条 intent。
+			if (operation.routeDecision !== undefined && decision === undefined) throw broken('ACCESS_ARGUMENT_INVALID', 'commitOperation requires the prepared route decision')
+			if (decision !== undefined && stable(decision) !== stable(operation.routeDecision ?? null)) throw broken('ACCESS_OPERATION_CONFLICT', 'route decision does not match the prepared operation')
 			const next = structuredClone(current)
 			const receipt = { operationId, requestHash: operation.requestHash, committedAt: Date.now(), account: null, route: null }
 			if (binding.account) bindAccount(next, operation, binding.account, receipt)
@@ -432,35 +436,32 @@ export class RelayAccessStore {
 		})
 	}
 
-	/** 显式恢复入口（唯一可整体替换状态与水位的位置）；须由 Host 明确调用，绝不从备份复权。 */
+	/** 显式恢复入口（唯一可整体替换状态与水位的位置）；须由 Host 明确调用。 */
 	async resetAccess(state, { reason } = {}) {
-		if (typeof reason !== 'string' || reason.trim().length === 0) {
-			throw new RelayAccessError('ACCESS_ARGUMENT_INVALID', 'resetAccess requires a reason')
-		}
+		if (typeof reason !== 'string' || reason.trim().length === 0) throw new RelayAccessError('ACCESS_ARGUMENT_INVALID', 'resetAccess requires a reason')
 		return this.#locked(async () => this.#publishLocked(validateAccessState(state), { reset: true }))
 	}
 }
 
-function knownOrigin(state, origin) {
-	return state.policy.targetOrigin === origin || Object.hasOwn(state.accounts, origin)
-}
+const knownOrigin = (state, origin) => state.policy.targetOrigin === origin || Object.hasOwn(state.accounts, origin)
 
 /** 账户绑定：核对 origin/owner 主体与预期代际，旧 epoch 已变即拒绝（晚到操作不得覆盖新授权）。 */
 function bindAccount(state, operation, account, receipt) {
 	if (canonicalOrigin(account.origin) !== operation.opOrigin) throw broken('ACCESS_ORIGIN_MISMATCH', 'account origin does not match the operation')
-	if (operation.subject.ownerId !== undefined && operation.subject.ownerId !== account.ownerId) {
-		throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner does not match the operation subject')
-	}
+	if (operation.subject.ownerId !== undefined && operation.subject.ownerId !== account.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner does not match the operation subject')
 	const previous = state.accounts[operation.opOrigin]
-	if (previous && previous.accountEpoch !== operation.expectedEpoch) {
-		throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
-	}
+	// 桌面轮换必须同时核对 account 与 desktop 两个代际：只比 account 代会让「同一 account
+	// 代、desktop 已换代」的旧回包把一次已被取代的轮换确认回来。
+	if (previous && operation.kind === 'rotate-desktop') {
+		if (operation.expectedAccountEpoch !== undefined && previous.accountEpoch !== operation.expectedAccountEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
+		if (previous.desktopEpoch !== operation.expectedDesktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop epoch changed since preparation')
+		if (account.desktopEpoch <= previous.desktopEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'desktop rotation did not advance the desktop epoch')
+	} else if (previous && previous.accountEpoch !== operation.expectedEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'account epoch changed since preparation')
 	state.accounts[operation.opOrigin] = {
-		ownerId: account.ownerId, relayDesktopId: account.relayDesktopId,
+		ownerId: account.ownerId, relayDesktopId: account.relayDesktopId, accountEpoch: account.accountEpoch,
 		accountToken: account.accountToken ?? operation.candidates.accountToken,
 		desktopToken: account.desktopToken ?? operation.candidates.desktopToken,
-		accountEpoch: account.accountEpoch, desktopEpoch: account.desktopEpoch,
-		verificationState: account.verificationState ?? 'verified',
+		desktopEpoch: account.desktopEpoch, verificationState: account.verificationState ?? 'verified',
 	}
 	receipt.account = { origin: operation.opOrigin, ownerId: account.ownerId, relayDesktopId: account.relayDesktopId }
 }
@@ -470,16 +471,18 @@ function bindRoute(state, operation, binding, receipt) {
 	const route = binding.route
 	const device = state.devices[binding.device]
 	if (!device) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'route binding requires a known device')
-	if (operation.subject.pairId !== undefined && operation.subject.pairId !== binding.device) {
-		throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'route device does not match the operation subject')
-	}
-	if (operation.subject.phoneKey !== undefined && operation.subject.phoneKey !== device.phoneKey) {
-		throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'phoneKey does not match the operation subject')
-	}
+	if (operation.subject.pairId !== undefined && operation.subject.pairId !== binding.device) throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'route device does not match the operation subject')
+	if (operation.subject.phoneKey !== undefined && operation.subject.phoneKey !== device.phoneKey) throw new RelayAccessError('ACCESS_SUBJECT_MISMATCH', 'phoneKey does not match the operation subject')
 	if (canonicalOrigin(route.origin) !== operation.opOrigin) throw broken('ACCESS_ORIGIN_MISMATCH', 'route origin does not match the operation')
-	if (operation.routeId !== undefined && operation.routeId !== route.routeId) {
-		throw broken('ACCESS_OPERATION_CONFLICT', 'route binding id does not match the operation')
-	}
+	// 路由落在某个已恢复账户的 origin 上时，必须仍是准备时核对过的该 origin/owner：
+	// A 的 route/preparedSecrets 不能被 B 或换主后的同 origin 账户接管。
+	const owner = state.accounts[operation.opOrigin]
+	if (operation.subject.ownerId !== undefined && owner && owner.ownerId !== operation.subject.ownerId) throw broken('ACCESS_SUBJECT_MISMATCH', 'account owner changed since preparation')
+	// 路由代际同样要 CAS：准备后 routeEpoch 已被推进（晚到回包/并发换 token）就不得再写结果。
+	const previousEpoch = device.route?.routeEpoch ?? 0
+	if (operation.expectedRouteEpoch !== previousEpoch) throw broken('ACCESS_EPOCH_CONFLICT', 'route epoch changed since preparation')
+	if (route.routeEpoch !== previousEpoch + 1) throw broken('ACCESS_EPOCH_CONFLICT', 'route result does not advance the route epoch')
+	if (operation.routeId !== undefined && operation.routeId !== route.routeId) throw broken('ACCESS_OPERATION_CONFLICT', 'route binding id does not match the operation')
 	const resume = route.resume ?? operation.candidates.resume
 	state.devices[binding.device] = {
 		...device,
