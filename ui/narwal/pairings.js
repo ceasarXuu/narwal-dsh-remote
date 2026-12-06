@@ -74,21 +74,6 @@ function LocalWebSharing({ token, onUpdate, t }) {
 		React.createElement('button', { type: 'button', style: btn, disabled: busy, onClick: () => setDraft(null) }, t('cancel')))
 }
 
-function RelayInviteField({ value, relayUrl, t, onChange }) {
-	const id = 'narwal-relay-invite'
-	return React.createElement('div', { style: { marginBottom: 12 } },
-		React.createElement('label', { htmlFor: id, style: { ...sub, display: 'block', marginBottom: 4 } }, t('relayInviteLabel')),
-		React.createElement('input', {
-			id, type: 'text', value, spellCheck: false, autoComplete: 'off', placeholder: relayUrl,
-			style: {
-				width: '100%', boxSizing: 'border-box', padding: '5px 8px', fontSize: 12, borderRadius: 6,
-				border: '1px solid var(--dsw-alias-border-l2, #ccc)', background: 'transparent', color: 'inherit', outline: 'none',
-			},
-			onChange: event => onChange(event.target.value),
-		}),
-		React.createElement('div', { style: { ...sub, marginTop: 4 } }, t('relayInviteHint').replace('{relay}', relayUrl)))
-}
-
 function DeviceRow(props) {
 	const { token, online, open, first, port, t, onToggle, onRemove, onRename, onWebUpdate } = props
 	return React.createElement('div', { style: first ? null : { borderTop: border } },
@@ -165,8 +150,6 @@ export function NarwalPairings({ t, port }) {
 	const [traffic, setTraffic] = useState(null)
 	const [openId, setOpenId] = useState(null)
 	const [failed, setFailed] = useState(null)
-	const [invite, setInvite] = useState('')
-	const [relayUrl, setRelayUrl] = useState('astropath.work')
 	const stopRef = useRef(false)
 	const secretRef = useRef('')
 	const base = `http://${bridgeHost}:${port}`
@@ -181,9 +164,6 @@ export function NarwalPairings({ t, port }) {
 			secretRef.current = list[0]?.secret ?? ''
 			if (stopRef.current) return
 			setTokens(list)
-			// 只展示默认中继域名（origin），凭据仍只留在桌面配对记录里。
-			const origin = typeof body?.relayUrl === 'string' ? body.relayUrl.replace(/^[a-z]+:\/\//, '') : ''
-			if (origin) setRelayUrl(origin)
 			const limit = Number.isSafeInteger(body?.maxPairings) && body.maxPairings > 0 ? body.maxPairings : null
 			setMaxPairings(limit)
 			if (limit !== null && list.length < limit) setFailed(error => error === 'pairingLimit' ? null : error)
@@ -218,8 +198,8 @@ export function NarwalPairings({ t, port }) {
 			if (!res.ok) {
 				setFailed(res.status === 409 && result?.error === 'pairing-limit'
 					? 'pairingLimit'
-					: res.status === 422 && result?.error === 'relay-invite-unavailable'
-						? 'relayInviteUnavailable'
+					: res.status === 503 && result?.error === 'pairing-frozen'
+						? 'pairingFrozen'
 						: 'failed')
 				return null
 			}
@@ -235,15 +215,11 @@ export function NarwalPairings({ t, port }) {
 		const used = new Set((tokens ?? []).map((x) => x.label))
 		let n = 1
 		while (used.has(`${t('deviceName')}(${n})`)) n += 1
-		// 邀请码留空就是原有的纯直连配对；填入才为该配对启用加密中继。
-		const code = invite.trim()
-		const payload = { action: 'create', label: `${t('deviceName')}(${n})` }
-		if (code) payload.relay = { invite: code }
-		const created = await post(payload)
+		// 新配对始终是纯直连：邀请里不再有任何中继凭据或邀请码。
+		const created = await post({ action: 'create', label: `${t('deviceName')}(${n})` })
 		if (created?.id) {
 			if (created.secret && !secretRef.current) secretRef.current = created.secret
 			setOpenId(created.id)
-			if (code) setInvite('')
 		}
 		await refresh()
 	}
@@ -265,7 +241,6 @@ export function NarwalPairings({ t, port }) {
 	const full = maxPairings !== null && (tokens?.length ?? 0) >= maxPairings
 
 	return React.createElement(React.Fragment, null,
-		tokens !== null ? React.createElement(RelayInviteField, { value: invite, relayUrl, t, onChange: setInvite }) : null,
 		tokens === null
 			? React.createElement('div', { style: sub }, t('unavailable'))
 			: tokens.length === 0

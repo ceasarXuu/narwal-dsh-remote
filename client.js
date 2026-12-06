@@ -51,6 +51,7 @@ var en = {
   emptyAction: "Generate pairing QR code",
   devices: "Paired devices",
   pairingLimit: "All pairing slots are in use. Remove a device to pair another.",
+  pairingFrozen: "The relay upgrade has not finished yet, so new pairings are paused. Restart DSH to retry; existing devices still connect directly.",
   waitingForScan: "Waiting for a scan",
   codeExpiry: "New codes expire 10 minutes after creation.",
   online: "Online",
@@ -64,9 +65,6 @@ var en = {
   rename: "Rename",
   unavailable: "Narwal service is starting up\u2026",
   failed: "Operation failed",
-  relayInviteLabel: "Relay invite code (optional)",
-  relayInviteHint: "Default relay {relay}. Leave it empty for a direct pairing, or enter a one-time invite code to use the encrypted relay for the new pairing.",
-  relayInviteUnavailable: "Relay invite code is invalid, already used, or expired.",
   relayEnabled: "Relay enabled",
   trafficTitle: "Traffic usage",
   trafficRange: "Last 30 days \xB7 desktop to phone",
@@ -116,6 +114,7 @@ var zh = {
   emptyAction: "\u751F\u6210\u914D\u5BF9\u4E8C\u7EF4\u7801",
   devices: "\u5DF2\u914D\u5BF9\u8BBE\u5907",
   pairingLimit: "\u914D\u5BF9\u540D\u989D\u5DF2\u6EE1\u3002\u8BF7\u79FB\u9664\u4E00\u53F0\u8BBE\u5907\u540E\u518D\u6DFB\u52A0\u3002",
+  pairingFrozen: "\u4E2D\u7EE7\u5347\u7EA7\u5C1A\u672A\u5B8C\u6210\uFF0C\u6682\u65F6\u4E0D\u80FD\u65B0\u589E\u914D\u5BF9\u3002\u91CD\u542F DSH \u4F1A\u91CD\u8BD5\uFF1B\u5DF2\u914D\u5BF9\u8BBE\u5907\u4ECD\u53EF\u76F4\u8FDE\u3002",
   waitingForScan: "\u5F85\u626B\u7801",
   codeExpiry: "\u65B0\u4E8C\u7EF4\u7801\u751F\u6210\u540E 10 \u5206\u949F\u5185\u6709\u6548\u3002",
   online: "\u5728\u7EBF",
@@ -129,9 +128,6 @@ var zh = {
   rename: "\u91CD\u547D\u540D",
   unavailable: "Narwal \u670D\u52A1\u6B63\u5728\u542F\u52A8\u2026",
   failed: "\u64CD\u4F5C\u5931\u8D25",
-  relayInviteLabel: "Relay \u9080\u8BF7\u7801\uFF08\u53EF\u9009\uFF09",
-  relayInviteHint: "\u9ED8\u8BA4\u4E2D\u7EE7 {relay}\u3002\u7559\u7A7A\u4E3A\u76F4\u8FDE\u914D\u5BF9\uFF1B\u586B\u5165\u4E00\u6B21\u6027\u9080\u8BF7\u7801\u5373\u4E3A\u65B0\u914D\u5BF9\u542F\u7528\u52A0\u5BC6\u4E2D\u7EE7\u3002",
-  relayInviteUnavailable: "Relay \u9080\u8BF7\u7801\u65E0\u6548\u3001\u5DF2\u4F7F\u7528\u6216\u5DF2\u8FC7\u671F\u3002",
   relayEnabled: "Relay \u5DF2\u542F\u7528",
   trafficTitle: "\u6D41\u91CF\u7EDF\u8BA1",
   trafficRange: "\u6700\u8FD1 30 \u5929 \xB7 \u684C\u9762\u53D1\u9001\u5230\u624B\u673A",
@@ -541,35 +537,6 @@ function LocalWebSharing({ token, onUpdate, t }) {
     import_react2.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => setDraft(null) }, t("cancel"))
   );
 }
-function RelayInviteField({ value, relayUrl, t, onChange }) {
-  const id = "narwal-relay-invite";
-  return import_react2.default.createElement(
-    "div",
-    { style: { marginBottom: 12 } },
-    import_react2.default.createElement("label", { htmlFor: id, style: { ...sub, display: "block", marginBottom: 4 } }, t("relayInviteLabel")),
-    import_react2.default.createElement("input", {
-      id,
-      type: "text",
-      value,
-      spellCheck: false,
-      autoComplete: "off",
-      placeholder: relayUrl,
-      style: {
-        width: "100%",
-        boxSizing: "border-box",
-        padding: "5px 8px",
-        fontSize: 12,
-        borderRadius: 6,
-        border: "1px solid var(--dsw-alias-border-l2, #ccc)",
-        background: "transparent",
-        color: "inherit",
-        outline: "none"
-      },
-      onChange: (event) => onChange(event.target.value)
-    }),
-    import_react2.default.createElement("div", { style: { ...sub, marginTop: 4 } }, t("relayInviteHint").replace("{relay}", relayUrl))
-  );
-}
 function DeviceRow(props) {
   const { token, online, open, first, port, t, onToggle, onRemove, onRename, onWebUpdate } = props;
   return import_react2.default.createElement(
@@ -691,8 +658,6 @@ function NarwalPairings({ t, port }) {
   const [traffic, setTraffic] = (0, import_react2.useState)(null);
   const [openId, setOpenId] = (0, import_react2.useState)(null);
   const [failed, setFailed] = (0, import_react2.useState)(null);
-  const [invite, setInvite] = (0, import_react2.useState)("");
-  const [relayUrl, setRelayUrl] = (0, import_react2.useState)("astropath.work");
   const stopRef = (0, import_react2.useRef)(false);
   const secretRef = (0, import_react2.useRef)("");
   const base = `http://${bridgeHost}:${port}`;
@@ -706,8 +671,6 @@ function NarwalPairings({ t, port }) {
       secretRef.current = list[0]?.secret ?? "";
       if (stopRef.current) return;
       setTokens(list);
-      const origin = typeof body?.relayUrl === "string" ? body.relayUrl.replace(/^[a-z]+:\/\//, "") : "";
-      if (origin) setRelayUrl(origin);
       const limit = Number.isSafeInteger(body?.maxPairings) && body.maxPairings > 0 ? body.maxPairings : null;
       setMaxPairings(limit);
       if (limit !== null && list.length < limit) setFailed((error) => error === "pairingLimit" ? null : error);
@@ -741,7 +704,7 @@ function NarwalPairings({ t, port }) {
       });
       const result = await res.json().catch(() => null);
       if (!res.ok) {
-        setFailed(res.status === 409 && result?.error === "pairing-limit" ? "pairingLimit" : res.status === 422 && result?.error === "relay-invite-unavailable" ? "relayInviteUnavailable" : "failed");
+        setFailed(res.status === 409 && result?.error === "pairing-limit" ? "pairingLimit" : res.status === 503 && result?.error === "pairing-frozen" ? "pairingFrozen" : "failed");
         return null;
       }
       setFailed(null);
@@ -755,14 +718,10 @@ function NarwalPairings({ t, port }) {
     const used = new Set((tokens ?? []).map((x) => x.label));
     let n = 1;
     while (used.has(`${t("deviceName")}(${n})`)) n += 1;
-    const code = invite.trim();
-    const payload = { action: "create", label: `${t("deviceName")}(${n})` };
-    if (code) payload.relay = { invite: code };
-    const created = await post(payload);
+    const created = await post({ action: "create", label: `${t("deviceName")}(${n})` });
     if (created?.id) {
       if (created.secret && !secretRef.current) secretRef.current = created.secret;
       setOpenId(created.id);
-      if (code) setInvite("");
     }
     await refresh();
   };
@@ -785,7 +744,6 @@ function NarwalPairings({ t, port }) {
   return import_react2.default.createElement(
     import_react2.default.Fragment,
     null,
-    tokens !== null ? import_react2.default.createElement(RelayInviteField, { value: invite, relayUrl, t, onChange: setInvite }) : null,
     tokens === null ? import_react2.default.createElement("div", { style: sub }, t("unavailable")) : tokens.length === 0 ? import_react2.default.createElement(
       "div",
       { style: { ...card, padding: "32px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 } },

@@ -1,8 +1,7 @@
 // #9 D1 定向测试（设计 3.1/3.2）：format 2 旧行为、format 3 白名单、逐写点崩溃、防回退水位、
 // 晚到操作、pending 交付门禁、no-follow、目录 fsync、SIGKILL 重开。只用临时目录。
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -11,95 +10,13 @@ import test from 'node:test'
 import { RelayPairingStore, withStateLock, writeFileDurableSync, acquireFileLockSync, FileLockTimeoutError } from '../relay-pairing-store.js'
 import { ACCESS_STATES, RelayAccessStore, canonicalOrigin, emptyAccessState, emptyWatermark, newAuthorityId, validateAccessState } from '../relay-access-store.js'
 import { BACKUP_FILE, commitPairingUpgrade, preparePairingUpgrade, readDesktopRelayState, readLegacyPendingPhone } from '../relay-pairing-migration.js'
-
-const KEY_A = 'a'.repeat(64), KEY_B = 'b'.repeat(64), HOST_TOKEN = 'c'.repeat(64), HOST_RESUME = 'd'.repeat(64)
-const PHONE_TOKEN = 'e'.repeat(64), PHONE_RESUME = 'f'.repeat(64), PHONE_KEY = '9'.repeat(64)
-const ORIGIN = 'https://astropath.work', PAIR_ID = '1'.repeat(32), PENDING_ID = '2'.repeat(32), CREATED = '2026-12-05T12:00:00.000Z'
-const stubNoise = { generateKeypair: () => ({ privateKey: KEY_A, publicKey: KEY_B }) }
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
-const readText = file => readFileSync(file, 'utf8')
-const readJson = file => JSON.parse(readText(file))
-const at = (profile, name) => join(profile, 'relay-v2', name)
-const stateDir = profile => at(profile, '')
-const pairingsFile = profile => at(profile, 'pairings.json')
-const accessFile = profile => at(profile, 'access-v1.json')
-const watermarkFile = profile => at(profile, 'access-watermark-v1.json')
-const backupFile = profile => at(profile, BACKUP_FILE)
-const repoRoot = new URL('../', import.meta.url).pathname
-const isCode = code => error => error.code === code
-const rejectsCode = (promise, code) => assert.rejects(promise, isCode(code)), throwsCode = (fn, code) => assert.throws(fn, isCode(code))
-/** macOS tmpdir 含 /var → /private/var 软链接；存储层锚定真实路径。 */
-async function tempProfile(t) {
-	const dir = realpathSync(await mkdtemp(join(tmpdir(), 'narwal-state-migration-')))
-	t.after(() => rm(dir, { recursive: true, force: true }))
-	return dir
-}
-// 真实 redeem 只下发 {token,resume}，phone 分支没有 url。
-const relayBranch = (expiresAt = Date.now() + 3_600_000) => ({ url: 'wss://astropath.work', expiresAt,
-	host: { token: HOST_TOKEN, resume: HOST_RESUME }, phone: { token: PHONE_TOKEN, resume: PHONE_RESUME } })
-const format2State = () => ({
-	format: 2, identity: { privateKey: KEY_A, publicKey: KEY_B },
-	records: [{ id: PAIR_ID, label: 'iPhone', createdAt: CREATED, phoneKey: PHONE_KEY, relay: relayBranch() },
-		{ id: PENDING_ID, label: 'iPad', createdAt: CREATED, expiresAt: Date.now() + 600_000, secret: '8'.repeat(64), relay: relayBranch(Date.now() + 600_000) }, ],
-})
-const device = (overrides = {}) => ({ phoneKey: PHONE_KEY, allowRelay: true, authorityId: newAuthorityId(), revision: 1, ...overrides })
-
-/** 按「目标文件 + 写点」注入崩溃：只有命中时抛错，其它写点正常完成并记账。 */
-function crashHooks(target, point, hits = []) {
-	const matches = typeof target === 'function' ? target : file => file === target
-	const fire = (file, name) => {
-		hits.push(`${name}:${file}`)
-		if (matches(file) && name === point) throw new Error(`crash:${name}`)
-	}
-	const points = ['afterTempWrite', 'afterFileSync', 'afterRename', 'beforeDirSync', 'afterDirSync', 'publishAfterWatermark', 'publishAfterRename', 'publishAfterDirSync']
-	return { hits, ...Object.fromEntries(points.map(name => [name, fire])) }
-}
-
-const prepared = async profile => {
-	const access = new RelayAccessStore(profile)
-	return { access, result: await preparePairingUpgrade(profile, { accessStore: access }) }
-}
-
-/** 带 known targetOrigin 的 access store。 */
-async function accessProfile(t, devices) {
-	const profile = await tempProfile(t)
-	const store = new RelayAccessStore(profile)
-	await store.update(() => store.load(), current => ({ state: { ...current, policy: { ...current.policy, targetOrigin: ORIGIN }, ...(devices ? { devices } : {}) } }))
-	return { profile, store }
-}
-
-/** 写出合法 format 2 夹具（0700/0600）。 */
-function fixtureAt(profile, state = format2State()) {
-	mkdirSync(stateDir(profile), { recursive: true, mode: 0o700 })
-	chmodSync(stateDir(profile), 0o700)
-	writeFileSync(pairingsFile(profile), JSON.stringify(state), { mode: 0o600 })
-	return { profile, file: pairingsFile(profile), dir: stateDir(profile), bytes: readFileSync(pairingsFile(profile)) }
-}
-const fixture = async (t, state) => fixtureAt(await tempProfile(t), state)
-
-/** 走完 prepare + commit。 */
-async function upgraded(profile) {
-	const { access } = await prepared(profile)
-	await commitPairingUpgrade(profile, { accessStore: access })
-	return access
-}
-
-const KILL = "process.kill(process.pid, 'SIGKILL')"
-const PRELUDE = `const { RelayAccessStore } = await load('relay-access-store.js')`
-// 两个硬崩脚本：发布事务中途、迁移提交点之后。
-const SCRIPT_PUBLISH = `${PRELUDE}
-const store = new RelayAccessStore(M.profile, { hooks: { publishAfterWatermark: () => ${KILL} } })
-await store.update(() => store.load(), () => ({ format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true, targetOrigin: '${ORIGIN}' }, accounts: {}, devices: {}, pendingOps: [], receipts: [] }))`
-const SCRIPT_MIGRATE = `${PRELUDE}
-const { commitPairingUpgrade, preparePairingUpgrade } = await load('relay-pairing-migration.js')
-const access = new RelayAccessStore(M.profile)
-await preparePairingUpgrade(M.profile, { accessStore: access })
-await commitPairingUpgrade(M.profile, { accessStore: access, hooks: { afterDirSync: file => { if (file.endsWith('pairings.json')) ${KILL} } } })`
-/** 独立进程真 SIGKILL（不是异常+finally）。 */
-function crashProcess(profile, name, body) {
-	writeFileSync(join(profile, name), `const M = ${JSON.stringify({ repoRoot, profile })}\nconst load = p => import(M.repoRoot + p)\n${body}\n`)
-	assert.equal(spawnSync(process.execPath, [join(profile, name)], { encoding: 'utf8' }).signal, 'SIGKILL', `子进程必须真的被杀掉：${name}`)
-}
+import {
+	CREATED, HOST_RESUME, HOST_TOKEN, KEY_A, KEY_B, ORIGIN, PAIR_ID, PHONE_KEY, PHONE_RESUME, PHONE_TOKEN,
+	PENDING_ID, PRELUDE, SCRIPT_MIGRATE, SCRIPT_PUBLISH, accessFile, backupFile, crashHooks, crashProcess,
+	accessProfile, at, bridgeFor, crashAtLockPoint, device, fixture, fixtureAt, format2State, isCode,
+	pairingsFile, prepared, readJson, readText, rejectsCode,
+	relayBranch, repoRoot, sha256, stateDir, stubNoise, tempProfile, throwsCode, upgraded, watermarkFile,
+} from './helpers/relay-state-fixtures.mjs'
 
 test('配对存储：迁移默认关闭时 format 2 逐字不变，format 3 只写白名单且拒绝旧 writer 覆回', async t => {
 	const { profile, file, bytes } = await fixture(t)
@@ -121,15 +38,16 @@ test('配对存储：迁移默认关闭时 format 2 逐字不变，format 3 只�
 		constructor(url, options) { calls.push({ url: String(url), headers: options?.headers }) }
 		on() {} once() {} terminate() {}
 	}
-	const relay = new RelayV2({ store: { dir: profile, list: () => [] }, log: { info() {}, warn() {} }, config: {}, stopping: false, deps: { WS: FakeWs } }, stubNoise)
+	// format 2 只读记录仍按旧行为可用，但新运行时不再从配对记录拨号：中继材料只认 access。
+	const bridge = { store: { dir: profile, list: () => [] }, log: { info() {}, warn() {} }, config: {}, stopping: false, deps: { WS: FakeWs } }
+	const relay = new RelayV2(bridge, stubNoise, { format: store.writeFormat })
 	t.after(() => relay.stop())
 	relay.pairings = store
 	relay.startDialer(store.paired(PAIR_ID))
-	assert.deepEqual([calls.length, calls[0].url, calls[0].headers.authorization, calls[0].headers['x-narwal-relay-resume']], [1, 'wss://astropath.work/v2/ws/host', `Bearer ${HOST_TOKEN}`, HOST_RESUME])
-	relay.stopDialer(PAIR_ID)
+	assert.equal(calls.length, 0, 'access 为空时绝不按 record.relay 拨号')
 	assert.equal(store.create('direct-only').relay, undefined)
 	relay.startDialer(store.list().at(-1))
-	assert.equal(calls.length, 1)
+	assert.equal(calls.length, 0)
 	const switched = await fixture(t)
 	const stale = new RelayPairingStore(switched.profile, stubNoise)
 	const access = await upgraded(switched.profile)
@@ -312,14 +230,18 @@ test('落盘边界：逐写点崩溃不丢内容，软链接/越权路径被拒�
 	await assert.rejects(new RelayAccessStore(linkedDir).update(() => null, () => emptyAccessState()), /Unsafe|not safe/)
 	const { dir } = await fixture(t)
 	const lockPath = join(dir, 'state.lock')
-	for (const record of [`${process.pid}\n`, '']) {
-		writeFileSync(lockPath, record, { mode: 0o600 })
-		assert.throws(() => acquireFileLockSync(lockPath, { waitMs: 50 }), FileLockTimeoutError)
-		assert.equal(readText(lockPath), record)
-	}
+	// 活锁（本进程）必须超时且原样保留。
+	writeFileSync(lockPath, `${process.pid}\n`, { mode: 0o600 })
+	assert.throws(() => acquireFileLockSync(lockPath, { waitMs: 50 }), FileLockTimeoutError)
+	assert.equal(readText(lockPath), `${process.pid}\n`)
+	// 空锁是「wx 建文件后写 PID 前」的崩溃残留，按无主接管而不是永久阻塞。
+	writeFileSync(lockPath, '', { mode: 0o600 })
+	acquireFileLockSync(lockPath, { waitMs: 50 })()
+	assert.equal(existsSync(lockPath), false)
 	writeFileSync(lockPath, '999999\n', { mode: 0o600 })
 	acquireFileLockSync(lockPath, { waitMs: 50 })()
-	assert.deepEqual([existsSync(lockPath), readdirSync(dir).some(name => name.includes('takeover'))], [false, false])
+	// 内核守卫文件是持久的（只释放锁、不删文件）：它不得被当成锁名本身。
+	assert.deepEqual([existsSync(lockPath), readdirSync(dir).some(name => name.endsWith('.tmp'))], [false, false])
 	const linked = await fixture(t)
 	const elsewhere = join(linked.profile, 'elsewhere.json')
 	writeFileSync(elsewhere, JSON.stringify(format2State()), { mode: 0o600 })

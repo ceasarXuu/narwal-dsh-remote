@@ -136,14 +136,20 @@ export function reconcileAccessFromFormat2(state, previous, { now = Date.now() }
 /** 严格读取（format 2 分支）：无法确认的 access 绝不按空状态继续写盘。 */
 function readAccessForMigration(access) {
 	try {
-		// 迁移全程持 state.lock：这里允许前滚与水位精确匹配的候选。
+		// 迁移判定只用**逻辑视图**：读不得产生落盘副作用。待前滚的候选会在真正发布时
+		// （`writeLocked` → `#publishLocked`）或显式 `repair()` 里才 adopt。
 		return access.verifyLocked() ?? emptyAccessState()
 	} catch (error) {
 		throw new RelayAccessError('ACCESS_UNREADABLE', `relay access state cannot be read: ${error.message}`, { cause: error })
 	}
 }
 
-/** format 3 分支：access/水位不可用时仍只运行直连，迁移返回 none 且不写任何文件。 */
+/**
+ * format 3 分支：access/水位不可用时仍只运行直连，迁移返回 none 且不写任何文件。
+ *
+ * 同样只用逻辑视图：判定阶段（commit 前的幂等复查）不允许前滚候选，否则「什么都没提交」
+ * 也会改写磁盘；真正需要前滚的时机只有发布与 `repair()`。
+ */
 function readAccessOrNull(access) {
 	return access.verifyLocked()
 }
@@ -403,6 +409,20 @@ export function readDesktopRelayState(pairings, accessStore) {
 }
 
 /**
+ * access 是否已经收敛到可以消费旧材料的阶段。
+ *
+ * `migration === null` 是全新 format 3（没有待恢复的旧快照）；`committed` 是迁移已提交。
+ * `prepared`/缺失 journal 都属于「下次启动还要用原始字节复核」的中间态，此时任何消费都会
+ * 破坏恢复路径，因此一律不交付、不写盘。
+ */
+export function isConverged(access) {
+	if (!access) return false
+	const migration = access.migration
+	if (migration == null) return true
+	return migration.phase === 'committed'
+}
+
+/**
  * 迁移前尚未扫码的旧 phone 资料：必须等 access 已持久绑定同一 phoneKey（D2 同步）
  * 且材料未过期才可交付；交付入口以 legacy.origin（父级 relay.url）为权威。
  */
@@ -417,6 +437,58 @@ export function readLegacyPendingPhone(access, pairingRecord, now = Date.now()) 
 	if (!device.legacy?.origin || pending.origin !== device.legacy.origin) return null
 	if (!Number.isFinite(pending.expiresAt) || pending.expiresAt <= now) return null
 	return { url: pending.origin.replace(/^https:/, 'wss:'), token: pending.token, resume: pending.resume }
+}
+
+/**
+ * 领取后把 phoneKey 持久绑定到 access，并**一次性**取出迁移保留的旧 phone 材料（D2-A）。
+ *
+ * - 绑定与消费在同一次发布事务里：`paired` 交付之前材料已经落盘删除，因此最多交付一次；
+ *   进程在交付前崩溃时，配对码已被消费，材料不会再发给别的手机（宁可不交付也不重复发）。
+ * - 已有 `phoneKey` 且与本次领取不同：返回 null，绝不覆盖别人的绑定。
+ * - access 缺失/损坏/不可写：返回 null，直连配对照常完成。
+ * - **迁移未收敛（prepared 未提交）时一律不消费**：此阶段配对快照仍待下次启动用原始
+ *   字节复核，降级领取若把材料从磁盘删掉就再也找不回来。
+ * - 过期时间在锁内用新的 `Date.now()` 复核：请求时有效、拿锁时已过期即不交付。
+ *
+ * 返回交付体 `{url,token,resume}` 或 null。
+ */
+export async function bindAndTakeLegacyPendingPhone(access, record, { now = Date.now } = {}) {
+	const pairId = record?.id
+	if (!access || !PAIR_ID.test(pairId ?? '') || !KEY.test(record?.phoneKey ?? '')) return null
+	// 允许传入时间源（测试/长事务），默认每次取当前时间。
+	const readClock = typeof now === 'function' ? now : () => now
+	let readable
+	try { readable = access.verify() } catch { return null }
+	/*
+	 * 预检只看「有没有可能交付」，**不**在这里判收敛：收敛/绑定/过期必须在锁内对着
+	 * 磁盘实况重新判定（见下方 `update`），否则一次锁外读取就成了发放依据。
+	 */
+	const device = readable?.devices?.[pairId]
+	// 未归档 legacy（新配对/直连配对）：根本没有可交付材料，连锁都不必进。
+	if (!device?.legacy?.pendingPhone) return null
+	let delivery = null
+	await access.update(() => access.load(), base => {
+		// 交付只在锁内决定一次：预检的读取只用来判断「有没有可能」，绝不作为发放依据。
+		delivery = null
+		// 锁内重新取值：水位前滚后的状态才是这次发布的真实基线。
+		// 以下每条拒绝都返回 publish:false：不发布 → 不写盘 → **不推进 commitSeq 水位**。
+		// 否则一次被拒的领取会凭空推进发布代际，让离线恢复证据与在线状态脱节。
+		if (!isConverged(base)) return { publish: false }
+		const current = base.devices?.[pairId]
+		// 全有或全无：绑定、消费、开启中继要么一起落盘，要么一个字段都不改。
+		if (!current || current.phoneKey !== undefined) return { publish: false }
+		const nextDevice = { ...current, phoneKey: record.phoneKey }
+		// 锁内取一次时钟：事务内只允许一个「现在」，过期与否由它定音。
+		const taken = readLegacyPendingPhone({ ...base, devices: { ...base.devices, [pairId]: nextDevice } }, record, readClock())
+		if (!taken) return { publish: false }
+		delivery = taken
+		const { pendingPhone: _consumed, ...legacy } = current.legacy
+		nextDevice.legacy = legacy
+		// 首次交付即恢复这条旧路线已开启的中继效果；新配对默认关闭。
+		nextDevice.allowRelay = true
+		return { state: { ...base, devices: { ...base.devices, [pairId]: nextDevice } }, expected: { devices: { [pairId]: current.revision } } }
+	})
+	return delivery
 }
 
 /** 生成一次性 operationId（16B hex），供 prepareOperation/commitOperation 使用。 */

@@ -1,11 +1,39 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
 	closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync,
-	readFileSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync,
+	readFileSync, realpathSync, renameSync, rmSync, writeSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { setTimeout as wait } from 'node:timers/promises'
 
+// 锁、锁错误与「超时/可接管」判定拆到 relay-lock.js；按其原导出名原样再导出。
+export { FileLockTimeoutError, acquireFileLockSync, withStateLock } from './relay-lock.js'
+import { acquireFileLockSync } from './relay-lock.js'
+
+export class StaleWriterError extends Error {
+	constructor(message) {
+		super(message)
+		this.name = 'StaleWriterError'
+		this.code = 'PAIRING_WRITER_STALE'
+	}
+}
+
+/**
+ * 迁移未收敛（format 2 待迁移、journal=prepared、access 不可读）时配对快照被冻结。
+ *
+ * 下一次启动要用「备份/journal 指向的原始字节」做精确快照校验；此刻任何 create/relabel/
+ * revoke/claim 都会改写这份快照，让迁移永久拒绝恢复。因此只能读，不能写。
+ */
+export class PairingFrozenError extends Error {
+	constructor(reason, message) {
+		super(message ?? `pairing store is frozen until the relay upgrade converges: ${reason}`)
+		this.name = 'PairingFrozenError'
+		this.code = 'PAIRING_FROZEN'
+		this.reason = reason
+	}
+}
+
+// 本进程锁持有者（path → 'sync' | 'async'）：同步写盘遇到本进程的异步迁移锁立即
+// 报错（迁移期间由调用方闸门保证不写配对），异步调用之间照常排队。
 export const PAIR_ID = /^[0-9a-f]{32}$/
 const KEY = /^[0-9a-f]{64}$/
 const QR_TTL_MS = 10 * 60_000
@@ -189,117 +217,6 @@ export function writeFileDurableSync(file, contents, { mode = 0o600, exclusive =
 	}
 }
 
-export class FileLockTimeoutError extends Error {
-	constructor(lockPath, waitMs, reason) {
-		super(reason ?? `State lock timed out after ${waitMs}ms: ${lockPath}`)
-		this.name = 'FileLockTimeoutError'
-		this.code = 'FILE_LOCK_TIMEOUT'
-		this.lockPath = lockPath
-		this.waitMs = waitMs
-	}
-}
-
-/** 配对/access 写入实例已过期（磁盘被别的 writer 推进）。 */
-export class StaleWriterError extends Error {
-	constructor(message) {
-		super(message)
-		this.name = 'StaleWriterError'
-		this.code = 'PAIRING_WRITER_STALE'
-	}
-}
-
-// 本进程锁持有者（path → 'sync' | 'async'）：同步写盘遇到本进程的异步迁移锁立即
-// 报错（迁移期间由调用方闸门保证不写配对），异步调用之间照常排队。
-const heldLocks = new Map()
-
-function assertNotHeldByAsync(lockPath, waitMs) {
-	if (heldLocks.get(lockPath) !== 'async') return
-	throw new FileLockTimeoutError(lockPath, waitMs, `State lock is already held by this process: ${lockPath}`)
-}
-
-function holderExited(record) {
-	if (!/^\d+\n$/.test(record)) return false
-	const pid = Number(record.trim())
-	if (pid === 0 || pid > 0x7fffffff || pid === process.pid) return false
-	try {
-		process.kill(pid, 0)
-		return false
-	} catch (error) {
-		return error?.code === 'ESRCH'
-	}
-}
-
-/** 锁记录 no-follow 非阻塞读取：软链接/非普通文件一律视为「不可接管」。 */
-function readLockRecord(lockPath) {
-	let opened
-	try { opened = openPrivateSync(lockPath, { kind: 'state lock' }) } catch { return undefined }
-	try { return readFileSync(opened.fd, 'utf8') } catch { return undefined } finally { closeSync(opened.fd) }
-}
-
-/** 只有锁记录持有进程确认退出（ESRCH）才接管；锁年龄不作删除依据，超时一律报错保留。 */
-function removeExitedLock(lockPath) {
-	const record = readLockRecord(lockPath)
-	if (record === undefined || !holderExited(record)) return false
-	const claim = `${lockPath}.takeover-${createHash('sha256').update(record).digest('hex').slice(0, 16)}`
-	try { writeFileSync(claim, `${process.pid}\n`, { mode: 0o600, flag: 'wx' }) } catch (error) {
-		if (error?.code === 'EEXIST' || error?.code === 'EPERM') return false
-		throw error
-	}
-	try {
-		const again = readLockRecord(lockPath)
-		if (again === undefined || again !== record || !holderExited(again)) return false
-		rmSync(lockPath, { force: true })
-		return true
-	} finally {
-		rmSync(claim, { force: true })
-	}
-}
-
-export function acquireFileLockSync(lockPath, { waitMs = 2_000 } = {}) {
-	assertNotHeldByAsync(lockPath, waitMs)
-	const deadline = Date.now() + waitMs
-	let delay = LOCK_INITIAL_BACKOFF_MS
-	for (;;) {
-		try {
-			writeFileSync(lockPath, `${process.pid}\n`, { mode: 0o600, flag: 'wx' })
-			break
-		} catch (error) { if (error?.code !== 'EEXIST') throw error }
-		if (removeExitedLock(lockPath)) continue
-		const remaining = deadline - Date.now()
-		if (remaining <= 0) throw new FileLockTimeoutError(lockPath, waitMs)
-		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(delay, remaining))
-		delay = Math.min(delay * 2, LOCK_MAX_BACKOFF_MS)
-	}
-	heldLocks.set(lockPath, 'sync')
-	return () => {
-		heldLocks.delete(lockPath)
-		rmSync(lockPath, { force: true })
-	}
-}
-
-export async function withStateLock(lockPath, operation, { waitMs = 2_000 } = {}) {
-	const deadline = Date.now() + waitMs
-	let delay = LOCK_INITIAL_BACKOFF_MS
-	for (;;) {
-		try {
-			writeFileSync(lockPath, `${process.pid}\n`, { mode: 0o600, flag: 'wx' })
-			break
-		} catch (error) { if (error?.code !== 'EEXIST') throw error }
-		if (removeExitedLock(lockPath)) continue
-		const remaining = deadline - Date.now()
-		if (remaining <= 0) throw new FileLockTimeoutError(lockPath, waitMs)
-		await wait(Math.min(delay, remaining))
-		delay = Math.min(delay * 2, LOCK_MAX_BACKOFF_MS)
-	}
-	heldLocks.set(lockPath, 'async')
-	try {
-		return await operation()
-	} finally {
-		heldLocks.delete(lockPath)
-		rmSync(lockPath, { force: true })
-	}
-}
-
 /** phone.url 只在存在时校验与父级 relay.url 同源；缺失不是错误（真实 redeem 没有它）。 */
 function sameRelayOrigin(url, other) {
 	if (other === undefined) return true
@@ -311,6 +228,12 @@ function sameRelayOrigin(url, other) {
 	} catch {
 		return false
 	}
+}
+
+/** format 2 记录里是否还带着「只能靠迁移归档才能保住」的 phone 材料。 */
+export function hasLegacyPhoneMaterial(record) {
+	const phone = record?.relay?.phone
+	return Boolean(phone) && KEY.test(phone?.token ?? '') && KEY.test(phone?.resume ?? '')
 }
 
 /**
@@ -329,9 +252,26 @@ export class RelayPairingStore {
 		this.lockPath = join(this.dir, 'state.lock')
 		this.records = []
 		this.baselineSha256 = null
+		// null = 可写；否则是冻结原因（装配层在迁移未收敛时设置，见 freeze()）。
+		this.frozen = null
+		// 只读装配（`readonly: true`）：连初始快照都不写，用于「已发布水位但配对文件丢失」。
+		this.readonly = options.readonly === true
 		assertPrivateDirectory(this.dir)
 		const saved = this.load()
 		if (saved) { this.adopt(saved); return }
+		if (this.readonly) {
+			/*
+			 * 没有文件可读、又要求只读：绝不生成身份、也不写快照。
+			 *
+			 * 连 `noise.generateKeypair()` 都不调用——那会在内存里凭空造一个新的桌面身份，
+			 * 一旦将来某个路径把它持久化，就等于把丢失的授权悄悄替换成另一台「新设备」。
+			 * 这里保持无身份的空状态，任何写操作都会被 `frozen` 拦下。
+			 */
+			this.identity = null
+			this.writeFormat = options.format ?? 3
+			this.frozen = this.frozen ?? 'pairing-missing'
+			return
+		}
 		this.identity = noise.generateKeypair()
 		this.validateIdentity()
 		this.writeFormat = options.format ?? 2
@@ -400,7 +340,23 @@ export class RelayPairingStore {
 		}
 	}
 
+	/** 冻结/解冻写入。只影响写：既有设备的 Noise 直连全程按只读路径工作。 */
+	freeze(reason) {
+		this.frozen = reason ?? 'migration-incomplete'
+		return this
+	}
+
+	unfreeze() {
+		this.frozen = null
+		return this
+	}
+
+	#assertWritable() {
+		if (this.frozen) throw new PairingFrozenError(this.frozen)
+	}
+
 	save(records, exclusive = false) {
+		this.#assertWritable()
 		const { payload, records: persisted } = this.serialize(records)
 		const release = acquireFileLockSync(this.lockPath, { waitMs: this.waitMs })
 		try {
@@ -426,6 +382,7 @@ export class RelayPairingStore {
 	}
 
 	create(label, relay) {
+		this.#assertWritable()
 		const records = this.list()
 		const now = Date.now()
 		const record = {
@@ -449,9 +406,19 @@ export class RelayPairingStore {
 	 * 领取：真实 redeem 的 phone 只有 token/resume（无 url），交付入口一律以父级
 	 * relay.url 为权威；phone.url 存在时只校验同源。领取后记录保留旧 dialer 所需字段。
 	 */
-	claim(expected, phoneKey) {
+	/**
+	 * 领取配对码。
+	 *
+	 * format 2 的 `relay.phone` 是**未迁移前唯一的一份** phone 凭据：领取会把它们从记录里
+	 * 摘掉。降级/冻结（迁移未收敛）时 access 里还没有归档副本，此时摘掉就是永久丢失——
+	 * 因此这类旧码一律拒绝消费，保持 pending 原样，等迁移收敛后再领。
+	 * `allowLegacyPhoneConsumption` 由装配层按收敛状态传入。
+	 */
+	claim(expected, phoneKey, { allowLegacyPhoneConsumption = true } = {}) {
+		this.#assertWritable()
 		const pending = this.pending(expected.id)
 		if (!pending || pending.secret !== expected.secret || !KEY.test(phoneKey)) return null
+		if (!allowLegacyPhoneConsumption && hasLegacyPhoneMaterial(pending)) return null
 		const { relay, secret, expiresAt, ...metadata } = pending
 		const record = {
 			...metadata, phoneKey,
@@ -466,6 +433,7 @@ export class RelayPairingStore {
 	}
 
 	relabel(id, label) {
+		this.#assertWritable()
 		const records = this.list()
 		const current = records.find(record => record.id === id)
 		if (!current) return null
@@ -475,16 +443,22 @@ export class RelayPairingStore {
 	}
 
 	revoke(id) {
+		this.#assertWritable()
 		this.save(this.list().filter(record => record.id !== id))
 	}
 }
 
-/** 面板摘要：只暴露是否启用中继与到期时间，绝不带出 token/resume/secret/host。 */
-export function publicPairing(record) {
+/**
+ * 面板摘要：只暴露「是否启用中继」与到期时间，绝不带出 token/resume/secret/host。
+ *
+ * format 3 的配对记录没有 relay 字段；中继状态来自独立 access 存储，由调用方以
+ * `relay = { url, expiresAt }` 的脱敏摘要传入。不传时只报「未启用」。
+ */
+export function publicPairing(record, relay = record?.relay) {
 	if (!record) return null
 	return {
 		id: record.id, label: record.label, createdAt: record.createdAt, expiresAt: record.expiresAt, protocol: 2,
-		relayEnabled: Boolean(record.relay?.url),
-		...(record.relay?.expiresAt ? { relayExpiresAt: record.relay.expiresAt } : {}),
+		relayEnabled: Boolean(relay?.url),
+		...(relay?.expiresAt ? { relayExpiresAt: relay.expiresAt } : {}),
 	}
 }

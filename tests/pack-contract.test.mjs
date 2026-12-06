@@ -192,3 +192,27 @@ test('every test file that creates a temp directory also registers a cleanup', a
 	}
 	assert.deepEqual(envReaders, [], `cleanup must not read process.env: ${envReaders.join(', ')}`)
 })
+
+/**
+ * #9 D2-A：中继存储与拨号模块必须同时随整包和 overlay 发布。
+ *
+ * `relay-v2.js` 是运行时入口，它静态 import 的这些模块漏在任一清单里都会让
+ * overlay 之后的 `import` 直接失败（引导壳不会替它补齐）。
+ */
+test('relay access storage and dialer ship in both the tarball and the runtime overlay', async () => {
+	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
+	const modules = ['relay-access-store.js', 'relay-access-schema.js', 'relay-pairing-migration.js', 'relay-dialer.js',
+		'relay-v2.js', 'relay-origin.js', 'bridge-pairing.js', 'relay-lock.js']
+	const missing = modules.flatMap(name => [
+		...(pkg.files.includes(name) ? [] : [`files: ${name}`]),
+		...(pkg.narwalRuntime.files.includes(name) ? [] : [`narwalRuntime.files: ${name}`]),
+	])
+	assert.deepEqual(missing, [])
+	/* 每个随包文件都必须真实存在，避免清单指向已删除的模块。 */
+	for (const name of modules) assert.ok((await repoFile(name)).length > 0, `missing packaged file: ${name}`)
+	/* 纯直连契约：运行时入口不再有任何邀请码兑换路径。 */
+	const relay = (await repoFile('relay-v2.js')).toString('utf8')
+	assert.equal(/NARWAL_RELAY_INVITE/.test(relay), false, 'the env invite entry must stay removed')
+	assert.equal(/invites\/redeem/.test(relay), false, 'the redeem client must stay removed')
+	assert.equal(/host\.token/.test(relay), false, 'the desktop host credential must stay out of the pairing runtime')
+})

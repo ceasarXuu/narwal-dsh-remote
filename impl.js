@@ -424,11 +424,14 @@ async function build(ctx, config, runtime) {
 	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
 	bridge.updates = runtime.updates ?? null
 	try {
-		bridge.relayV2 = await loadRelayV2(bridge, runtime.bundledNoiseDirectory, runtime.requireNative)
+		bridge.relayV2 = await loadRelayV2(bridge, runtime.bundledNoiseDirectory, runtime.requireNative, runtime.relayUpgradeOptions)
 		await bridge.start()
-		for (const record of bridge.relayV2?.pairings.list() ?? []) {
-			if (record.phoneKey) bridge.relayV2.startDialer(record)
-		}
+		/*
+		 * 拨号必须晚于迁移：`loadRelayV2` 已经通过 `RelayV2.open` 把旧 profile 的 format 2
+		 * 原子迁移成 format 3 并重开 store，这里再读到的记录才不是迁移前快照。access
+		 * 缺失/损坏时 `startDialer` 自己静默跳过，只保留 Noise 直连。
+		 */
+		bridge.relayV2?.resumeDialers()
 		if (config?.relay?.enabled && String(config.relay?.url || '').trim() && String(config.relay?.ticket || '').trim()) {
 			bridge.startRelayDialer(config.relay)
 		}
@@ -463,7 +466,8 @@ export async function start(ctx, config, runtime) {
 		await maid.await()
 		if (!ctx.get('maidConversation')) throw new Error('Maid companion not ready')
 		bridge = await build(ctx, config, runtime)
-		return { stop }
+		// 同时交出运行时句柄：诊断与集成测试需要只读地看 relay/配对状态。
+		return { stop, bridge }
 	} catch (error) {
 		try { await stop() } catch { /* retain startup error */ }
 		throw error

@@ -1,16 +1,17 @@
 import { createRequire } from 'node:module'
-import { isIPv4 } from 'node:net'
-import { networkInterfaces } from 'node:os'
 
+import {
+	configuredTailnetHost, pairHosts, relaySummary, replyJson, v1PairingRequest, v2PairingRequest,
+} from './bridge-pairing.js'
 import { grantLocalWeb, localWebStatus, revokeLocalWeb } from './local-web.js?websocket-preview'
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { PAIR_ID, publicPairing } from './relay-pairing-store.js'
 import { configuredRelayUrl } from './relay-v2.js'
 import { MAX_WORKSPACE_EXPANSION_BYTES, publishWorkspaceExpansion } from './workspace-expansion.js'
 
-const MAX_PAIRING_HOSTS = 3
-const DNS_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
-const TAILNET_DNS = new RegExp(`^${DNS_LABEL}\\.${DNS_LABEL}\\.ts\\.net$`)
+/* 地址与二维码职责已拆到 bridge-pairing.js；保持既有导出名不变。 */
+export { configuredTailnetHost, pairHosts }
+
 const requirePkg = createRequire(import.meta.url)
 const VERSION = (() => {
 	try {
@@ -24,40 +25,6 @@ function panelToken(token) {
 	if (!token) return null
 	const { deviceId, ...visible } = token
 	return visible
-}
-
-/** 扁平位矩阵 → 方格 SVG(黑模块白底);手机相机可读。 */
-function renderQrSvg(data, size) {
-	const one = 8
-	const pad = 16
-	const total = size * one + pad * 2
-	let rects = ''
-	for (let y = 0; y < size; y++) {
-		for (let x = 0; x < size; x++) {
-			if (data[y * size + x]) rects += `<rect x="${pad + x * one}" y="${pad + y * one}" width="${one}" height="${one}"/>`
-		}
-	}
-	return `<svg xmlns="http://www.w3.org/2000/svg" width="${total}" height="${total}" viewBox="0 0 ${total} ${total}">` +
-		`<rect width="${total}" height="${total}" fill="#ffffff"/><g fill="#000000">${rects}</g></svg>`
-}
-
-/** 优先选择可用的直连 IPv4，只有隧道可用时才使用隧道地址。 */
-function autoLanIps() {
-	try {
-		const addresses = []
-		let tunnelAddress = null
-		for (const [name, nets] of Object.entries(networkInterfaces())) {
-			const tunnel = /^(?:utun|tun|tap|wg|ppp|ipsec)\d*$/i.test(name)
-			for (const net of nets ?? []) {
-				if (net.family !== 'IPv4' || net.internal || net.address.startsWith('127.') || net.address.startsWith('169.254.')) continue
-				if (tunnel) tunnelAddress ??= net.address
-				else addresses.push(net.address)
-			}
-		}
-		if (!addresses.length && tunnelAddress) addresses.push(tunnelAddress)
-		return addresses
-	} catch { /* frozen env */ }
-	return []
 }
 
 /** 只有本机回环才允许「首次创建令牌」的引导路径。 */
@@ -114,11 +81,6 @@ function auditLine(ctx, event, details) {
 		import('node:fs').then((fs) => fs.appendFileSync('/tmp/narwal-audit.log', line)).catch(() => {})
 		ctx.logger('narwal-server.audit').info('%s :: %o', event, details ?? {})
 	} catch { /* logger missing in test harness */ }
-}
-
-function replyJson(res, extra, body, status = 200) {
-	res.writeHead(status, { ...extra, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-	res.end(JSON.stringify(body))
 }
 
 function readBody(req, limit = Infinity) {
@@ -226,71 +188,6 @@ async function pluginUpdateRequest(bridge, req, res, corsHeaders) {
 		return
 	}
 	return res.writeHead(400, noStore).end()
-}
-
-function loadToqr(bridge) {
-	bridge.toqrp ||= import('./vendor/toqr.mjs').catch(async () => {
-		const argv1 = process.argv[1] ?? ''
-		const cutAt = argv1.indexOf('/node_modules/')
-		if (cutAt > 0) {
-			try {
-				return await import(`file://${argv1.slice(0, cutAt)}/node_modules/toqr/dist/toqr.mjs`)
-			} catch { /* nop */ }
-		}
-		throw new Error('toqr unavailable')
-	})
-	return bridge.toqrp
-}
-
-function isTailnetIp(host) {
-	if (!isIPv4(host)) return false
-	const [first, second] = host.split('.').map(Number)
-	return first === 100 && second >= 64 && second <= 127
-}
-
-export function configuredTailnetHost(value, log) {
-	if (value == null) return undefined
-	if (typeof value === 'string') {
-		const host = value.trim().toLowerCase()
-		if (!host) return undefined
-		if (isTailnetIp(host)) return host
-		const name = host.replace(/\.$/, '')
-		if (TAILNET_DNS.test(name)) return name
-	}
-	log.warn('Ignoring invalid tailnetHost. Use a Tailscale IPv4 address or full MagicDNS name.')
-	return undefined
-}
-
-function pairHosts(bridge, tailnetHost) {
-	const lan = String(bridge.config?.lanHost ?? '').trim()
-	const detected = autoLanIps()
-	const addresses = tailnetHost ? detected.filter(address => !isTailnetIp(address)) : detected
-	if (lan) addresses.unshift(lan)
-	if (!addresses.length) addresses.push(bridge.hostLabel())
-	return [...new Set(addresses)].slice(0, MAX_PAIRING_HOSTS)
-}
-
-async function v2PairingRequest(bridge, req, res, url, corsHeaders, local) {
-	if (!local) return res.writeHead(403).end()
-	const id = url.searchParams.get('id')
-	const pairing = PAIR_ID.test(id) && bridge.relayV2?.pairings.pending(id)
-	if (!pairing) return res.writeHead(404).end()
-	const [host, ...alternateHosts] = pairHosts(bridge, bridge.tailnetHost)
-	const params = new URLSearchParams({
-		v: '2', host, port: String(Number(bridge.config?.port) || 48317), id,
-		key: bridge.relayV2.pairings.identity.publicKey, secret: pairing.secret, name: bridge.hostLabel(),
-	})
-	for (const alternate of alternateHosts) params.append('hostAlt', alternate)
-	if (bridge.tailnetHost) params.set('tailnetHost', bridge.tailnetHost)
-	const uri = `narwal://pair?${params}`
-	if (url.pathname === '/v2/pairing-uri') return replyJson(res, corsHeaders, { uri })
-	const { toQR } = await loadToqr(bridge)
-	if (bridge.stopping || res.destroyed) return
-	const data = toQR(uri, 1)
-	res.writeHead(200, {
-		'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
-	})
-	res.end(renderQrSvg(data, Math.round(Math.sqrt(data.length)) || 0))
 }
 
 export async function handlePanelRequest(bridge, req, res) {
@@ -468,12 +365,18 @@ export async function handlePanelRequest(bridge, req, res) {
 		}
 		if (url.pathname === '/tokens') {
 			if (req.method === 'GET') {
+				const relayOrigin = configuredRelayUrl(bridge)
 				replyJson(res, corsHeaders, {
 				pairHost: pairHosts(bridge)[0],
-				/* 面板展示的默认中继 origin；只表示入口，绝不代表已兑换的凭据。 */
-				relayUrl: configuredRelayUrl(bridge),
+				/*
+				 * 面板展示的默认中继 origin；只表示入口，绝不代表已兑换的凭据。
+				 * 非法配置不回显（字段直接省略），避免把带凭据的原值带到面板。
+				 */
+				...(relayOrigin ? { relayUrl: relayOrigin } : {}),
 				tokens: [...bridge.store.list().map(panelToken), ...(v2?.pairings.list().map(record => ({
-					...publicPairing(record), ...(localWebPanel && record.phoneKey ? { localWeb: localWebStatus(bridge, record.id) } : {}),
+					// 迁移未收敛时不展示归档出来的中继效果：那还不是已发布的授权。
+					...publicPairing(record, v2?.converged ? relaySummary(v2, record) : null),
+					...(localWebPanel && record.phoneKey ? { localWeb: localWebStatus(bridge, record.id) } : {}),
 				})) ?? [])],
 					maxPairings: MAX_PAIRINGS,
 				})
@@ -487,14 +390,26 @@ export async function handlePanelRequest(bridge, req, res) {
 			}
 			if (bridge.stopping || res.destroyed) return
 			if (body?.action === 'create') {
-				if (!v2 && body.relay !== undefined) return replyJson(res, corsHeaders, { ok: false, error: 'encrypted-pairing-unavailable' }, 503)
+				/*
+				 * D2-A：配对邀请里不再有任何中继凭据或邀请码。
+				 * - `relay` 缺省或显式 `null` 继续受理（旧调用的空值）；
+				 * - 带凭据/邀请的 `relay` 一律明确拒绝，绝不静默忽略后继续发一张会「看起来
+				 *   能走中继」的码。
+				 */
+				if (body.relay != null) return replyJson(res, corsHeaders, { ok: false, error: 'relay-invite-unavailable' }, 422)
 				if (v2) {
+					// 迁移未收敛：快照必须保持原样，明确告诉面板「暂时不能新增配对」。
+					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
 					let created
-					try { created = await v2.create(body.label, body.relay) }
-					catch { return replyJson(res, corsHeaders, { ok: false, error: 'relay-invite-unavailable' }, 422) }
+					try { created = await v2.create(body.label) }
+					catch (error) {
+						if (error?.code === 'PAIRING_FROZEN') return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
+						return replyJson(res, corsHeaders, { ok: false, error: 'pairing-unavailable' }, 422)
+					}
 					if (!created) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-limit' }, 409)
 					return replyJson(res, corsHeaders, publicPairing(created))
 				}
+				/* Noise 运行时不可用时的旧直连兜底：只发 v1 令牌，依旧不含中继材料。 */
 				const token = bridge.store.create(body?.label)
 				if (!token) {
 					replyJson(res, corsHeaders, { ok: false, error: 'pairing-limit' }, 409)
@@ -506,7 +421,9 @@ export async function handlePanelRequest(bridge, req, res) {
 			}
 			if (body?.action === 'relabel' && typeof body?.id === 'string') {
 				if (v2?.pairings.list().some(record => record.id === body.id)) {
-					return replyJson(res, corsHeaders, { ok: true, token: publicPairing(v2.pairings.relabel(body.id, body.label)) })
+					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
+					const relabeled = v2.pairings.relabel(body.id, body.label)
+					return replyJson(res, corsHeaders, { ok: true, token: publicPairing(relabeled, relaySummary(v2, relabeled)) })
 				}
 				auditLine(bridge.ctx, 'token/relabel', { id: body.id, next: String(body?.label ?? '').slice(0, 24), byToken: matched.id, at: Date.now() })
 				const updated = bridge.store.relabel?.(body.id, body?.label) ?? null
@@ -515,6 +432,7 @@ export async function handlePanelRequest(bridge, req, res) {
 			}
 			if (body?.action === 'revoke' && typeof body?.id === 'string') {
 				if (v2?.pairings.list().some(record => record.id === body.id)) {
+					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
 					revokeLocalWeb(bridge, body.id)
 					v2.revoke(body.id)
 					return replyJson(res, corsHeaders, { ok: true })
@@ -530,26 +448,7 @@ export async function handlePanelRequest(bridge, req, res) {
 			return
 		}
 		/* /qr.svg */
-		const { toQR } = await loadToqr(bridge)
-		if (bridge.stopping || res.destroyed) return
-		const [host, ...alternateHosts] = pairHosts(bridge)
-		const port = Number(bridge.config?.port) || 48317
-		const name = bridge.hostLabel()
-		const params = new URLSearchParams({ v: '1', host, port: String(port), token: matched.secret, name })
-		const desktopId = bridge.store.getDesktopId()
-		if (desktopId) {
-			params.set('desktopId', desktopId)
-			for (const alternate of alternateHosts) params.append('hostAlt', alternate)
-		}
-		const payload = `narwal://pair?${params}`
-		const data = toQR(payload, 1)
-		const size = Math.round(Math.sqrt(data.length)) || 0
-		res.writeHead(200, {
-			'content-type': 'image/svg+xml; charset=utf-8',
-			'cache-control': 'no-store',
-			'x-content-type-options': 'nosniff',
-		})
-		res.end(renderQrSvg(data, size))
+		await v1PairingRequest(bridge, res, matched)
 	} catch (error) {
 		bridge.log.warn('http %s failed: %s', url.pathname, error?.message ?? String(error))
 		res.writeHead(500).end()

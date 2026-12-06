@@ -1,33 +1,34 @@
+// 加密配对（format 3）桌面侧：创建、领取与拨号入口。
+//
+// D2-A 的边界：
+// - 新配对**只**创建纯直连邀请：format 3 的配对记录不含任何中继凭据，`create()` 也不再
+//   接受邀请码；旧的一次性邀请环境变量与 `/tokens` 的 `relay` 参数都不再能兑换
+//   凭据（邀请码入口已切断）。
+// - 旧配对（format 2 → 3 迁移）的中继材料保存在独立 access 存储里，由 `relay-dialer.js`
+//   按 access 记录拨号；配对记录里不再有 `relay` 字段。
+// - 已发出但未扫码的旧待领码是唯一交付例外：领取成功后，先把 `phoneKey` 持久绑定到
+//   access，再通过加密 `paired` 交付一次历史 phone 凭据；交付成功后清除 pendingPhone。
+// - access 写失败不影响直连配对：领取照常完成，只是这次不交付中继材料。
+import { existsSync, lstatSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
-import { PAIR_ID, RelayPairingStore } from './relay-pairing-store.js'
+import { PAIR_ID, PairingFrozenError, RelayPairingStore, anchorProfile } from './relay-pairing-store.js'
+import { RelayAccessStore } from './relay-access-store.js'
+import {
+	bindAndTakeLegacyPendingPhone, commitPairingUpgrade, isConverged, preparePairingUpgrade,
+} from './relay-pairing-migration.js'
+import { RelayDialer } from './relay-dialer.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
 import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refreshTimeout } from './refresh-read.js'
 
-const TOKEN = /^[0-9a-f]{64}$/
 const HANDSHAKE_TIMEOUT_MS = 8_000
 
-/**
- * 产品内置的公网 Relay 入口。
- *
- * 桌面插件随产品发布，内测用户不需要配置任何环境变量就能用上加密中继：
- * 面板里填入一次性邀请码，即以这个 origin 兑换凭据。仍是匿名边界（PD4）：
- * 这里只是公开的 origin，不含任何 token/resume/邀请。
- */
-export const DEFAULT_RELAY_URL = 'https://astropath.work'
+// 中继 origin 解析拆到 relay-origin.js；按原导出名再导出。
+export { DEFAULT_RELAY_URL, configuredRelayUrl, strictRelayOrigin } from './relay-origin.js'
 
-/**
- * 生效的 Relay origin。优先级：显式环境变量 > 桌面配置 > 产品内置默认。
- *
- * 只有 origin 会离开本函数；凭据（host/phone 的 token 与 resume）始终留在
- * 配对记录里，由 `publicPairing` 决定对外可见的脱敏字段。
- */
-export function configuredRelayUrl(bridge) {
-	return process.env.NARWAL_RELAY_URL || bridge?.config?.relayV2?.url || DEFAULT_RELAY_URL
-}
 
 /**
  * 只读读取的独立窗口（受理 `refreshRead` 后替换掉握手表）。
@@ -47,7 +48,10 @@ export function configuredRelayUrl(bridge) {
 const REFRESH_READ_TIMEOUT_MS = 10_000
 const MAX_CANDIDATES = 32
 
-export async function loadRelayV2(bridge, bundledDirectory, requireNative = false) {
+/**
+ * `options` 只用于测试注入（写点钩子、只读装配）；生产路径不传，行为完全一致。
+ */
+export async function loadRelayV2(bridge, bundledDirectory, requireNative = false, options = {}) {
 	const config = bridge.config?.relayV2
 	const envPath = process.env.NARWAL_NOISE_DIR
 	const configPath = config?.noiseDirectory
@@ -60,7 +64,7 @@ export async function loadRelayV2(bridge, bundledDirectory, requireNative = fals
 		const directory = configured ? resolve(configured) : bundledDirectory
 		if (!directory) throw new Error('No bundled Noise runtime directory')
 		const { loadNodeNoise } = await import(pathToFileURL(join(directory, 'node.mjs')).href)
-		return new RelayV2(bridge, await loadNodeNoise())
+		return await RelayV2.open(bridge, await loadNodeNoise(), options)
 	} catch (cause) {
 		if (requireNative || explicit || config?.requireNative === true) {
 			throw new Error('Encrypted transport requires a working Narwal Noise runtime', { cause })
@@ -71,36 +75,139 @@ export async function loadRelayV2(bridge, bundledDirectory, requireNative = fals
 }
 
 export class RelayV2 {
-	constructor(bridge, noise) {
+	/**
+	 * `options.format` 只影响**新建**配对：启动顺序（impl.js）保证旧 profile 先完成
+	 * format 2 → 3 迁移并重开 store，因此这里拿到已经存在的旧文件时一律沿用其格式。
+	 */
+	constructor(bridge, noise, options = {}) {
 		this.bridge = bridge
 		this.noise = noise
-		this.pairings = new RelayPairingStore(bridge.store.dir, noise)
+		this.pairings = new RelayPairingStore(bridge.store.dir, noise, {
+			format: options.format ?? 3,
+			// 只读装配：已发布水位但配对文件丢失时，连初始快照都不能写。
+			...(options.readonly ? { readonly: true } : {}),
+		})
+		// 允许启动流程传入已打开的 access store，避免同一 profile 出现两个实例。
+		this.access = options.accessStore ?? new RelayAccessStore(bridge.store.dir, options)
 		this.active = new Map()
 		this.highest = new Map()
-		this.dialers = new Map()
 		this.candidates = new Set()
 		this.refreshReader = new RefreshReader(bridge)
+		this.dialer = new RelayDialer({
+			// 用取值函数而不是快照：测试与迁移会替换 store 实例，拨号必须看到最新那份。
+			bridge, pairings: () => this.pairings, readAccess: () => this.access.verify(),
+			accept: (socket, mode, record, transport, onReady) => this.accept(socket, mode, record, transport, onReady),
+		})
+		// 装配层（open()）在迁移未收敛时改写这两项；默认按全新 profile 视为可写。
+		this.upgrade = { state: 'converged', reason: null }
+		// 是否曾有已发布的中继授权：决定「access 缺失」是暂停还是从未使用过。
+		this.everPublished = false
 		this.generation = 0
 		this.creating = 0
 		this.closed = false
 	}
 
-	async create(label, suppliedRelay) {
+	/**
+	 * 启动入口（impl.js 调用）：先完成旧 profile 的 format 2 → 3 迁移并**重开** store，
+	 * 再允许任何配对写入和拨号，避免旧实例拿着 format 2 快照继续写。
+	 *
+	 * - 全新 profile：不跑迁移，`RelayPairingStore` 直接创建 format 3；
+	 * - 旧 profile：prepare → commit（提交点原子替换 pairings.json）→ 新 store 读 format 3；
+	 * - 迁移中断：两步都幂等可重入，崩溃窗口按备份/journal 收敛后才继续。
+	 * - 迁移未能收敛（access 不可读、备份不可写、还停在 prepared）：**不**拦启动，但必须
+	 *   进入冻结模式：只做既有设备的 Noise 直连，关闭拨号、旧码中继交付与归档展示，
+	 *   并且**禁止改写配对快照**——下一次启动要用原始字节做精确快照校验，此刻写入会让
+	 *   迁移永久拒绝恢复。
+	 */
+	static async open(bridge, noise, options = {}) {
+		const profile = bridge.store.dir
+		// 迁移与随后的运行时共用同一份 access store（同一 profile、同一把锁）。
+		const accessStore = options.accessStore ?? new RelayAccessStore(profile, options)
+		/*
+		 * **先看磁盘、且先核验水位，再构造可写 store**。
+		 *
+		 * `RelayPairingStore` 对空目录会立刻写一份初始快照；构造之后再判断「文件是否存在」
+		 * 就永远为真，全新 profile 会被误判成待迁移。更关键的是：如果 `pairings.json` 与
+		 * access 一起丢了、但水位已经发布过，那说明**已发布的授权丢失**，绝不能重建一个新
+		 * 身份并允许写配对把证据覆盖掉——必须先冻结。
+		 */
+		const pairingFile = join(anchorProfile(profile), 'relay-v2', 'pairings.json')
+		const firstRun = !existsSync(pairingFile)
+		const preflight = firstRun ? preflightAccess(accessStore) : null
+		if (firstRun && !preflight?.neverPublished) {
+			// 已发布过水位却没有配对文件：冻结，且**不**构造可写 store（构造会写初始快照）。
+			const blocked = new RelayV2(bridge, noise, { ...options, accessStore, format: options.format ?? 3, readonly: true })
+			blocked.upgrade = { state: 'blocked', reason: preflight?.reason ?? 'pairing-missing' }
+			blocked.everPublished = true
+			blocked.pairings.freeze(blocked.upgrade.reason)
+			bridge.log.warn('relay upgrade not converged (%s); direct pairing only and pairing writes are frozen', blocked.upgrade.reason)
+			return blocked
+		}
+		const relay = new RelayV2(bridge, noise, { ...options, accessStore })
+		const freeze = reason => {
+			relay.upgrade = { state: 'blocked', reason }
+			relay.pairings.freeze(reason)
+			bridge.log.warn('relay upgrade not converged (%s); direct pairing only and pairing writes are frozen', reason)
+		}
+		if (firstRun) {
+			/*
+			 * 全新 / 纯直连 profile：没有任何 access 是**正常**状态（从未发布过中继授权），
+			 * 不是「已发布 access 丢失」。允许配对写入，但零拨号——没有 access 就没有路线。
+			 */
+			relay.upgrade = { state: 'converged', reason: 'access-unpublished' }
+			relay.everPublished = false
+			return relay
+		}
+		try {
+			await preparePairingUpgrade(profile, { ...options, accessStore })
+			await commitPairingUpgrade(profile, { ...options, accessStore })
+		} catch (error) {
+			const reason = error?.code ?? 'upgrade-failed'
+			// 成功提交后才允许改写快照；此前的部分写入（新码/改名）会让恢复校验永远失败。
+			freeze(reason)
+			return relay
+		}
+		/*
+		 * 提交之后按磁盘实况重开：迁移与运行时必须是同一份状态。
+		 */
+		let reopened
+		try {
+			reopened = new RelayPairingStore(profile, noise, { format: options.format ?? 3 })
+		} catch (error) {
+			freeze(error?.code ?? 'pairing-reopen-failed')
+			return relay
+		}
+		relay.pairings = reopened
+		const disk = readPairingFormat(reopened)
+		if (disk !== 3) {
+			freeze('pairing-not-migrated')
+			return relay
+		}
+		const access = safeAccessPhase(accessStore)
+		// 迁移已提交但 access 不可用：区分「从未发布」与「发布后丢失」。
+		if (!access.converged) {
+			if (access.neverPublished) {
+				relay.upgrade = { state: 'converged', reason: 'access-unpublished' }
+				relay.everPublished = false
+				return relay
+			}
+			freeze(access.reason)
+			return relay
+		}
+		relay.upgrade = { state: 'converged', reason: null }
+		relay.everPublished = true
+		return relay
+	}
+
+	/** 只创建纯直连配对；任何 relay/邀请参数都不再被受理（由面板显式拒绝）。 */
+	async create(label) {
+		// 迁移未收敛时配对快照必须保持原样：新码会破坏下次启动的精确快照校验。
+		if (!this.converged) throw new PairingFrozenError(this.upgrade.reason ?? 'migration-incomplete')
 		if (this.bridge.store.list().length + this.pairings.list().length + this.creating >= MAX_PAIRINGS) return null
 		this.creating++
 		try {
-			// 调用方显式传入 relay（含只给 `{ invite }`）时以调用方为准；
-			// 未传入时只接受环境变量里的一次性邀请码；两者都没有就是纯直连配对。
-			const relayConfig = suppliedRelay === undefined
-				? (process.env.NARWAL_RELAY_INVITE
-					? { url: configuredRelayUrl(this.bridge), invite: process.env.NARWAL_RELAY_INVITE }
-					: null)
-				: suppliedRelay == null
-					? null
-					: { ...suppliedRelay, url: suppliedRelay.url ? suppliedRelay.url : configuredRelayUrl(this.bridge) }
-			const relay = relayConfig == null ? null : await redeem(relayConfig)
 			if (this.closed || this.bridge.stopping) throw new Error('Relay bridge is stopping')
-			return this.pairings.create(label, relay)
+			return this.pairings.create(label)
 		} finally { this.creating-- }
 	}
 
@@ -115,9 +222,14 @@ export class RelayV2 {
 
 	accept(socket, mode, record, transport, onReady) {
 		if (this.closed || this.candidates.size >= MAX_CANDIDATES) return socket.terminate()
+		// 冻结时旧码仍可完成**直连**领取（不写 access、不交付中继、不拨号）。
+		const deliveryMode = this.converged ? 'relay' : 'direct'
 		this.candidates.add(socket)
 		const noise = this.noise
-		const { privateKey } = this.pairings.identity
+		// 只读冻结装配可能没有身份（绝不凭空生成）：此时无法完成握手，直接拒绝。
+		const identity = this.pairings.identity
+		if (!identity?.privateKey) return socket.terminate()
+		const { privateKey } = identity
 		const { id } = record
 		let session
 		let adapter
@@ -174,7 +286,9 @@ export class RelayV2 {
 					if (data.length > 256) throw new Error('Oversized Noise handshake')
 					if (!handshakeStep(noise, session, data, socket)) return
 					handshakeFinished = true
-					if (mode === 'pair') return this.enroll(record, noise.remotePublicKey(session), session, socket)
+					// `enroll` 现在要落盘 access：拒绝必须收敛成断线，不能变成未处理的 rejection。
+					if (mode === 'pair') return void this.enroll(record, noise.remotePublicKey(session), session, socket, deliveryMode)
+						.catch(() => { try { socket.terminate() } catch { /* already gone */ } })
 					offered = ++this.generation
 					// 只对已认证直连 session 候选公布：手机无需向旧桥试探未知帧。
 					sendControl(noise, session, socket, {
@@ -247,83 +361,73 @@ export class RelayV2 {
 		})
 	}
 
-	enroll(pending, phoneKey, session, socket) {
+	/**
+	 * 领取：先持久绑定 access（同一 phoneKey），再通过加密 `paired` 交付历史凭据。
+	 *
+	 * 顺序是安全的：access 已绑定并**已消费** pendingPhone 才交付，因此同一份材料最多
+	 * 交付一次；交付后崩溃也不会把凭据再发给另一台手机。access 写失败只失去中继，
+	 * 不影响直连配对。
+	 *
+	 * `deliveryMode`：`relay` = 迁移已收敛，可绑定/消费/交付中继材料；`direct` = 未收敛，
+	 * 只完成直连领取，不碰 access，也不摘掉记录里唯一一份旧 phone 材料。
+	 */
+	async enroll(pending, phoneKey, session, socket, deliveryMode = 'relay') {
 		const desktopId = this.bridge.store.getDesktopId()
 		if (!desktopId) throw new Error('Desktop identity store unavailable')
-		const enrolled = this.pairings.claim(pending, phoneKey)
+		const enrolled = this.pairings.claim(pending, phoneKey, { allowLegacyPhoneConsumption: deliveryMode === 'relay' })
 		if (!enrolled) throw new Error('Pairing invitation expired or already consumed')
-		const { record, phoneRelay } = enrolled
-		sendControl(this.noise, session, socket, {
-			type: 'paired', desktopId, hostname: hostname(), ...(phoneRelay ? { relay: phoneRelay } : {}),
-		})
-		socket.close(1000)
+		const { record } = enrolled
+		// 交付只在这一步之后：绑定与消费同一事务，access 不可用时仍继续直连配对。
+		const delivered = deliveryMode === 'relay' ? await this.bindAndTakePendingPhone(record) : null
+		// 先建重连链再发帧：帧发不出去也不能让这台设备的中继停在起点。
 		this.startDialer(record)
+		sendControl(this.noise, session, socket, {
+			type: 'paired', desktopId, hostname: hostname(), ...(delivered ? { relay: delivered } : {}),
+		}, () => {
+			// 只有 `paired` 真的交给 socket 之后才关：否则手机只看到断线，拿不到它的凭据。
+			try { socket.close(1000) } catch { socket.terminate() }
+		})
 	}
 
+	/**
+	 * 绑定 access 并一次性取出历史 pendingPhone。
+	 *
+	 * 只有「迁移保留的旧待领材料 + 配对已绑定同一 phoneKey」才交付。任何失败（access 不可
+	 * 读/不可写、身份不匹配）都返回 null：这只失去中继，配对本身照常完成。
+	 */
+	async bindAndTakePendingPhone(record, { now } = {}) {
+		if (!this.converged) return null
+		try {
+			return await bindAndTakeLegacyPendingPhone(this.access, record, now === undefined ? {} : { now })
+		} catch {
+			return null
+		}
+	}
+
+	/** 迁移未收敛时一律不拨号：access 的任何记录都还没有被确认发布过。 */
+	get converged() {
+		return this.upgrade?.state === 'converged'
+	}
+
+	/**
+	 * 何时允许拨号：迁移已收敛，且确实存在可用路线。
+	 *
+	 * 全新/纯直连 profile 也标记为 `converged`（允许配对写入），但 `everPublished === false`
+	 * 表示从未发布过中继授权，拨号必须为零——`selectDialTarget` 拿不到 access 路线时会返回
+	 * null，这里再加一道显式闸门，避免将来放宽 access 校验时意外开始拨号。
+	 */
 	startDialer(record) {
-		if (!record.relay || this.dialers.has(record.id) || this.closed) return
-		const { url, host, expiresAt } = record.relay
-		if (expiresAt <= Date.now()) return
-		const entry = { attempts: 0, socket: null, timer: null, healthy: null, terminal: false }
-		this.dialers.set(record.id, entry)
-		const retry = ({ quick = false, retryAfterMs = 0 } = {}) => {
-			if (this.closed || entry.terminal || expiresAt <= Date.now() || entry.timer) return
-			const ceiling = quick ? 250 : Math.min(1_000 * 2 ** Math.min(entry.attempts++, 6), 60_000)
-			const backoff = Math.random() * ceiling
-			const delay = retryAfterMs ? Math.max(backoff, retryAfterMs + Math.random() * 150) : backoff
-			entry.timer = setTimeout(() => {
-				entry.timer = null
-				dial()
-			}, Math.max(25, delay)).unref()
-		}
-		const dial = () => {
-			if (this.closed || entry.terminal || expiresAt <= Date.now() || !this.pairings.paired(record.id)) return
-			let socket
-			try {
-				socket = new this.bridge.deps.WS(new URL('/v2/ws/host', url), {
-					headers: { authorization: `Bearer ${host.token}`, 'x-narwal-relay-resume': host.resume },
-					maxPayload: 65535, maxFragments: 8, maxBufferedChunks: 128, maxPendingAutoPongs: 8,
-					perMessageDeflate: false, handshakeTimeout: 5_000,
-				})
-			} catch { return retry() }
-			entry.socket = socket
-			let activated = false
-			let retryAfterMs = 0
-			socket.on('error', () => { /* close schedules retry */ })
-			socket.on('unexpected-response', (_request, response) => {
-				if (response.statusCode === 401 || response.statusCode === 403) entry.terminal = true
-				const retryAfter = response.headers['retry-after']
-				if (response.statusCode === 429 && typeof retryAfter === 'string' && /^[0-9]{1,5}$/.test(retryAfter)) {
-					retryAfterMs = Number(retryAfter) * 1_000
-				}
-				response.resume()
-				socket.terminate()
-			})
-			socket.once('open', () => {
-				entry.healthy = setTimeout(() => { entry.attempts = 0 }, 20_000).unref()
-				this.accept(socket, 'session', record, 'relay', () => {
-					activated = true
-					entry.attempts = 0
-				})
-			})
-			socket.once('close', (code, reason) => {
-				clearTimeout(entry.healthy)
-				entry.socket = null
-				if (code === 4003 || code === 4005) entry.terminal = true
-				retry({ quick: activated || code === 1000 || (code === 4000 && reason.toString() === 'peer_left'), retryAfterMs })
-			})
-		}
-		dial()
+		if (this.closed || !this.converged || this.everPublished === false) return
+		this.dialer.start(record)
 	}
 
 	stopDialer(id) {
-		const entry = this.dialers.get(id)
-		if (!entry) return
-		this.dialers.delete(id)
-		entry.terminal = true
-		clearTimeout(entry.timer)
-		clearTimeout(entry.healthy)
-		entry.socket?.terminate()
+		this.dialer.stop(id)
+	}
+
+	/** 启动时逐个恢复已配对设备的中继连接（access 不可用即静默只直连）。 */
+	resumeDialers() {
+		for (const record of this.pairings.list()) if (record.phoneKey) this.startDialer(record)
 	}
 
 	revoke(id) {
@@ -338,36 +442,58 @@ export class RelayV2 {
 
 	stop() {
 		this.closed = true
-		for (const id of this.dialers.keys()) this.stopDialer(id)
+		this.dialer.stopAll()
 		for (const socket of this.candidates) socket.terminate()
 		for (const socket of this.active.values()) socket.terminate()
 	}
 }
 
-async function redeem(config) {
-	if (!TOKEN.test(config?.invite)) throw new Error('Invalid relay invite')
-	const url = new URL(config.url)
-	const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
-	if (url.username || url.password || url.search || url.hash || url.pathname !== '/' ||
-		(!['https:', 'wss:'].includes(url.protocol) && !(loopback && ['http:', 'ws:'].includes(url.protocol)))) {
-		throw new Error('Relay requires a trusted WSS origin')
+/** 磁盘上的配对格式（读不到按未知处理）。 */
+function readPairingFormat(store) {
+	try { return store.load()?.format ?? 3 } catch { return null }
+}
+
+/**
+ * 首启前的只读核验：只有「`access-v1.json` 不存在 **且** 水位为 0/null」才是真首建。
+ *
+ * 只看水位不够：水位文件可能还没来得及写、或者被删了，而 `access-v1.json` 仍在（甚至
+ * 已损坏）。那说明这份 profile 发布过（或至少尝试发布过）中继授权，绝不能因为水位看起来
+ * 「干净」就重建身份、放开配对写入，把现场覆盖掉。
+ */
+function preflightAccess(accessStore) {
+	try {
+		// 用 `lstat` 看目录项本身：`existsSync` 跟随软链接，悬空软链接会被误判成「不存在」。
+		// 只有明确 `ENOENT` 才算不存在；悬空软链接/权限错误一律视为存在或异常。
+		try {
+			lstatSync(accessStore.file)
+			return { neverPublished: false, reason: 'access-present-without-pairings' }
+		} catch (error) {
+			if (error?.code !== 'ENOENT') return { neverPublished: false, reason: 'access-unreadable' }
+		}
+		const watermark = accessStore.loadWatermark()
+		const neverPublished = watermark.commitSeq === 0 && watermark.accessSha256 === null
+		if (neverPublished) return { neverPublished: true, reason: null }
+		return { neverPublished: false, reason: 'access-published-without-pairings' }
+	} catch {
+		return { neverPublished: false, reason: 'access-unreadable' }
 	}
-	const secure = ['https:', 'wss:'].includes(url.protocol)
-	url.protocol = secure ? 'https:' : 'http:'
-	const response = await fetch(new URL('/v2/invites/redeem', url), {
-		method: 'POST', headers: { authorization: `Bearer ${config.invite}` },
-		redirect: 'error', signal: AbortSignal.timeout(5_000),
-	})
-	if (response.status !== 201) throw new Error('Relay invite could not be redeemed')
-	const text = await response.text()
-	if (text.length > 4096) throw new Error('Invalid relay grant')
-	const value = JSON.parse(text)
-	const expiresAt = value.expires_at * 1_000
-	if (![value.host_token, value.host_resume, value.phone_token, value.phone_resume].every(token => TOKEN.test(token)) ||
-		!Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid relay grant')
-	url.protocol = secure ? 'wss:' : 'ws:'
-	return {
-		url: url.origin, expiresAt, host: { token: value.host_token, resume: value.host_resume },
-		phone: { token: value.phone_token, resume: value.phone_resume },
+}
+
+/**
+ * access 当前 phase 与「是否已收敛」；损坏/缺失都算未收敛。
+ *
+ * `neverPublished` 只在**水位也从未提交过**时为真：全新/纯直连 profile 的正常状态。
+ */
+function safeAccessPhase(accessStore) {
+	try {
+		const state = accessStore.verify()
+		if (state === null) {
+			const watermark = accessStore.loadWatermark()
+			return { converged: false, reason: 'access-missing', neverPublished: watermark.commitSeq === 0 && watermark.accessSha256 === null }
+		}
+		if (isConverged(state)) return { converged: true, reason: null }
+		return { converged: false, reason: `migration-${state.migration?.phase ?? 'unknown'}` }
+	} catch (error) {
+		return { converged: false, reason: error?.missing ? 'access-missing' : 'access-corrupt' }
 	}
 }
