@@ -6,6 +6,7 @@ import { invokeLocalWeb, LOCAL_WEB_METHODS } from './local-web.js?websocket-prev
 import { MAID_COMPANION_METHODS, invokeMaidCompanion, readMaidReadiness } from './maid-companion.js?profile'
 import { readSessionSummaries } from './session-summaries.js'
 import { sessionControlFilter } from './session-control-filter.js'
+import { createStreamCompactor } from './session-stream-compact.js'
 import { projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
 import { readWorkspaceExpansion } from './workspace-expansion.js'
 import { answerUserQuestion } from './user-questions.js?event-result-args'
@@ -34,6 +35,7 @@ export function handleDeviceFrame(bridge, device, text) {
 		if (task) {
 			device.streams.delete(id)
 			bridge.disposeStream(device, id, task)
+			task.compactor?.cancel()
 			bridge.send(device, { id, done: true })
 		} else if (/^s|^i/.test(id) && typeof request?.id === 'string' && device.pendingUnsub.add(id)) {
 			/* runStream 的 subscribe 若在展开中:未登记完成也提前记录,以免泄漏 */
@@ -217,12 +219,17 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		return
 	}
 	let handle = null
-	const { narwalFilter, ...hostArgs } = args
+	let compactor
+	/* 私有信封永远不进宿主：即使 mode 不受支持，也只能把剥离后的参数交出去。 */
+	const { narwalFilter, narwalTranscript: _privateTranscript, ...hostArgs } = args
 	const follow = ns === 'session' && method === 'follow'
 	const transcript = follow ? transcriptRequest(args, ['summary', 'live']) : undefined
-	const filter = transcript ? transcriptFollower(transcript.selection)
+	/* #2 只对显式请求 `streamCompact` 的 live 订阅启用；还要等首帧声明 compact 后才真正生效。 */
+	const wantsCompact = transcript?.selection.mode === 'live'
+		&& transcript.selection.followVersion === 1 && transcript.selection.streamCompact === true
+	const filter = transcript ? transcriptFollower(transcript.selection, { instance: bridge, compact: wantsCompact })
 		: ns === 'session' && method === 'control' ? sessionControlFilter(narwalFilter) : undefined
-	let streamArgs = transcript?.hostArgs ?? (filter ? hostArgs : args)
+	let streamArgs = transcript?.hostArgs ?? hostArgs
 	if (follow && streamArgs.request?.assistantStream === false) {
 		// DSH accepts true or omission. Older Narwal clients send false to hide the stream.
 		const request = { ...streamArgs.request }
@@ -257,31 +264,76 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		return
 	}
 	if (!device.transport) streamLog('runStream', { sessionId: device.sessionId, id, ns, method })
-	const task = { iterator, handle }
+	/* 桥始终提供自己的句柄：即使宿主没有 dispose()，同步取消也不依赖迭代器 finally。 */
+	const hostHandle = handle
+	const delegate = (name, delegateArgs) => {
+		const owner = typeof hostHandle?.[name] === 'function' ? hostHandle : iterator
+		const method = owner?.[name]
+		return typeof method === 'function' ? method.apply(owner, delegateArgs) : undefined
+	}
+	const bridgeHandle = {
+		[Symbol.asyncIterator]() { return hostHandle[Symbol.asyncIterator]() },
+		next(...nextArgs) { return delegate('next', nextArgs) },
+		return(...returnArgs) { return delegate('return', returnArgs) },
+		throw(...throwArgs) { return delegate('throw', throwArgs) },
+		dispose(...disposeArgs) {
+			compactor?.cancel()
+			if (typeof hostHandle?.dispose === 'function') return hostHandle.dispose.apply(hostHandle, disposeArgs)
+		},
+	}
+	const task = { iterator, handle: bridgeHandle }
+	/* 延迟发送（合帧/终态等待）统一校验设备归属、活动修订与当前 task。 */
+	const emitItem = item => {
+		if (bridge.devices.get(device.sessionId) !== device) return
+		if (device.disposed || device.activityRevision !== revision) return
+		if (device.streams.get(id) !== task) return
+		bridge.send(device, { id, item })
+	}
+	const enableCompact = item => {
+		if (compactor) return
+		if (!wantsCompact || item?.type !== 'snapshot') return
+		if (item.narwalFollow?.version !== 1 || item.narwalFollow?.compact !== true) return
+		compactor = createStreamCompactor({ emit: emitItem })
+		task.compactor = compactor
+	}
 	device.streams.set(id, task)
 	if (device.pendingUnsub.has(id)) {
 		device.pendingUnsub.delete(id)
 		device.streams.delete(id)
+		compactor?.cancel()
 		bridge.disposeStream(device, id, task)
 		bridge.send(device, { id, done: true })
 		return
 	}
 	void (async () => {
+		let first = true
 		try {
 			while (true) {
 				const next = await iterator.next()
 				if (bridge.devices.get(device.sessionId) !== device) return
+				if (device.disposed || device.activityRevision !== revision) return
 				if (device.streams.get(id) !== task) return
 				if (next?.done) {
+					compactor?.finish()
 					device.streams.delete(id)
 					bridge.send(device, { id, done: true })
 					return
 				}
-				const item = filter ? filter(next?.value) : next?.value
-				if (item !== undefined) bridge.send(device, { id, item })
+				const raw = next?.value
+				const item = filter ? filter(raw) : raw
+				/* 只有首帧快照明确声明 compact 才创建合成器；声明之前一律原样下发。 */
+				if (first) {
+					first = false
+					enableCompact(item)
+				}
+				if (compactor) compactor.accept(raw, item)
+				else if (item !== undefined) bridge.send(device, { id, item })
 			}
 		} catch (error) {
+			if (bridge.devices.get(device.sessionId) !== device) return
+			if (device.disposed || device.activityRevision !== revision) return
 			if (device.streams.get(id) !== task) return
+			compactor?.finish()
 			device.streams.delete(id)
 			bridge.send(device, {
 				id,
@@ -293,6 +345,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 				},
 			})
 		} finally {
+			compactor?.cancel()
 			try { handle?.dispose?.() } catch { /* nop */ }
 		}
 	})()

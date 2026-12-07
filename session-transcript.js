@@ -1,7 +1,110 @@
+import { createHash, randomUUID } from 'node:crypto'
+
 const replyTypes = new Set(['text', 'image', 'file'])
 const turnEvents = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'llm/retry', 'llm/retry-started'])
 const questionTool = 'ask_user_question'
 const maxToolSummary = 180
+
+/* 桌面桥实例标识只在内存里：同进程的直连与中继共用，重启（重新加载运行时）即变。 */
+const processNonce = randomUUID()
+const instances = new WeakMap()
+let instanceCounter = 0
+
+function instanceId(instance) {
+	if (!instance || (typeof instance !== 'object' && typeof instance !== 'function')) return undefined
+	let id = instances.get(instance)
+	if (id === undefined) {
+		instanceCounter += 1
+		id = `${processNonce}:${instanceCounter}`
+		instances.set(instance, id)
+	}
+	return id
+}
+
+/**
+ * 续传 epoch：绑定桌面桥实例与快照会话标识（`header.id`、`createdAt`）。
+ * 同桥同会话稳定，重启或换会话即变；无法确定身份时返回 undefined（不宣称支持续传）。
+ */
+export function followEpoch(instance, header) {
+	const id = instanceId(instance)
+	const sessionId = header?.id
+	const createdAt = header?.createdAt
+	if (id === undefined || typeof sessionId !== 'string' || !sessionId) return undefined
+	if (!Number.isSafeInteger(createdAt) || createdAt < 0) return undefined
+	return createHash('sha256').update(`${id}\u0000${sessionId}\u0000${createdAt}`).digest('hex').slice(0, 24)
+}
+
+function isSeq(value) {
+	return Number.isSafeInteger(value) && value >= -1
+}
+
+/**
+ * 原始快照窗口必须按序、无重号地覆盖 `sinceSeq + 1 … cursor` 的每个序号。
+ * 任何非法原始序号（字符串、非安全整数等）都不再跳过，而是直接判为不可证明。
+ * 返回后缀在**原始**窗口中的起始下标；`records.length` 表示空后缀。
+ */
+function suffixStart(records, sinceSeq, cursor) {
+	if (!Array.isArray(records)) return
+	let expected = sinceSeq + 1
+	let start
+	let previous
+	for (let index = 0; index < records.length; index += 1) {
+		const seq = records[index]?.event?.seq
+		/* 原始事件序号必须是 >= 0 的安全整数；-1 只留给游标，-0 也必须拒绝。 */
+		if (!Number.isSafeInteger(seq) || seq < 0 || Object.is(seq, -0)) return
+		if (previous !== undefined && seq <= previous) return
+		previous = seq
+		if (seq <= sinceSeq) {
+			if (start !== undefined) return
+			continue
+		}
+		if (start === undefined) {
+			/* 后缀必须从 `sinceSeq + 1` 开始，窗口不得缺少这一段。 */
+			if (seq !== expected) return
+			start = index
+		}
+		if (seq > cursor || seq !== expected) return
+		expected = seq + 1
+	}
+	if (expected !== cursor + 1) return
+	return start ?? records.length
+}
+
+/**
+ * 用同一张开流快照验证续传，并按**原始**窗口验证出的下标裁掉已应用的后缀。
+ * 投影已在调用方按完整原始快照完成，投影与原始窗口逐项对齐，这里只做下标裁剪。
+ */
+function followSnapshot(item, selection, follow, compact, records) {
+	if (!follow.versioned) return { records }
+	const { epoch, cursor, resumable, asked, staleEpoch } = follow
+	if (!resumable) return asked ? { records, extra: { reset: true } } : { records }
+	const extra = { narwalFollow: { version: 1, epoch, compact: compact === true } }
+	if (!asked) return { records, extra }
+	const sinceSeq = selection.sinceSeq
+	const start = isSeq(sinceSeq) && sinceSeq <= cursor && !staleEpoch
+		&& selection.sinceEpoch === epoch ? suffixStart(item.records, sinceSeq, cursor) : undefined
+	/* 投影必须与原始窗口逐项对齐，否则无法用同一个下标安全裁剪。 */
+	const proven = start !== undefined && records.length === item.records.length
+	if (!proven) return { records, extra: { ...extra, reset: true } }
+	return {
+		records: records.slice(start),
+		extra: { ...extra, resumedFrom: sinceSeq },
+	}
+}
+
+/** epoch 先于投影核验：旧 epoch 的检查点一律取消 `resumeTurn` 回合资格。 */
+function followState(item, selection, instance) {
+	const versioned = selection?.followVersion === 1
+	const epoch = versioned ? followEpoch(instance, item.header) : undefined
+	const asked = Object.hasOwn(selection ?? {}, 'sinceSeq')
+	const claimsResume = asked || Object.hasOwn(selection ?? {}, 'sinceEpoch')
+	return {
+		versioned, epoch, asked,
+		cursor: item.cursor,
+		resumable: epoch !== undefined && isSeq(item.cursor),
+		staleEpoch: versioned && claimsResume && (epoch === undefined || selection?.sinceEpoch !== epoch),
+	}
+}
 
 function visibleChunk(chunk) {
 	if (chunk?.type === 'text-delta' || chunk?.type === 'reasoning-delta') return true
@@ -174,7 +277,8 @@ export function projectTranscriptPage(page, { mode, turn }) {
 	return { records, nextBeforeSeq, hasMore: page.hasMore === true && !reachedStart }
 }
 
-export function transcriptFollower({ mode, resumeTurn }) {
+export function transcriptFollower(selection, { instance, compact } = {}) {
+	const { mode, resumeTurn } = selection ?? {}
 	let detailedTurn
 	let detailedAttempt
 	let questionCalls = new Set()
@@ -182,16 +286,19 @@ export function transcriptFollower({ mode, resumeTurn }) {
 		if (!item) return
 		if (item?.type === 'snapshot') {
 			const { records = [], assistantStream, projections } = item
+			const follow = followState(item, selection, instance)
 			const boundary = records.findLast(record => record.event?.type === 'turn/start' || record.event?.type === 'turn/end')?.event
-			detailedTurn = mode === 'live' && Number.isSafeInteger(resumeTurn) && boundary?.type !== 'turn/end'
+			/* 旧 epoch 的快照不得按同回合号带出旧基线：先核验 epoch，再决定是否投影为 live。 */
+			detailedTurn = mode === 'live' && !follow.staleEpoch && Number.isSafeInteger(resumeTurn) && boundary?.type !== 'turn/end'
 				&& (boundary?.data?.turn ?? assistantStream?.activeAttempt?.turn) === resumeTurn ? resumeTurn : undefined
 			const activeAttempt = detailedTurn !== undefined && assistantStream?.activeAttempt?.turn === detailedTurn
 				? assistantStream.activeAttempt : undefined
 			detailedAttempt = activeAttempt?.attemptId
 			questionCalls = questionCallsIn(records)
 			const { title, inbox } = projections?.values ?? {}
-			return {
+			const snapshot = {
 				...item,
+				/* 先按完整原始快照投影，再裁后缀：回合边界、提问调用与 resumeTurn 都靠原窗识别。 */
 				records: records.map(record => projectRecord(record,
 					detailedTurn !== undefined && record.event?.data?.turn === detailedTurn ? 'live' : 'summary', questionCalls)),
 				assistantStream: activeAttempt ? { ...assistantStream, activeAttempt: {
@@ -203,6 +310,8 @@ export function transcriptFollower({ mode, resumeTurn }) {
 					title, inbox: { 'next-turn': promptSources(inbox?.['next-turn']), 'next-step': promptSources(inbox?.['next-step']) },
 				} },
 			}
+			const followed = followSnapshot(item, selection, follow, compact, snapshot.records)
+			return { ...snapshot, records: followed.records, ...followed.extra }
 		}
 		if (item.type === 'assistant-stream') {
 			const frame = item.frame
