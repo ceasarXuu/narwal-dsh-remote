@@ -12,6 +12,10 @@ const PROMPT_REPLY_BYTES = 4 * 1024
 const ARTIFACT_REPLY_FLAG = 4
 const BINARY_UPLOAD_FLAG = 5
 const MAX_UPLOAD_HEADER_BYTES = 1024
+const LIVENESS_FLAG = 2
+const MAX_LEGACY_CONTROL_BYTES = 256
+const COMPACT_PING_OPCODE = 0
+const COMPACT_PONG_OPCODE = 1
 
 export function encodeArtifactReply(id, data) {
 	if (typeof id !== 'string' || !/^i[1-9]\d{0,15}$/.test(id) || !data.length || data.length + id.length + 1 > CHUNK_BYTES) {
@@ -76,7 +80,7 @@ export class RelaySecureSocket extends EventEmitter {
 		const plaintext = Buffer.from(this.noise.decrypt(this.session, readRecord(data)), 'base64')
 		const [flag] = plaintext
 		const body = plaintext.subarray(1)
-		if (flag === 2) return this.receiveControl(body)
+		if (flag === LIVENESS_FLAG) return this.receiveControl(body)
 		if (flag === BINARY_UPLOAD_FLAG) return this.receiveUpload(body)
 		if ((flag !== 0 && flag !== 1) || !body.length || body.length > CHUNK_BYTES ||
 			this.fragments.length >= MAX_FRAGMENTS || this.inboundBytes + body.length > MESSAGE_BYTES) {
@@ -112,10 +116,28 @@ export class RelaySecureSocket extends EventEmitter {
 	}
 
 	receiveControl(body) {
-		if (body.length > 256) throw new Error('Oversized liveness control record')
-		const value = JSON.parse(body.toString('utf8'))
-		if (value?.type !== 'ping' || !Number.isSafeInteger(value.id) || value.id < 0) throw new Error('Invalid liveness control record')
-		const pong = Buffer.concat([Buffer.from([2]), Buffer.from(JSON.stringify({ type: 'pong', id: value.id }))])
+		/*
+		 * Stage A compact heartbeat: the whole plaintext record is `[2, opcode]`.
+		 * Opcode 0 is a ping and is answered with an equally compact `[2, 1]` pong;
+		 * a pong needs no reply. Unknown opcodes are ignored instead of closing an
+		 * otherwise healthy connection, so a future opcode cannot take the link down.
+		 */
+		if (body.length === 1) {
+			if (body[0] !== COMPACT_PING_OPCODE) return
+			sendProtected(this.noise, this.session, this.socket,
+				Buffer.from([LIVENESS_FLAG, COMPACT_PONG_OPCODE]))
+			return
+		}
+		/*
+		 * Pre-Stage-A clients keep sending the JSON liveness record under the same
+		 * flag. Preserve it so mixed deployments answer both heartbeat dialects;
+		 * malformed records are dropped without touching connection state.
+		 */
+		if (!body.length || body.length > MAX_LEGACY_CONTROL_BYTES) return
+		let value
+		try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) } catch { return }
+		if (value?.type !== 'ping' || !Number.isSafeInteger(value.id) || value.id < 0) return
+		const pong = Buffer.concat([Buffer.from([LIVENESS_FLAG]), Buffer.from(JSON.stringify({ type: 'pong', id: value.id }))])
 		sendProtected(this.noise, this.session, this.socket, pong)
 	}
 
