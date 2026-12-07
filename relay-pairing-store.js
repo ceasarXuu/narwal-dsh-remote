@@ -6,7 +6,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 
 // 锁、锁错误与「超时/可接管」判定拆到 relay-lock.js；按其原导出名原样再导出。
-export { FileLockTimeoutError, acquireFileLockSync, withStateLock } from './relay-lock.js'
+export { FileLockTimeoutError, acquireFileLockSync, stateLockHeldByThisProcess, withStateLock } from './relay-lock.js'
 import { acquireFileLockSync } from './relay-lock.js'
 
 export class StaleWriterError extends Error {

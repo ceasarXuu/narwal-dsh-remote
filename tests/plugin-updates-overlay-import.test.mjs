@@ -186,7 +186,7 @@ test('the staged overlay can actually listen and stop (real socket)', async t =>
 test('staging refuses to write a runtime file that is missing from the archive', async t => {
 	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
 	const tree = await installedCopy(t, pkg)
-	assert.deepEqual(pkg.narwalRuntime.files.filter(name => !name.endsWith('.js')), ['vendor/toqr.mjs'])
+	assert.deepEqual(pkg.narwalRuntime.files.filter(name => !name.endsWith('.js')).sort(), ['vendor/relay-access.mjs', 'vendor/toqr.mjs'])
 	const { archive } = await repoRelease(VERSION)
 	/* 归档里少了 vendor/toqr.mjs：必须整包拒绝，不能留一个加载时才炸的 overlay。 */
 	const truncated = await (async () => {

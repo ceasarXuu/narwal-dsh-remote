@@ -174,7 +174,7 @@ function fakeScheduler(startAt = 1_000_000) {
 	}
 }
 
-function dialerRuntime(t, clock) {
+function dialerRuntime(t, clock, { canDial = () => true } = {}) {
 	const wsControl = controlWs()
 	const relay = {
 		closed: false,
@@ -183,15 +183,31 @@ function dialerRuntime(t, clock) {
 	}
 	const pairings = { paired: () => ({ id: PAIR_ID, phoneKey: KEY_B }) }
 	// 期限锚定虚拟时钟，否则真实 Date.now() 与虚拟时刻不可比，会被判成已过期。
-	const access = { devices: { [PAIR_ID]: { phoneKey: KEY_B, allowRelay: true,
+	const access = { policy: { enabled: true, defaultAllowRelay: false }, devices: { [PAIR_ID]: { phoneKey: KEY_B, allowRelay: true,
+		selectedRoute: { kind: 'legacy', origin: ORIGIN },
 		legacy: { origin: ORIGIN, hostToken: SENTINEL.hostToken, hostResume: SENTINEL.hostResume, expiresAt: clock.now() + 3_600_000 } } } }
 	const dialer = new RelayDialer({
 		bridge: relay, pairings, readAccess: () => access, accept: () => {},
-		now: clock.now, schedule: clock.schedule, cancel: clock.cancel,
+		now: clock.now, schedule: clock.schedule, cancel: clock.cancel, canDial,
 	})
 	t.after(() => dialer.stopAll())
 	return { dialer, created: wsControl.created }
 }
+
+test('every dial rechecks convergence and stopAll clears existing chains', async t => {
+	const clock = fakeScheduler()
+	let open = false
+	const { dialer, created } = dialerRuntime(t, clock, { canDial: () => open })
+	dialer.start({ id: PAIR_ID, phoneKey: KEY_B })
+	assert.equal(created.length, 0, 'frozen dialer must not start a new chain')
+	open = true
+	dialer.start({ id: PAIR_ID, phoneKey: KEY_B })
+	assert.equal(created.length, 1)
+	open = false
+	dialer.stopAll()
+	assert.equal(dialer.entries.size, 0)
+	assert.equal(clock.pending.length, 0)
+})
 
 test('a dialer gives up on 401/403 and on relay auth close codes, and stop() cancels a queued retry', async t => {
 	const clock = fakeScheduler()
@@ -324,7 +340,7 @@ test('a published access that disappears stays blocked instead of looking brand 
 	// 发布过一次水位后删除 access：这是「丢失」而不是「从未发布」。
 	const access = new RelayAccessStore(dir)
 	await access.update(() => access.load(), () => ({ format: 1, migration: null,
-		policy: { enabled: false, defaultAllowRelay: false, targetOrigin: null }, accounts: {}, devices: {}, pendingOps: [], receipts: [] }))
+		policy: { enabled: false, defaultAllowRelay: false }, targetOrigin: null, accountsByOrigin: {}, accessRoutes: {}, devices: {}, pendingOps: [], receipts: [] }))
 	await rm(join(stateDir, 'access-v1.json'), { force: true })
 	const bridge = {
 		store: { dir, list: () => [], getDesktopId: () => 'desk' }, log: { info() {}, warn() {} },

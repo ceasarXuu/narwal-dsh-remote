@@ -39,7 +39,7 @@ __export(client_exports, {
 module.exports = __toCommonJS(client_exports);
 
 // ui/narwal/client.js
-var import_react3 = __toESM(require("react"), 1);
+var import_react4 = __toESM(require("react"), 1);
 
 // ui/narwal/locale.js
 var en = {
@@ -79,6 +79,38 @@ var en = {
   webUntil: "Until",
   webRevoke: "Stop sharing",
   cancel: "Cancel",
+  relayTitle: "Relay",
+  relayDesc: "Route this desktop through the Narwal relay while keeping Wi-Fi and Tailscale available.",
+  relayUnavailable: "Relay settings are unavailable right now.",
+  relayMaster: "Allow relay for this desktop",
+  relayDefaultNew: "Allow relay for newly paired devices",
+  relayBound: "This desktop is bound to the relay account.",
+  relayQuota: "Relay allowance:",
+  relayQuotaUnknown: "not reported yet",
+  relayQuotaUnreadable: "temporarily unreadable",
+  relayQuotaReachable: "available",
+  relayQuotaExhausted: "used up",
+  relayQuotaExpired: "expired",
+  relayQuotaRateLimited: "rate limited",
+  relayQuotaProvisioning: "preparing",
+  relayQuotaRoleInUse: "already connected",
+  relayQuotaAvailable: "Remaining:",
+  relayExpires: "Expires",
+  relayInvitePlaceholder: "Relay invitation code",
+  relayRedeem: "Redeem invitation",
+  relayRotateAccount: "Rotate account credential",
+  relayRotateDesktop: "Rotate desktop credential",
+  relayPending: "Pending relay operations",
+  relayReconcile: "Reconcile",
+  relayDeviceAllow: "Allow relay",
+  relayNoDevices: "No paired device yet.",
+  relayRotateRoute: "Rotate route credential",
+  relayRouteActive: "Relay active",
+  relayRoutePaused: "Relay paused",
+  relayRouteInactive: "Relay unavailable",
+  relayRouteLegacy: "Legacy relay route",
+  relayRouteUnconfigured: "Relay not configured yet",
+  relayRouteOff: "Relay off",
   updateTitle: "Updates",
   updateCurrent: "Running version",
   updateClientVersion: "Interface version",
@@ -142,6 +174,38 @@ var zh = {
   webUntil: "\u6709\u6548\u81F3",
   webRevoke: "\u505C\u6B62\u5171\u4EAB",
   cancel: "\u53D6\u6D88",
+  relayTitle: "\u4E2D\u7EE7",
+  relayDesc: "\u8BA9\u8FD9\u53F0\u684C\u9762\u7ECF Narwal \u4E2D\u7EE7\u8FDE\u63A5\uFF0C\u540C\u65F6\u4FDD\u7559 Wi-Fi \u4E0E Tailscale \u76F4\u8FDE\u3002",
+  relayUnavailable: "\u6682\u65F6\u65E0\u6CD5\u8BFB\u53D6\u4E2D\u7EE7\u8BBE\u7F6E\u3002",
+  relayMaster: "\u5141\u8BB8\u8FD9\u53F0\u684C\u9762\u4F7F\u7528\u4E2D\u7EE7",
+  relayDefaultNew: "\u65B0\u914D\u5BF9\u8BBE\u5907\u9ED8\u8BA4\u5141\u8BB8\u4E2D\u7EE7",
+  relayBound: "\u8FD9\u53F0\u684C\u9762\u5DF2\u7ED1\u5B9A\u4E2D\u7EE7\u8D26\u6237\u3002",
+  relayQuota: "\u4E2D\u7EE7\u989D\u5EA6\uFF1A",
+  relayQuotaUnknown: "\u5C1A\u672A\u4E0A\u62A5",
+  relayQuotaUnreadable: "\u6682\u4E0D\u53EF\u8BFB",
+  relayQuotaReachable: "\u53EF\u7528",
+  relayQuotaExhausted: "\u5DF2\u7528\u5C3D",
+  relayQuotaExpired: "\u5DF2\u8FC7\u671F",
+  relayQuotaRateLimited: "\u88AB\u9650\u901F",
+  relayQuotaProvisioning: "\u51C6\u5907\u4E2D",
+  relayQuotaRoleInUse: "\u5DF2\u88AB\u5360\u7528",
+  relayQuotaAvailable: "\u5269\u4F59\uFF1A",
+  relayExpires: "\u6709\u6548\u81F3",
+  relayInvitePlaceholder: "\u4E2D\u7EE7\u9080\u8BF7\u7801",
+  relayRedeem: "\u5151\u6362\u9080\u8BF7\u7801",
+  relayRotateAccount: "\u66F4\u6362\u8D26\u6237\u51ED\u636E",
+  relayRotateDesktop: "\u66F4\u6362\u684C\u9762\u51ED\u636E",
+  relayPending: "\u5F85\u5BF9\u8D26\u7684\u4E2D\u7EE7\u64CD\u4F5C",
+  relayReconcile: "\u5BF9\u8D26",
+  relayDeviceAllow: "\u5141\u8BB8\u7ECF\u4E2D\u7EE7",
+  relayNoDevices: "\u8FD8\u6CA1\u6709\u5DF2\u914D\u5BF9\u8BBE\u5907\u3002",
+  relayRotateRoute: "\u66F4\u6362\u4E2D\u7EE7\u51ED\u636E",
+  relayRouteActive: "\u4E2D\u7EE7\u5DF2\u542F\u7528",
+  relayRoutePaused: "\u4E2D\u7EE7\u5DF2\u6682\u505C",
+  relayRouteInactive: "\u4E2D\u7EE7\u4E0D\u53EF\u7528",
+  relayRouteLegacy: "\u65E7\u7248\u4E2D\u7EE7\u8DEF\u7EBF",
+  relayRouteUnconfigured: "\u5C1A\u672A\u5EFA\u7ACB\u4E2D\u7EE7",
+  relayRouteOff: "\u4E2D\u7EE7\u5DF2\u5173\u95ED",
   updateTitle: "\u66F4\u65B0",
   updateCurrent: "\u8FD0\u884C\u7248\u672C",
   updateClientVersion: "\u754C\u9762\u7248\u672C",
@@ -256,7 +320,7 @@ function mirrorWorkspaceExpansion(slots, form) {
 }
 
 // ui/narwal/pairings.js
-var import_react2 = __toESM(require("react"), 1);
+var import_react3 = __toESM(require("react"), 1);
 
 // ui/narwal/update.js
 var import_react = __toESM(require("react"), 1);
@@ -439,6 +503,235 @@ function UpdateSection({ port, t }) {
   );
 }
 
+// ui/narwal/relay.js
+var import_react2 = __toESM(require("react"), 1);
+var formatBytes = (bytes, t) => {
+  if (bytes === null || bytes === void 0) return t("relayQuotaUnreadable");
+  if (!(bytes >= 0)) return t("relayQuotaUnreadable");
+  const mb = bytes / 1e6;
+  return mb > 0 && mb < 0.01 ? `<0.01 MB` : `${new Intl.NumberFormat(void 0, { maximumFractionDigits: 1 }).format(mb)} MB`;
+};
+var quotaLabel = (quota, t) => {
+  if (!quota) return t("relayQuotaUnknown");
+  const map = {
+    reachable: t("relayQuotaReachable"),
+    quota_exhausted: t("relayQuotaExhausted"),
+    expired: t("relayQuotaExpired"),
+    rate_limited: t("relayQuotaRateLimited"),
+    unavailable: t("relayQuotaUnknown"),
+    provisioning: t("relayQuotaProvisioning"),
+    waiting: t("relayQuotaProvisioning"),
+    role_in_use: t("relayQuotaRoleInUse")
+  };
+  return map[quota.state] ?? t("relayQuotaUnknown");
+};
+function Row(props) {
+  return import_react2.default.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, padding: "8px 0", flexWrap: "wrap" } }, props.children);
+}
+function Switch({ checked, onChange, label, disabled }) {
+  return import_react2.default.createElement(
+    "label",
+    { style: { ...sub, display: "inline-flex", alignItems: "center", gap: 8, cursor: disabled ? "default" : "pointer" } },
+    import_react2.default.createElement("input", {
+      type: "checkbox",
+      checked: checked === true,
+      disabled: disabled === true,
+      onChange: (event) => onChange(event.target.checked)
+    }),
+    label
+  );
+}
+function InviteForm({ t, onAction, busy }) {
+  const [invite, setInvite] = (0, import_react2.useState)("");
+  const submit = async (event) => {
+    event.preventDefault();
+    if (!invite.trim()) return;
+    const done = await onAction({ action: "redeem", invite: invite.trim() });
+    if (done) setInvite("");
+  };
+  return import_react2.default.createElement(
+    "form",
+    { onSubmit: submit, style: { display: "flex", gap: 8, margin: "8px 0", flexWrap: "wrap" } },
+    import_react2.default.createElement("input", {
+      type: "password",
+      value: invite,
+      autoComplete: "off",
+      placeholder: t("relayInvitePlaceholder"),
+      "aria-label": t("relayInvitePlaceholder"),
+      onChange: (event) => setInvite(event.target.value),
+      style: { ...btn, flex: 1, minWidth: 180 }
+    }),
+    import_react2.default.createElement("button", { type: "submit", style: btn, disabled: busy || !invite.trim() }, t("relayRedeem"))
+  );
+}
+function RelaySection({ port, t }) {
+  const [relay, setRelay] = (0, import_react2.useState)(null);
+  const [busy, setBusy] = (0, import_react2.useState)(false);
+  const [failed, setFailed] = (0, import_react2.useState)(null);
+  const stopRef = (0, import_react2.useRef)(false);
+  const base = `http://${bridgeHost}:${port}`;
+  const refresh = (0, import_react2.useCallback)(async () => {
+    try {
+      const response = await fetch(`${base}/relay-access`);
+      const body = await response.json();
+      if (!stopRef.current) {
+        setRelay(body);
+        if (body?.ok) setFailed(null);
+      }
+    } catch {
+      if (!stopRef.current) setRelay(null);
+    }
+  }, [base]);
+  (0, import_react2.useEffect)(() => {
+    stopRef.current = false;
+    void refresh();
+    const timer = setInterval(refresh, 5e3);
+    return () => {
+      stopRef.current = true;
+      clearInterval(timer);
+    };
+  }, [refresh]);
+  const act = (0, import_react2.useCallback)(async (payload) => {
+    setBusy(true);
+    try {
+      const response = await fetch(`${base}/relay-access`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.ok === false) {
+        setFailed(body?.error ?? "failed");
+        return false;
+      }
+      setRelay(body);
+      setFailed(null);
+      return true;
+    } catch {
+      setFailed("failed");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }, [base]);
+  if (relay === null) return import_react2.default.createElement(
+    "section",
+    { style: { marginTop: 24 }, "aria-label": t("relayTitle") },
+    import_react2.default.createElement("div", { style: title }, t("relayTitle")),
+    import_react2.default.createElement("div", { style: { ...card, ...sub, padding: 16 } }, t("unavailable"))
+  );
+  if (relay.ok === false) return import_react2.default.createElement(
+    "section",
+    { style: { marginTop: 24 }, "aria-label": t("relayTitle") },
+    import_react2.default.createElement("div", { style: title }, t("relayTitle")),
+    import_react2.default.createElement("div", { style: { ...card, ...sub, padding: 16 } }, t("relayUnavailable"))
+  );
+  const account = relay.account;
+  const quota = relay.quota;
+  const devices = Array.isArray(relay.devices) ? relay.devices : [];
+  return import_react2.default.createElement(
+    "section",
+    { style: { marginTop: 24 }, "aria-label": t("relayTitle") },
+    import_react2.default.createElement("div", { style: title }, t("relayTitle")),
+    import_react2.default.createElement("div", { style: { ...sub, margin: "3px 0 10px" } }, t("relayDesc")),
+    import_react2.default.createElement(
+      "div",
+      { style: { ...card, padding: 16 } },
+      import_react2.default.createElement(
+        Row,
+        null,
+        import_react2.default.createElement(Switch, {
+          checked: relay.enabled,
+          disabled: busy,
+          label: t("relayMaster"),
+          onChange: (value) => void act({ action: "enabled", value })
+        }),
+        account ? import_react2.default.createElement("span", { style: sub }, account.origin) : null
+      ),
+      !account ? import_react2.default.createElement(InviteForm, { t, onAction: act, busy }) : import_react2.default.createElement(
+        Row,
+        null,
+        import_react2.default.createElement(Switch, {
+          checked: relay.defaultAllowRelay,
+          disabled: busy,
+          label: t("relayDefaultNew"),
+          onChange: (value) => void act({ action: "default-allow", value })
+        }),
+        import_react2.default.createElement("span", { style: sub }, t("relayBound"))
+      ),
+      import_react2.default.createElement(
+        Row,
+        null,
+        import_react2.default.createElement("span", { style: sub }, `${t("relayQuota")} ${quotaLabel(quota, t)}`),
+        quota ? import_react2.default.createElement("span", { style: sub }, `${t("relayQuotaAvailable")} ${formatBytes(quota.availableBytes, t)}`) : null,
+        quota && quota.expiresAt ? import_react2.default.createElement("span", { style: sub }, `${t("relayExpires")} ${new Date(quota.expiresAt).toLocaleDateString()}`) : null
+      ),
+      account ? import_react2.default.createElement(
+        Row,
+        null,
+        import_react2.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => void act({ action: "rotate-account" }) }, t("relayRotateAccount")),
+        import_react2.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => void act({ action: "rotate-desktop" }) }, t("relayRotateDesktop"))
+      ) : null,
+      relay.pending?.length ? import_react2.default.createElement(
+        "div",
+        { style: { marginTop: 8 } },
+        import_react2.default.createElement("div", { style: sub }, t("relayPending")),
+        relay.pending.map((op) => import_react2.default.createElement(
+          Row,
+          { key: op.operationId },
+          import_react2.default.createElement("code", { style: { ...sub, fontSize: 11 } }, `${op.kind} \xB7 ${op.operationId.slice(0, 8)}`),
+          import_react2.default.createElement("button", {
+            type: "button",
+            style: btn,
+            disabled: busy,
+            onClick: () => void act({ action: "reconcile", operationId: op.operationId })
+          }, t("relayReconcile"))
+        ))
+      ) : null,
+      devices.length ? import_react2.default.createElement(
+        "div",
+        { style: { marginTop: 8, borderTop: border } },
+        devices.map((device) => import_react2.default.createElement(
+          "div",
+          { key: device.id, style: { borderBottom: border, padding: "4px 0" } },
+          import_react2.default.createElement(
+            Row,
+            null,
+            import_react2.default.createElement("span", { style: { flex: 1, minWidth: 120 } }, device.label),
+            import_react2.default.createElement(Switch, {
+              checked: device.allowRelay,
+              disabled: busy,
+              label: t("relayDeviceAllow"),
+              onChange: (value) => void act({ action: "device-allow", id: device.id, allow: value })
+            }),
+            import_react2.default.createElement("span", { style: sub }, routeLabel(device, relay, t))
+          ),
+          device.route ? import_react2.default.createElement(
+            "div",
+            { style: { ...sub, padding: "2px 0 8px 2px" } },
+            import_react2.default.createElement("button", {
+              type: "button",
+              style: btn,
+              disabled: busy,
+              onClick: () => void act({ action: "rotate-route", id: device.id })
+            }, t("relayRotateRoute"))
+          ) : null
+        ))
+      ) : import_react2.default.createElement("div", { style: { ...sub, marginTop: 8 } }, t("relayNoDevices"))
+    ),
+    failed ? import_react2.default.createElement("div", { style: { ...sub, color: "#e5484d", marginTop: 10 } }, failed === "failed" ? t("failed") : failed) : null
+  );
+}
+function routeLabel(device, relay, t) {
+  if (relay.enabled !== true || device.allowRelay !== true) return t("relayRouteOff");
+  if (device.route) {
+    const state = device.route.remoteState === "active" ? t("relayRouteActive") : device.route.remoteState === "paused" ? t("relayRoutePaused") : t("relayRouteInactive");
+    return `${state}${device.reachability ? ` \xB7 ${device.reachability}` : ""}`;
+  }
+  if (device.legacy) return t("relayRouteLegacy");
+  return device.allowRelay ? t("relayRouteUnconfigured") : t("relayRouteOff");
+}
+
 // ui/narwal/pairings.js
 var wifiColor = "#5785df";
 var relayColor = "#3a9e80";
@@ -449,23 +742,23 @@ function formatMegabytes(bytes) {
 }
 function QrBlock(props) {
   const { token, port, t } = props;
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "div",
     { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "8px 0 20px" } },
-    import_react2.default.createElement("img", {
+    import_react3.default.createElement("img", {
       src: token.protocol === 2 ? `http://${bridgeHost}:${port}/v2/qr.svg?id=${encodeURIComponent(token.id)}` : `http://${bridgeHost}:${port}/qr.svg?token=${encodeURIComponent(token.secret)}`,
       alt: "Narwal pairing QR",
       width: 176,
       height: 176,
       style: { imageRendering: "pixelated", background: "#fff", padding: 8, borderRadius: 10 }
     }),
-    import_react2.default.createElement("div", { style: sub }, t("scanHint")),
-    token.expiresAt ? import_react2.default.createElement("div", { style: sub }, t("codeExpiry")) : null
+    import_react3.default.createElement("div", { style: sub }, t("scanHint")),
+    token.expiresAt ? import_react3.default.createElement("div", { style: sub }, t("codeExpiry")) : null
   );
 }
 function DeviceName(props) {
   const { token, t, onRename } = props;
-  const [draft, setDraft] = (0, import_react2.useState)(null);
+  const [draft, setDraft] = (0, import_react3.useState)(null);
   const name = token.label || token.id;
   const commit = () => {
     const next = (draft ?? "").trim();
@@ -473,7 +766,7 @@ function DeviceName(props) {
     if (next && next !== name) onRename(token.id, next);
   };
   if (draft !== null) {
-    return import_react2.default.createElement("input", {
+    return import_react3.default.createElement("input", {
       autoFocus: true,
       value: draft,
       maxLength: 24,
@@ -486,16 +779,16 @@ function DeviceName(props) {
       }
     });
   }
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "div",
     { style: { ...title, cursor: "text", display: "inline-flex", alignItems: "center", gap: 6 }, title: t("rename"), onClick: () => setDraft(name) },
     name,
-    import_react2.default.createElement("span", { style: { ...sub, fontWeight: 400 } }, "\u270E")
+    import_react3.default.createElement("span", { style: { ...sub, fontWeight: 400 } }, "\u270E")
   );
 }
 function LocalWebSharing({ token, onUpdate, t }) {
-  const [draft, setDraft] = (0, import_react2.useState)(null);
-  const [busy, setBusy] = (0, import_react2.useState)(false);
+  const [draft, setDraft] = (0, import_react3.useState)(null);
+  const [busy, setBusy] = (0, import_react3.useState)(false);
   const port = Number(draft);
   const change = async (action) => {
     setBusy(true);
@@ -506,24 +799,24 @@ function LocalWebSharing({ token, onUpdate, t }) {
     }
   };
   const style = { display: "flex", alignItems: "center", gap: 8, padding: "0 16px 12px 36px", flexWrap: "wrap" };
-  if (token.localWeb) return import_react2.default.createElement(
+  if (token.localWeb) return import_react3.default.createElement(
     "div",
     { style },
-    import_react2.default.createElement("span", { style: sub }, `localhost:${token.localWeb.port} \xB7 ${t("webUntil")} ${new Date(token.localWeb.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`),
-    import_react2.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => void change("revoke") }, t("webRevoke"))
+    import_react3.default.createElement("span", { style: sub }, `localhost:${token.localWeb.port} \xB7 ${t("webUntil")} ${new Date(token.localWeb.expiresAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`),
+    import_react3.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => void change("revoke") }, t("webRevoke"))
   );
-  if (draft === null) return import_react2.default.createElement(
+  if (draft === null) return import_react3.default.createElement(
     "div",
     { style },
-    import_react2.default.createElement("button", { type: "button", style: btn, onClick: () => setDraft("") }, t("shareWeb"))
+    import_react3.default.createElement("button", { type: "button", style: btn, onClick: () => setDraft("") }, t("shareWeb"))
   );
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "form",
     { style, onSubmit: (event) => {
       event.preventDefault();
       void change("grant");
     } },
-    import_react2.default.createElement("label", { style: sub }, t("webPort"), " ", import_react2.default.createElement("input", {
+    import_react3.default.createElement("label", { style: sub }, t("webPort"), " ", import_react3.default.createElement("input", {
       type: "number",
       min: 1,
       max: 65535,
@@ -533,58 +826,58 @@ function LocalWebSharing({ token, onUpdate, t }) {
       style: { ...btn, width: 64 },
       onChange: (event) => setDraft(event.target.value)
     })),
-    import_react2.default.createElement("button", { type: "submit", style: btn, disabled: busy }, t("webConfirm")),
-    import_react2.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => setDraft(null) }, t("cancel"))
+    import_react3.default.createElement("button", { type: "submit", style: btn, disabled: busy }, t("webConfirm")),
+    import_react3.default.createElement("button", { type: "button", style: btn, disabled: busy, onClick: () => setDraft(null) }, t("cancel"))
   );
 }
 function DeviceRow(props) {
   const { token, online, open, first, port, t, onToggle, onRemove, onRename, onWebUpdate } = props;
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "div",
     { style: first ? null : { borderTop: border } },
-    import_react2.default.createElement(
+    import_react3.default.createElement(
       "div",
       { style: { display: "flex", alignItems: "center", gap: 12, padding: "12px 16px" } },
-      import_react2.default.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, flex: "none", background: online ? "#2f9e5e" : "#c4c4c4" } }),
-      import_react2.default.createElement(
+      import_react3.default.createElement("span", { style: { width: 8, height: 8, borderRadius: 4, flex: "none", background: online ? "#2f9e5e" : "#c4c4c4" } }),
+      import_react3.default.createElement(
         "div",
         { style: { flex: 1, minWidth: 0 } },
-        import_react2.default.createElement(DeviceName, { token, t, onRename }),
-        import_react2.default.createElement(
+        import_react3.default.createElement(DeviceName, { token, t, onRename }),
+        import_react3.default.createElement(
           "div",
           { style: sub },
           (online ? t("online") : token.expiresAt ? t("waitingForScan") : t("offline")) + (token.relayEnabled === true ? ` \xB7 ${t("relayEnabled")}` : "")
         )
       ),
-      token.protocol !== 2 || token.expiresAt ? import_react2.default.createElement("button", { style: btn, onClick: onToggle }, open ? t("hideQr") : t("showQr")) : null,
-      import_react2.default.createElement("button", { style: btnDanger, onClick: onRemove }, t("remove"))
+      token.protocol !== 2 || token.expiresAt ? import_react3.default.createElement("button", { style: btn, onClick: onToggle }, open ? t("hideQr") : t("showQr")) : null,
+      import_react3.default.createElement("button", { style: btnDanger, onClick: onRemove }, t("remove"))
     ),
-    open && (token.protocol !== 2 || token.expiresAt) ? import_react2.default.createElement(QrBlock, { token, port, t }) : null,
-    Object.hasOwn(token, "localWeb") ? import_react2.default.createElement(LocalWebSharing, { token, onUpdate: onWebUpdate, t }) : null
+    open && (token.protocol !== 2 || token.expiresAt) ? import_react3.default.createElement(QrBlock, { token, port, t }) : null,
+    Object.hasOwn(token, "localWeb") ? import_react3.default.createElement(LocalWebSharing, { token, onUpdate: onWebUpdate, t }) : null
   );
 }
 function TrafficSummary({ label, color, bytes }) {
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "div",
     { style: { minWidth: 0 } },
-    import_react2.default.createElement(
+    import_react3.default.createElement(
       "div",
       { style: { ...sub, display: "flex", alignItems: "center", gap: 6 } },
-      import_react2.default.createElement("span", { "aria-hidden": true, style: { width: 7, height: 7, borderRadius: 4, background: color } }),
+      import_react3.default.createElement("span", { "aria-hidden": true, style: { width: 7, height: 7, borderRadius: 4, background: color } }),
       label
     ),
-    import_react2.default.createElement("div", { style: { fontSize: 20, marginTop: 3, fontWeight: 600, fontVariantNumeric: "tabular-nums" } }, formatMegabytes(bytes))
+    import_react3.default.createElement("div", { style: { fontSize: 20, marginTop: 3, fontWeight: 600, fontVariantNumeric: "tabular-nums" } }, formatMegabytes(bytes))
   );
 }
 function TrafficChart({ days, wifiLabel, relayLabel }) {
   const max = Math.max(1, ...days.map((day) => day.wifiBytes + day.relayBytes));
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "div",
     { "aria-hidden": true, style: { marginTop: 16 } },
-    import_react2.default.createElement(
+    import_react3.default.createElement(
       "div",
       { style: { display: "flex", height: 50, gap: 3, borderBottom: border } },
-      days.map((day) => import_react2.default.createElement(
+      days.map((day) => import_react3.default.createElement(
         "div",
         {
           key: day.date,
@@ -593,11 +886,11 @@ ${wifiLabel} ${formatMegabytes(day.wifiBytes)}
 ${relayLabel} ${formatMegabytes(day.relayBytes)}`,
           style: { display: "flex", flexDirection: "column-reverse", flex: 1, borderRadius: "2px 2px 0 0", overflow: "hidden", alignSelf: "end", height: (day.wifiBytes + day.relayBytes) / max * 100 + "%" }
         },
-        import_react2.default.createElement("span", { style: { flex: day.wifiBytes, backgroundColor: wifiColor } }),
-        import_react2.default.createElement("span", { style: { flex: day.relayBytes, backgroundColor: relayColor } })
+        import_react3.default.createElement("span", { style: { flex: day.wifiBytes, backgroundColor: wifiColor } }),
+        import_react3.default.createElement("span", { style: { flex: day.relayBytes, backgroundColor: relayColor } })
       ))
     ),
-    import_react2.default.createElement(
+    import_react3.default.createElement(
       "div",
       { style: { ...sub, display: "flex", justifyContent: "space-between", marginTop: 4 } },
       days[0].date.slice(5),
@@ -609,59 +902,59 @@ function TrafficSection({ traffic, t }) {
   const days = traffic?.days;
   const wifiLabel = t("trafficWifi");
   const relayLabel = t("trafficRelay");
-  const heading = import_react2.default.createElement("div", { style: title }, t("trafficTitle"));
-  const range = import_react2.default.createElement("div", { style: { ...sub, margin: "3px 0 10px" } }, t("trafficRange"));
-  const content = Array.isArray(days) && days.length ? import_react2.default.createElement(
+  const heading = import_react3.default.createElement("div", { style: title }, t("trafficTitle"));
+  const range = import_react3.default.createElement("div", { style: { ...sub, margin: "3px 0 10px" } }, t("trafficRange"));
+  const content = Array.isArray(days) && days.length ? import_react3.default.createElement(
     "div",
     { style: { ...card, padding: 16 } },
-    import_react2.default.createElement(
+    import_react3.default.createElement(
       "div",
       { style: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 16 } },
-      import_react2.default.createElement(TrafficSummary, { label: wifiLabel, color: wifiColor, bytes: days.reduce((sum, day) => sum + day.wifiBytes, 0) }),
-      import_react2.default.createElement(TrafficSummary, { label: relayLabel, color: relayColor, bytes: days.reduce((sum, day) => sum + day.relayBytes, 0) })
+      import_react3.default.createElement(TrafficSummary, { label: wifiLabel, color: wifiColor, bytes: days.reduce((sum, day) => sum + day.wifiBytes, 0) }),
+      import_react3.default.createElement(TrafficSummary, { label: relayLabel, color: relayColor, bytes: days.reduce((sum, day) => sum + day.relayBytes, 0) })
     ),
-    import_react2.default.createElement(TrafficChart, { days, wifiLabel, relayLabel }),
-    import_react2.default.createElement(TrafficDetails, { days, columnLabels: [t("trafficDate"), wifiLabel, relayLabel], label: t("trafficDetails") })
-  ) : import_react2.default.createElement("div", { style: { ...card, ...sub, padding: 16 } }, t("trafficUnavailable"));
-  return import_react2.default.createElement("section", { style: { marginTop: 24 }, "aria-label": t("trafficTitle") }, heading, range, content);
+    import_react3.default.createElement(TrafficChart, { days, wifiLabel, relayLabel }),
+    import_react3.default.createElement(TrafficDetails, { days, columnLabels: [t("trafficDate"), wifiLabel, relayLabel], label: t("trafficDetails") })
+  ) : import_react3.default.createElement("div", { style: { ...card, ...sub, padding: 16 } }, t("trafficUnavailable"));
+  return import_react3.default.createElement("section", { style: { marginTop: 24 }, "aria-label": t("trafficTitle") }, heading, range, content);
 }
 function TrafficDetails({ days, columnLabels, label }) {
   const cell = { textAlign: "start", padding: "6px 4px", borderBottom: border, fontWeight: "inherit" };
-  const columns = columnLabels.map((text) => import_react2.default.createElement("th", { key: text, scope: "col", style: cell }, text));
-  const rows = [...days].reverse().map((day) => import_react2.default.createElement(
+  const columns = columnLabels.map((text) => import_react3.default.createElement("th", { key: text, scope: "col", style: cell }, text));
+  const rows = [...days].reverse().map((day) => import_react3.default.createElement(
     "tr",
     { key: day.date },
-    import_react2.default.createElement("th", { scope: "row", style: cell }, day.date),
-    import_react2.default.createElement("td", { style: cell }, formatMegabytes(day.wifiBytes)),
-    import_react2.default.createElement("td", { style: cell }, formatMegabytes(day.relayBytes))
+    import_react3.default.createElement("th", { scope: "row", style: cell }, day.date),
+    import_react3.default.createElement("td", { style: cell }, formatMegabytes(day.wifiBytes)),
+    import_react3.default.createElement("td", { style: cell }, formatMegabytes(day.relayBytes))
   ));
-  return import_react2.default.createElement(
+  return import_react3.default.createElement(
     "details",
     { style: { ...sub, marginTop: 12 } },
-    import_react2.default.createElement("summary", { style: { cursor: "pointer" } }, label),
-    import_react2.default.createElement(
+    import_react3.default.createElement("summary", { style: { cursor: "pointer" } }, label),
+    import_react3.default.createElement(
       "div",
       { style: { maxHeight: 256, overflowY: "auto", marginTop: 8 } },
-      import_react2.default.createElement(
+      import_react3.default.createElement(
         "table",
         { style: { borderCollapse: "collapse", width: "100%", fontVariantNumeric: "tabular-nums" } },
-        import_react2.default.createElement("thead", null, import_react2.default.createElement("tr", null, columns)),
-        import_react2.default.createElement("tbody", null, rows)
+        import_react3.default.createElement("thead", null, import_react3.default.createElement("tr", null, columns)),
+        import_react3.default.createElement("tbody", null, rows)
       )
     )
   );
 }
 function NarwalPairings({ t, port }) {
-  const [tokens, setTokens] = (0, import_react2.useState)(null);
-  const [maxPairings, setMaxPairings] = (0, import_react2.useState)(null);
-  const [online, setOnline] = (0, import_react2.useState)([]);
-  const [traffic, setTraffic] = (0, import_react2.useState)(null);
-  const [openId, setOpenId] = (0, import_react2.useState)(null);
-  const [failed, setFailed] = (0, import_react2.useState)(null);
-  const stopRef = (0, import_react2.useRef)(false);
-  const secretRef = (0, import_react2.useRef)("");
+  const [tokens, setTokens] = (0, import_react3.useState)(null);
+  const [maxPairings, setMaxPairings] = (0, import_react3.useState)(null);
+  const [online, setOnline] = (0, import_react3.useState)([]);
+  const [traffic, setTraffic] = (0, import_react3.useState)(null);
+  const [openId, setOpenId] = (0, import_react3.useState)(null);
+  const [failed, setFailed] = (0, import_react3.useState)(null);
+  const stopRef = (0, import_react3.useRef)(false);
+  const secretRef = (0, import_react3.useRef)("");
   const base = `http://${bridgeHost}:${port}`;
-  const refresh = (0, import_react2.useCallback)(async () => {
+  const refresh = (0, import_react3.useCallback)(async () => {
     const qs = secretRef.current ? `?token=${encodeURIComponent(secretRef.current)}` : "";
     try {
       const res = await fetch(`${base}/tokens${qs}`);
@@ -685,7 +978,7 @@ function NarwalPairings({ t, port }) {
       if (!stopRef.current) setTokens(null);
     }
   }, [base]);
-  (0, import_react2.useEffect)(() => {
+  (0, import_react3.useEffect)(() => {
     stopRef.current = false;
     void refresh();
     const timer = setInterval(refresh, 5e3);
@@ -694,7 +987,7 @@ function NarwalPairings({ t, port }) {
       clearInterval(timer);
     };
   }, [refresh]);
-  const post = (0, import_react2.useCallback)(async (payload, path = "/tokens") => {
+  const post = (0, import_react3.useCallback)(async (payload, path = "/tokens") => {
     const qs = secretRef.current ? `?token=${encodeURIComponent(secretRef.current)}` : "";
     try {
       const res = await fetch(`${base}${path}${qs}`, {
@@ -741,25 +1034,25 @@ function NarwalPairings({ t, port }) {
     return result;
   };
   const full = maxPairings !== null && (tokens?.length ?? 0) >= maxPairings;
-  return import_react2.default.createElement(
-    import_react2.default.Fragment,
+  return import_react3.default.createElement(
+    import_react3.default.Fragment,
     null,
-    tokens === null ? import_react2.default.createElement("div", { style: sub }, t("unavailable")) : tokens.length === 0 ? import_react2.default.createElement(
+    tokens === null ? import_react3.default.createElement("div", { style: sub }, t("unavailable")) : tokens.length === 0 ? import_react3.default.createElement(
       "div",
       { style: { ...card, padding: "32px 16px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 } },
-      import_react2.default.createElement("div", { style: title }, t("emptyTitle")),
-      import_react2.default.createElement("div", { style: sub }, t("emptyDesc")),
-      import_react2.default.createElement("button", { style: { ...btn, marginTop: 8 }, onClick: () => {
+      import_react3.default.createElement("div", { style: title }, t("emptyTitle")),
+      import_react3.default.createElement("div", { style: sub }, t("emptyDesc")),
+      import_react3.default.createElement("button", { style: { ...btn, marginTop: 8 }, onClick: () => {
         void addDevice();
       } }, t("emptyAction"))
-    ) : import_react2.default.createElement(
+    ) : import_react3.default.createElement(
       "div",
       null,
-      import_react2.default.createElement(
+      import_react3.default.createElement(
         "div",
         { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 } },
-        import_react2.default.createElement("div", { style: title }, maxPairings === null ? t("devices") : `${t("devices")} ${tokens.length}/${maxPairings}`),
-        import_react2.default.createElement("button", {
+        import_react3.default.createElement("div", { style: title }, maxPairings === null ? t("devices") : `${t("devices")} ${tokens.length}/${maxPairings}`),
+        import_react3.default.createElement("button", {
           style: full ? { ...btn, opacity: 0.5, cursor: "default" } : btn,
           disabled: full,
           onClick: () => {
@@ -767,11 +1060,11 @@ function NarwalPairings({ t, port }) {
           }
         }, t("addDevice"))
       ),
-      full ? import_react2.default.createElement("p", { style: { ...sub, marginTop: 0 } }, t("pairingLimit")) : null,
-      import_react2.default.createElement(
+      full ? import_react3.default.createElement("p", { style: { ...sub, marginTop: 0 } }, t("pairingLimit")) : null,
+      import_react3.default.createElement(
         "div",
         { style: card },
-        tokens.map((tok, i) => import_react2.default.createElement(DeviceRow, {
+        tokens.map((tok, i) => import_react3.default.createElement(DeviceRow, {
           key: tok.id,
           token: tok,
           port,
@@ -790,14 +1083,15 @@ function NarwalPairings({ t, port }) {
         }))
       )
     ),
-    failed && !(full && failed === "pairingLimit") ? import_react2.default.createElement("div", { style: { ...sub, color: "#e5484d", marginTop: 10 } }, t(failed)) : null,
-    import_react2.default.createElement(TrafficSection, { traffic, t }),
-    import_react2.default.createElement(UpdateSection, { port, t })
+    failed && !(full && failed === "pairingLimit") ? import_react3.default.createElement("div", { style: { ...sub, color: "#e5484d", marginTop: 10 } }, t(failed)) : null,
+    import_react3.default.createElement(RelaySection, { port, t }),
+    import_react3.default.createElement(TrafficSection, { traffic, t }),
+    import_react3.default.createElement(UpdateSection, { port, t })
   );
 }
 
 // ui/narwal/client.js
-var SectionBoundary = class extends import_react3.default.Component {
+var SectionBoundary = class extends import_react4.default.Component {
   constructor(props) {
     super(props);
     this.state = { error: null };
@@ -807,7 +1101,7 @@ var SectionBoundary = class extends import_react3.default.Component {
   }
   render() {
     if (this.state.error) {
-      return import_react3.default.createElement("div", {
+      return import_react4.default.createElement("div", {
         style: { padding: 16, fontSize: 13, lineHeight: 1.6, color: "#e5484d", fontFamily: "ui-monospace, monospace", whiteSpace: "pre-wrap" }
       }, "Narwal panel failed to render:\n" + String(this.state.error && this.state.error.stack || this.state.error));
     }
@@ -816,21 +1110,21 @@ var SectionBoundary = class extends import_react3.default.Component {
 };
 function NarwalSection(props) {
   const { t, form } = props;
-  const subscribe = (0, import_react3.useCallback)((listener) => form?.subscribe?.(listener) ?? (() => {
+  const subscribe = (0, import_react4.useCallback)((listener) => form?.subscribe?.(listener) ?? (() => {
   }), [form]);
-  const getPort = (0, import_react3.useCallback)(() => readBridgePort(form), [form]);
-  const port = (0, import_react3.useSyncExternalStore)(subscribe, getPort, getPort);
-  return import_react3.default.createElement(
+  const getPort = (0, import_react4.useCallback)(() => readBridgePort(form), [form]);
+  const port = (0, import_react4.useSyncExternalStore)(subscribe, getPort, getPort);
+  return import_react4.default.createElement(
     "div",
     { style: { maxWidth: 560 } },
-    import_react3.default.createElement("p", { style: { ...sub, marginTop: 0, marginBottom: 16 } }, t("sectionDesc")),
-    port === null ? import_react3.default.createElement("div", { style: sub }, t("unavailable")) : import_react3.default.createElement(NarwalPairings, { key: port, t, port })
+    import_react4.default.createElement("p", { style: { ...sub, marginTop: 0, marginBottom: 16 } }, t("sectionDesc")),
+    port === null ? import_react4.default.createElement("div", { style: sub }, t("unavailable")) : import_react4.default.createElement(NarwalPairings, { key: port, t, port })
   );
 }
 var appIcon = "data:image/png;base64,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";
 function NarwalIcon(props) {
   const size = props?.size || 16;
-  return import_react3.default.createElement("img", {
+  return import_react4.default.createElement("img", {
     src: appIcon,
     alt: "",
     width: size,
@@ -859,7 +1153,7 @@ function apply(ctx) {
     label: () => ctx.locale.bind(NS)("nav"),
     locale: NS,
     inject: () => ({ form, write, locale: ctx.locale.bind(NS), t: ctx.locale.bind(NS) })
-  }, (props) => import_react3.default.createElement(SectionBoundary, null, import_react3.default.createElement(NarwalSection, props)))));
+  }, (props) => import_react4.default.createElement(SectionBoundary, null, import_react4.default.createElement(NarwalSection, props)))));
   ctx.effect(() => ctx.slots.inject("settings.section.icon", () => ctx.slots.register({
     name: "settings.section.icon",
     id: "narwal"
@@ -867,7 +1161,7 @@ function apply(ctx) {
 }
 
 // ui/maid/client.jsx
-var import_react14 = __toESM(require("react"), 1);
+var import_react15 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives7 = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // ui/maid/api.js
@@ -905,7 +1199,7 @@ var statusLabel = {
 };
 
 // ui/maid/avatar.jsx
-var import_react4 = __toESM(require("react"), 1);
+var import_react5 = __toESM(require("react"), 1);
 
 // ui/maid/assets/narwal-avatar.png
 var narwal_avatar_default = "data:image/png;base64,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";
@@ -913,10 +1207,10 @@ var narwal_avatar_default = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAJAAA
 // ui/maid/avatar.jsx
 var defaultProfile = { name: "Maid", version: null };
 function MaidAvatar({ name = defaultProfile.name, version, size = 28 }) {
-  const [failed, setFailed] = (0, import_react4.useState)(null);
+  const [failed, setFailed] = (0, import_react5.useState)(null);
   const custom = version && failed !== version;
   const source = custom ? "/plugin/maid/avatar?v=" + encodeURIComponent(version) : narwal_avatar_default;
-  return /* @__PURE__ */ import_react4.default.createElement("span", { className: "maid-avatar", role: "img", "aria-label": name + " \u5934\u50CF", style: { "--maid-avatar-size": size + "px" } }, /* @__PURE__ */ import_react4.default.createElement("img", { alt: "", src: source, onError: custom ? () => setFailed(version) : void 0 }));
+  return /* @__PURE__ */ import_react5.default.createElement("span", { className: "maid-avatar", role: "img", "aria-label": name + " \u5934\u50CF", style: { "--maid-avatar-size": size + "px" } }, /* @__PURE__ */ import_react5.default.createElement("img", { alt: "", src: source, onError: custom ? () => setFailed(version) : void 0 }));
 }
 function observeMaidProfile(ctx) {
   const listeners = /* @__PURE__ */ new Set();
@@ -950,7 +1244,7 @@ function observeMaidProfile(ctx) {
     return () => listeners.delete(listener);
   }
   return {
-    useProfile: () => (0, import_react4.useSyncExternalStore)(subscribe, () => current),
+    useProfile: () => (0, import_react5.useSyncExternalStore)(subscribe, () => current),
     async updateName(name) {
       const { name: saved } = await api("profile", { body: { name } });
       revision++;
@@ -974,17 +1268,17 @@ function observeMaidProfile(ctx) {
 }
 
 // ui/maid/conversation-avatar.jsx
-var import_react5 = __toESM(require("react"), 1);
+var import_react6 = __toESM(require("react"), 1);
 var import_react_dom = require("react-dom");
 var flow = '[data-slot="conversation.chat.flow"]';
 var reply = '[data-chat-flow-kind="assistant-step"][data-chat-turn]';
 var finished = '[data-chat-flow-kind="turn-process"][data-chat-turn]';
 var changeSelector = [flow, reply, finished, "[data-turn-process]"].join(",");
 function ConversationAvatars({ useProfile }) {
-  const marker = (0, import_react5.useRef)(null);
+  const marker = (0, import_react6.useRef)(null);
   const { version, name } = useProfile();
-  const [seats, setSeats] = (0, import_react5.useState)([]);
-  (0, import_react5.useLayoutEffect)(() => {
+  const [seats, setSeats] = (0, import_react6.useState)([]);
+  (0, import_react6.useLayoutEffect)(() => {
     const conversation = marker.current.closest("[data-conversation-session]");
     if (!conversation) return;
     conversation.dataset.maidConversation = "";
@@ -1020,32 +1314,32 @@ function ConversationAvatars({ useProfile }) {
       if (frame !== void 0) cancelAnimationFrame(frame);
     };
   }, []);
-  return /* @__PURE__ */ import_react5.default.createElement(import_react5.default.Fragment, null, /* @__PURE__ */ import_react5.default.createElement("span", { ref: marker, hidden: true }), seats.map(([id, row]) => (0, import_react_dom.createPortal)(
-    /* @__PURE__ */ import_react5.default.createElement("span", { className: "maid-turn-avatar", "aria-hidden": "true" }, /* @__PURE__ */ import_react5.default.createElement(MaidAvatar, { name, version })),
+  return /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("span", { ref: marker, hidden: true }), seats.map(([id, row]) => (0, import_react_dom.createPortal)(
+    /* @__PURE__ */ import_react6.default.createElement("span", { className: "maid-turn-avatar", "aria-hidden": "true" }, /* @__PURE__ */ import_react6.default.createElement(MaidAvatar, { name, version })),
     row,
     id
   )));
 }
 
 // ui/maid/conversation-header.jsx
-var import_react11 = __toESM(require("react"), 1);
+var import_react12 = __toESM(require("react"), 1);
 
 // ui/maid/profile.jsx
-var import_react7 = __toESM(require("react"), 1);
+var import_react8 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives2 = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // ui/maid/fields.jsx
-var import_react6 = __toESM(require("react"), 1);
+var import_react7 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 function TextField({ label, ...input }) {
-  return /* @__PURE__ */ import_react6.default.createElement("label", { className: "maid-native-field" }, /* @__PURE__ */ import_react6.default.createElement("span", null, label), /* @__PURE__ */ import_react6.default.createElement(import_dsh_client_ui_primitives.Input, { ...input }));
+  return /* @__PURE__ */ import_react7.default.createElement("label", { className: "maid-native-field" }, /* @__PURE__ */ import_react7.default.createElement("span", null, label), /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives.Input, { ...input }));
 }
 function EditorField({ label, value, onChange, onSubmit, onCancel }) {
-  return /* @__PURE__ */ import_react6.default.createElement("div", { className: "maid-native-field" }, /* @__PURE__ */ import_react6.default.createElement("span", null, label), /* @__PURE__ */ import_react6.default.createElement(import_dsh_client_ui_primitives.InlineEditor, { label, value, onChange, onSave: onSubmit, onCancel }));
+  return /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-native-field" }, /* @__PURE__ */ import_react7.default.createElement("span", null, label), /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives.InlineEditor, { label, value, onChange, onSave: onSubmit, onCancel }));
 }
 function ChoiceField({ label, value, choices, onChange }) {
-  const [open, setOpen] = (0, import_react6.useState)(false);
-  return /* @__PURE__ */ import_react6.default.createElement("div", { className: "maid-native-field" }, /* @__PURE__ */ import_react6.default.createElement("span", null, label), /* @__PURE__ */ import_react6.default.createElement(
+  const [open, setOpen] = (0, import_react7.useState)(false);
+  return /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-native-field" }, /* @__PURE__ */ import_react7.default.createElement("span", null, label), /* @__PURE__ */ import_react7.default.createElement(
     import_dsh_client_ui_primitives.Menu,
     {
       open,
@@ -1058,7 +1352,7 @@ function ChoiceField({ label, value, choices, onChange }) {
       },
       portal: true,
       autoFocus: true,
-      anchor: /* @__PURE__ */ import_react6.default.createElement(
+      anchor: /* @__PURE__ */ import_react7.default.createElement(
         import_dsh_client_ui_primitives.Button,
         {
           variant: "outline",
@@ -1068,14 +1362,14 @@ function ChoiceField({ label, value, choices, onChange }) {
           onClick: () => setOpen((current) => !current)
         },
         choices.find((item) => item.id === value)?.label,
-        /* @__PURE__ */ import_react6.default.createElement(import_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: 14 })
+        /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives.IconChevronDownOutlineRegular, { size: 14 })
       )
     }
   ));
 }
 function StateMessage({ error, loading, retry }) {
-  if (error) return /* @__PURE__ */ import_react6.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react6.default.createElement("p", { role: "alert" }, error), retry && /* @__PURE__ */ import_react6.default.createElement(import_dsh_client_ui_primitives.Button, { size: "sm", onClick: retry }, "\u91CD\u8BD5"));
-  return loading ? /* @__PURE__ */ import_react6.default.createElement("p", { role: "status" }, loading) : null;
+  if (error) return /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react7.default.createElement("p", { role: "alert" }, error), retry && /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives.Button, { size: "sm", onClick: retry }, "\u91CD\u8BD5"));
+  return loading ? /* @__PURE__ */ import_react7.default.createElement("p", { role: "status" }, loading) : null;
 }
 
 // ui/maid/profile.css
@@ -1090,12 +1384,12 @@ var savedStatus = { text: "\u5DF2\u4FDD\u5B58" };
 var nameWrites = Promise.resolve();
 var personaWrites = Promise.resolve();
 function NameEditor({ name, updateName }) {
-  const [draft, setDraft] = (0, import_react7.useState)(null);
-  const [status, setStatus] = (0, import_react7.useState)({});
-  const edit = (0, import_react7.useRef)({ draft: null, pending: null, mounted: false });
-  const update = (0, import_react7.useRef)(updateName);
+  const [draft, setDraft] = (0, import_react8.useState)(null);
+  const [status, setStatus] = (0, import_react8.useState)({});
+  const edit = (0, import_react8.useRef)({ draft: null, pending: null, mounted: false });
+  const update = (0, import_react8.useRef)(updateName);
   update.current = updateName;
-  const save = (0, import_react7.useCallback)(() => {
+  const save = (0, import_react8.useCallback)(() => {
     const current = edit.current;
     const editing = current.draft;
     if (editing === null || current.pending?.draft === editing) return;
@@ -1127,7 +1421,7 @@ function NameEditor({ name, updateName }) {
       }
     });
   }, []);
-  (0, import_react7.useEffect)(() => {
+  (0, import_react8.useEffect)(() => {
     const current = edit.current;
     current.mounted = true;
     return () => {
@@ -1135,7 +1429,7 @@ function NameEditor({ name, updateName }) {
       save();
     };
   }, [save]);
-  return /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-section maid-profile-name" }, /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-section maid-profile-name" }, /* @__PURE__ */ import_react8.default.createElement(
     TextField,
     {
       label: "\u540D\u5B57",
@@ -1155,15 +1449,15 @@ function NameEditor({ name, updateName }) {
         save();
       }
     }
-  ), /* @__PURE__ */ import_react7.default.createElement(StateMessage, { error: status.error, retry: status.retry }), status.text && /* @__PURE__ */ import_react7.default.createElement("p", { className: "maid-profile-status", role: "status" }, status.text));
+  ), /* @__PURE__ */ import_react8.default.createElement(StateMessage, { error: status.error, retry: status.retry }), status.text && /* @__PURE__ */ import_react8.default.createElement("p", { className: "maid-profile-status", role: "status" }, status.text));
 }
 function PersonaEditor() {
-  const [draft, setDraft] = (0, import_react7.useState)(null);
-  const [status, setStatus] = (0, import_react7.useState)({});
-  const [attempt, setAttempt] = (0, import_react7.useState)(0);
-  const editor = (0, import_react7.useRef)(null);
-  const edit = (0, import_react7.useRef)({ draft: null, saved: null, pending: null, revision: 0, timer: void 0, mounted: false });
-  const save = (0, import_react7.useCallback)((reset = false) => {
+  const [draft, setDraft] = (0, import_react8.useState)(null);
+  const [status, setStatus] = (0, import_react8.useState)({});
+  const [attempt, setAttempt] = (0, import_react8.useState)(0);
+  const editor = (0, import_react8.useRef)(null);
+  const edit = (0, import_react8.useRef)({ draft: null, saved: null, pending: null, revision: 0, timer: void 0, mounted: false });
+  const save = (0, import_react8.useCallback)((reset = false) => {
     const current = edit.current;
     clearTimeout(current.timer);
     const value = reset ? "" : current.draft?.trim();
@@ -1202,7 +1496,7 @@ function PersonaEditor() {
       if (current.mounted && applies) setStatus({ error: error.message, retry: () => save(reset) });
     });
   }, []);
-  (0, import_react7.useEffect)(() => {
+  (0, import_react8.useEffect)(() => {
     const current = edit.current;
     current.mounted = true;
     const controller = new AbortController();
@@ -1244,7 +1538,7 @@ function PersonaEditor() {
     setStatus({ text: "\u7B49\u5F85\u4FDD\u5B58\u2026" });
     current.timer = setTimeout(save, 500);
   }
-  return /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-section" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-heading" }, /* @__PURE__ */ import_react7.default.createElement("h3", null, "\u6027\u683C"), draft !== null && /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives2.Button, { size: "sm", onClick: () => save(true) }, "\u6062\u590D\u9ED8\u8BA4")), draft !== null && /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-editor", ref: editor, onBlur: () => save() }, /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-section" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-heading" }, /* @__PURE__ */ import_react8.default.createElement("h3", null, "\u6027\u683C"), draft !== null && /* @__PURE__ */ import_react8.default.createElement(import_dsh_client_ui_primitives2.Button, { size: "sm", onClick: () => save(true) }, "\u6062\u590D\u9ED8\u8BA4")), draft !== null && /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-editor", ref: editor, onBlur: () => save() }, /* @__PURE__ */ import_react8.default.createElement(
     EditorField,
     {
       label: "\u8BF4\u8BDD\u548C\u505A\u4E8B\u7684\u98CE\u683C",
@@ -1253,12 +1547,12 @@ function PersonaEditor() {
       onSubmit: () => save(),
       onCancel: () => editor.current?.querySelector("textarea")?.blur()
     }
-  )), /* @__PURE__ */ import_react7.default.createElement(StateMessage, { error: status.error, retry: status.retry, loading: draft === null ? "\u6B63\u5728\u8BFB\u53D6\u6027\u683C\u8BBE\u7F6E\u2026" : void 0 }), status.text && /* @__PURE__ */ import_react7.default.createElement("p", { className: "maid-profile-status", role: "status" }, status.text));
+  )), /* @__PURE__ */ import_react8.default.createElement(StateMessage, { error: status.error, retry: status.retry, loading: draft === null ? "\u6B63\u5728\u8BFB\u53D6\u6027\u683C\u8BBE\u7F6E\u2026" : void 0 }), status.text && /* @__PURE__ */ import_react8.default.createElement("p", { className: "maid-profile-status", role: "status" }, status.text));
 }
 function Profile({ useProfile, updateName, uploadAvatar }) {
   const { name, version } = useProfile();
-  const input = (0, import_react7.useRef)(null);
-  const [upload, setUpload] = (0, import_react7.useState)({});
+  const input = (0, import_react8.useRef)(null);
+  const [upload, setUpload] = (0, import_react8.useState)({});
   async function chooseAvatar(event) {
     const file = event.target.files[0];
     event.target.value = "";
@@ -1283,25 +1577,25 @@ function Profile({ useProfile, updateName, uploadAvatar }) {
       setUpload({ error: error.message });
     }
   }
-  return /* @__PURE__ */ import_react7.default.createElement("section", { className: "maid-native-sheet maid-native-settings maid-profile" }, /* @__PURE__ */ import_react7.default.createElement("style", null, profile_default), /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-section" }, /* @__PURE__ */ import_react7.default.createElement("h3", null, "\u5934\u50CF"), /* @__PURE__ */ import_react7.default.createElement("div", { className: "maid-profile-avatar" }, /* @__PURE__ */ import_react7.default.createElement(MaidAvatar, { name, version, size: 48 }), /* @__PURE__ */ import_react7.default.createElement(
+  return /* @__PURE__ */ import_react8.default.createElement("section", { className: "maid-native-sheet maid-native-settings maid-profile" }, /* @__PURE__ */ import_react8.default.createElement("style", null, profile_default), /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-section" }, /* @__PURE__ */ import_react8.default.createElement("h3", null, "\u5934\u50CF"), /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-profile-avatar" }, /* @__PURE__ */ import_react8.default.createElement(MaidAvatar, { name, version, size: 48 }), /* @__PURE__ */ import_react8.default.createElement(
     import_dsh_client_ui_primitives2.Button,
     {
       size: "sm",
       variant: "outline",
-      icon: /* @__PURE__ */ import_react7.default.createElement(import_dsh_client_ui_primitives2.IconPlusOutlineRegular, { size: 14 }),
+      icon: /* @__PURE__ */ import_react8.default.createElement(import_dsh_client_ui_primitives2.IconPlusOutlineRegular, { size: 14 }),
       disabled: upload.busy,
       onClick: () => input.current?.click()
     },
     version ? "\u66F4\u6362\u5934\u50CF" : "\u4E0A\u4F20\u5934\u50CF"
-  ), /* @__PURE__ */ import_react7.default.createElement("input", { ref: input, type: "file", accept: avatarTypes.join(","), onChange: chooseAvatar, hidden: true })), /* @__PURE__ */ import_react7.default.createElement(StateMessage, { error: upload.error, loading: upload.busy ? "\u6B63\u5728\u4E0A\u4F20\u5934\u50CF\u2026" : void 0 }), upload.text && /* @__PURE__ */ import_react7.default.createElement("p", { className: "maid-profile-status", role: "status" }, upload.text)), /* @__PURE__ */ import_react7.default.createElement(NameEditor, { name, updateName }), /* @__PURE__ */ import_react7.default.createElement(PersonaEditor, null));
+  ), /* @__PURE__ */ import_react8.default.createElement("input", { ref: input, type: "file", accept: avatarTypes.join(","), onChange: chooseAvatar, hidden: true })), /* @__PURE__ */ import_react8.default.createElement(StateMessage, { error: upload.error, loading: upload.busy ? "\u6B63\u5728\u4E0A\u4F20\u5934\u50CF\u2026" : void 0 }), upload.text && /* @__PURE__ */ import_react8.default.createElement("p", { className: "maid-profile-status", role: "status" }, upload.text)), /* @__PURE__ */ import_react8.default.createElement(NameEditor, { name, updateName }), /* @__PURE__ */ import_react8.default.createElement(PersonaEditor, null));
 }
 
 // ui/maid/settings.jsx
-var import_react9 = __toESM(require("react"), 1);
+var import_react10 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives4 = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // ui/maid/project-progress.jsx
-var import_react8 = __toESM(require("react"), 1);
+var import_react9 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives3 = require("@deepseek-ai/dsh-client-ui-primitives");
 var labels = { status: "\u5F53\u524D\u72B6\u6001", completed: "\u5DF2\u5B8C\u6210", blocker: "\u963B\u585E", nextStep: "\u4E0B\u4E00\u6B65" };
 function stateLabel(value) {
@@ -1317,17 +1611,17 @@ function provenance(ref) {
 }
 function Record({ record }) {
   const sources = record.sources ?? [];
-  return /* @__PURE__ */ import_react8.default.createElement("li", { className: "maid-native-note" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react8.default.createElement("strong", null, record.title), /* @__PURE__ */ import_react8.default.createElement("small", null, dateTime(record.updatedAt))), /* @__PURE__ */ import_react8.default.createElement("ul", { className: "maid-native-list" }, Object.entries(labels).filter(([field]) => record[field]).map(([field, label]) => /* @__PURE__ */ import_react8.default.createElement("li", { key: field }, /* @__PURE__ */ import_react8.default.createElement("strong", null, label), "\u3000", /* @__PURE__ */ import_react8.default.createElement("span", null, field === "status" ? stateLabel(record[field]) : record[field])))), record.facts?.length > 0 && /* @__PURE__ */ import_react8.default.createElement("ul", { className: "maid-native-list", "aria-label": "\u9879\u76EE\u4E8B\u5B9E" }, record.facts.map((fact) => /* @__PURE__ */ import_react8.default.createElement("li", { key: fact.key }, /* @__PURE__ */ import_react8.default.createElement("span", null, fact.text), fact.source && /* @__PURE__ */ import_react8.default.createElement("small", { title: fact.source }, " \xB7 " + provenance(fact.source))))), sources.length > 0 && /* @__PURE__ */ import_react8.default.createElement("small", { title: sources.join("\n") }, provenance(sources[0]), sources.length > 1 && " \u7B49 " + sources.length + " \u6761\u8BC1\u636E"));
+  return /* @__PURE__ */ import_react9.default.createElement("li", { className: "maid-native-note" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react9.default.createElement("strong", null, record.title), /* @__PURE__ */ import_react9.default.createElement("small", null, dateTime(record.updatedAt))), /* @__PURE__ */ import_react9.default.createElement("ul", { className: "maid-native-list" }, Object.entries(labels).filter(([field]) => record[field]).map(([field, label]) => /* @__PURE__ */ import_react9.default.createElement("li", { key: field }, /* @__PURE__ */ import_react9.default.createElement("strong", null, label), "\u3000", /* @__PURE__ */ import_react9.default.createElement("span", null, field === "status" ? stateLabel(record[field]) : record[field])))), record.facts?.length > 0 && /* @__PURE__ */ import_react9.default.createElement("ul", { className: "maid-native-list", "aria-label": "\u9879\u76EE\u4E8B\u5B9E" }, record.facts.map((fact) => /* @__PURE__ */ import_react9.default.createElement("li", { key: fact.key }, /* @__PURE__ */ import_react9.default.createElement("span", null, fact.text), fact.source && /* @__PURE__ */ import_react9.default.createElement("small", { title: fact.source }, " \xB7 " + provenance(fact.source))))), sources.length > 0 && /* @__PURE__ */ import_react9.default.createElement("small", { title: sources.join("\n") }, provenance(sources[0]), sources.length > 1 && " \u7B49 " + sources.length + " \u6761\u8BC1\u636E"));
 }
 function Project({ project }) {
-  const [open, setOpen] = (0, import_react8.useState)(false);
-  if (project.records.length === 0) return /* @__PURE__ */ import_react8.default.createElement("li", { className: "maid-native-heading maid-memory-project-empty" }, /* @__PURE__ */ import_react8.default.createElement("span", null, project.title), /* @__PURE__ */ import_react8.default.createElement("small", { className: "maid-native-muted" }, "\u5C1A\u65E0\u8FDB\u5EA6"));
-  return /* @__PURE__ */ import_react8.default.createElement("li", null, /* @__PURE__ */ import_react8.default.createElement(import_dsh_client_ui_primitives3.DisclosureRow, { titleClassName: "maid-memory-project-title", title: project.title, open, expandable: true, expandOnRowClick: true, onToggle: () => setOpen(!open) }, /* @__PURE__ */ import_react8.default.createElement("ul", { className: "maid-native-list maid-native-dock-body" }, project.records.map((record) => /* @__PURE__ */ import_react8.default.createElement(Record, { key: record.id, record })))));
+  const [open, setOpen] = (0, import_react9.useState)(false);
+  if (project.records.length === 0) return /* @__PURE__ */ import_react9.default.createElement("li", { className: "maid-native-heading maid-memory-project-empty" }, /* @__PURE__ */ import_react9.default.createElement("span", null, project.title), /* @__PURE__ */ import_react9.default.createElement("small", { className: "maid-native-muted" }, "\u5C1A\u65E0\u8FDB\u5EA6"));
+  return /* @__PURE__ */ import_react9.default.createElement("li", null, /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives3.DisclosureRow, { titleClassName: "maid-memory-project-title", title: project.title, open, expandable: true, expandOnRowClick: true, onToggle: () => setOpen(!open) }, /* @__PURE__ */ import_react9.default.createElement("ul", { className: "maid-native-list maid-native-dock-body" }, project.records.map((record) => /* @__PURE__ */ import_react9.default.createElement(Record, { key: record.id, record })))));
 }
 function Overview() {
-  const [snapshot, setSnapshot] = (0, import_react8.useState)(null);
-  const [attempt, setAttempt] = (0, import_react8.useState)(0);
-  (0, import_react8.useEffect)(() => {
+  const [snapshot, setSnapshot] = (0, import_react9.useState)(null);
+  const [attempt, setAttempt] = (0, import_react9.useState)(0);
+  (0, import_react9.useEffect)(() => {
     const controller = new AbortController();
     api("project-progress", { signal: controller.signal }).then((projects) => {
       if (!controller.signal.aborted) setSnapshot({ projects });
@@ -1336,7 +1630,7 @@ function Overview() {
     });
     return () => controller.abort();
   }, [attempt]);
-  if (!snapshot?.projects) return /* @__PURE__ */ import_react8.default.createElement(
+  if (!snapshot?.projects) return /* @__PURE__ */ import_react9.default.createElement(
     StateMessage,
     {
       error: snapshot?.error,
@@ -1347,12 +1641,12 @@ function Overview() {
       }
     }
   );
-  if (!snapshot.projects.length) return /* @__PURE__ */ import_react8.default.createElement("p", { className: "maid-native-muted" }, "\u8FD8\u6CA1\u6709\u9879\u76EE\u8FDB\u5EA6\u3002");
-  return /* @__PURE__ */ import_react8.default.createElement("ul", { className: "maid-native-list maid-memory-projects" }, snapshot.projects.map((project) => /* @__PURE__ */ import_react8.default.createElement(Project, { key: project.id, project })));
+  if (!snapshot.projects.length) return /* @__PURE__ */ import_react9.default.createElement("p", { className: "maid-native-muted" }, "\u8FD8\u6CA1\u6709\u9879\u76EE\u8FDB\u5EA6\u3002");
+  return /* @__PURE__ */ import_react9.default.createElement("ul", { className: "maid-native-list maid-memory-projects" }, snapshot.projects.map((project) => /* @__PURE__ */ import_react9.default.createElement(Project, { key: project.id, project })));
 }
 function ProjectProgress() {
-  const [open, setOpen] = (0, import_react8.useState)(false);
-  return /* @__PURE__ */ import_react8.default.createElement(
+  const [open, setOpen] = (0, import_react9.useState)(false);
+  return /* @__PURE__ */ import_react9.default.createElement(
     import_dsh_client_ui_primitives3.DisclosureRow,
     {
       className: "maid-memory-progress",
@@ -1360,24 +1654,24 @@ function ProjectProgress() {
       open,
       expandable: true,
       expandOnRowClick: true,
-      icon: /* @__PURE__ */ import_react8.default.createElement(import_dsh_client_ui_primitives3.IconChevronRightOutlineRegular, { size: 14 }),
+      icon: /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives3.IconChevronRightOutlineRegular, { size: 14 }),
       previewChevron: false,
       onToggle: () => setOpen(!open)
     },
-    open && /* @__PURE__ */ import_react8.default.createElement(Overview, null)
+    open && /* @__PURE__ */ import_react9.default.createElement(Overview, null)
   );
 }
 
 // ui/maid/settings.jsx
 var empty = { topic: "", scope: "", fact: "" };
 function Memory() {
-  const [list, setList] = (0, import_react9.useState)(null);
-  const [query, setQuery] = (0, import_react9.useState)("");
-  const [editing, setEditing] = (0, import_react9.useState)(null);
-  const [forgetting, setForgetting] = (0, import_react9.useState)(null);
-  const [source, setSource] = (0, import_react9.useState)(null);
-  const [error, setError] = (0, import_react9.useState)("");
-  const [busy, setBusy] = (0, import_react9.useState)(false);
+  const [list, setList] = (0, import_react10.useState)(null);
+  const [query, setQuery] = (0, import_react10.useState)("");
+  const [editing, setEditing] = (0, import_react10.useState)(null);
+  const [forgetting, setForgetting] = (0, import_react10.useState)(null);
+  const [source, setSource] = (0, import_react10.useState)(null);
+  const [error, setError] = (0, import_react10.useState)("");
+  const [busy, setBusy] = (0, import_react10.useState)(false);
   async function find(text, signal) {
     try {
       const result = await api("memory?query=" + encodeURIComponent(text), { signal });
@@ -1386,7 +1680,7 @@ function Memory() {
       if (!signal?.aborted) setError(error2.message);
     }
   }
-  (0, import_react9.useEffect)(() => {
+  (0, import_react10.useEffect)(() => {
     const controller = new AbortController();
     void find("", controller.signal);
     return () => controller.abort();
@@ -1438,11 +1732,11 @@ function Memory() {
     setEditing(entry);
   };
   const change = (key, value) => setEditing((current) => ({ ...current, [key]: value }));
-  return /* @__PURE__ */ import_react9.default.createElement("section", { className: "maid-native-sheet maid-memory", "aria-label": "\u8BB0\u5FC6" }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-memory-toolbar" }, /* @__PURE__ */ import_react9.default.createElement("form", { className: "maid-memory-search", role: "search", onSubmit: (event) => {
+  return /* @__PURE__ */ import_react10.default.createElement("section", { className: "maid-native-sheet maid-memory", "aria-label": "\u8BB0\u5FC6" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-memory-toolbar" }, /* @__PURE__ */ import_react10.default.createElement("form", { className: "maid-memory-search", role: "search", onSubmit: (event) => {
     event.preventDefault();
     setError("");
     void find(query);
-  } }, /* @__PURE__ */ import_react9.default.createElement(
+  } }, /* @__PURE__ */ import_react10.default.createElement(
     import_dsh_client_ui_primitives4.Input,
     {
       className: "maid-memory-query",
@@ -1453,7 +1747,7 @@ function Memory() {
       maxLength: 500,
       onChange: (event) => setQuery(event.target.value)
     }
-  ), /* @__PURE__ */ import_react9.default.createElement(
+  ), /* @__PURE__ */ import_react10.default.createElement(
     import_dsh_client_ui_primitives4.Button,
     {
       className: "maid-memory-search-submit",
@@ -1461,31 +1755,31 @@ function Memory() {
       size: "sm",
       type: "submit",
       "aria-label": "\u641C\u7D22",
-      icon: /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.IconSearchOutlineRegular, { size: 16 })
+      icon: /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.IconSearchOutlineRegular, { size: 16 })
     }
-  )), /* @__PURE__ */ import_react9.default.createElement(
+  )), /* @__PURE__ */ import_react10.default.createElement(
     import_dsh_client_ui_primitives4.Button,
     {
       className: "maid-memory-create",
       variant: "outline",
       size: "sm",
-      icon: /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.IconPlusOutlineRegular, { size: 16 }),
+      icon: /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.IconPlusOutlineRegular, { size: 16 }),
       onClick: () => edit(empty)
     },
     "\u8BB0\u5F55\u4E8B\u5B9E"
-  )), /* @__PURE__ */ import_react9.default.createElement(ProjectProgress, null), /* @__PURE__ */ import_react9.default.createElement(StateMessage, { error: !editing && !forgetting ? error : "", loading: list === null ? "\u6B63\u5728\u8BFB\u53D6\u8BB0\u5FC6\u2026" : void 0 }), list?.length === 0 && /* @__PURE__ */ import_react9.default.createElement("p", { className: "maid-native-muted" }, query ? "\u6CA1\u6709\u627E\u5230\u76F8\u5173\u4E8B\u5B9E\u3002" : "\u8FD8\u6CA1\u6709\u8BB0\u5F55\u4E8B\u5B9E\u3002"), list?.length > 0 && /* @__PURE__ */ import_react9.default.createElement("ul", { className: "maid-native-list maid-memory-records" }, list.map((entry) => /* @__PURE__ */ import_react9.default.createElement("li", { className: "maid-memory-record", key: entry.id }, /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-memory-record-heading" }, /* @__PURE__ */ import_react9.default.createElement("h3", null, entry.topic), /* @__PURE__ */ import_react9.default.createElement("span", { className: "maid-memory-scope" }, /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Tag, { tone: "quiet" }, entry.scope))), /* @__PURE__ */ import_react9.default.createElement("p", null, entry.fact), /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-memory-record-footer" }, /* @__PURE__ */ import_react9.default.createElement("small", null, entry.fromChat ? "\u6765\u81EA\u5BF9\u8BDD" : entry.source, " \xB7 ", dateTime(entry.updatedAt)), /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-memory-record-actions" }, entry.fromChat && /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => original(entry), "aria-expanded": source?.id === entry.id }, source?.id === entry.id ? "\u6536\u8D77\u539F\u8BDD" : "\u67E5\u770B\u539F\u8BDD"), /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => edit(entry) }, "\u7F16\u8F91"), /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => {
+  )), /* @__PURE__ */ import_react10.default.createElement(ProjectProgress, null), /* @__PURE__ */ import_react10.default.createElement(StateMessage, { error: !editing && !forgetting ? error : "", loading: list === null ? "\u6B63\u5728\u8BFB\u53D6\u8BB0\u5FC6\u2026" : void 0 }), list?.length === 0 && /* @__PURE__ */ import_react10.default.createElement("p", { className: "maid-native-muted" }, query ? "\u6CA1\u6709\u627E\u5230\u76F8\u5173\u4E8B\u5B9E\u3002" : "\u8FD8\u6CA1\u6709\u8BB0\u5F55\u4E8B\u5B9E\u3002"), list?.length > 0 && /* @__PURE__ */ import_react10.default.createElement("ul", { className: "maid-native-list maid-memory-records" }, list.map((entry) => /* @__PURE__ */ import_react10.default.createElement("li", { className: "maid-memory-record", key: entry.id }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-memory-record-heading" }, /* @__PURE__ */ import_react10.default.createElement("h3", null, entry.topic), /* @__PURE__ */ import_react10.default.createElement("span", { className: "maid-memory-scope" }, /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Tag, { tone: "quiet" }, entry.scope))), /* @__PURE__ */ import_react10.default.createElement("p", null, entry.fact), /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-memory-record-footer" }, /* @__PURE__ */ import_react10.default.createElement("small", null, entry.fromChat ? "\u6765\u81EA\u5BF9\u8BDD" : entry.source, " \xB7 ", dateTime(entry.updatedAt)), /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-memory-record-actions" }, entry.fromChat && /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => original(entry), "aria-expanded": source?.id === entry.id }, source?.id === entry.id ? "\u6536\u8D77\u539F\u8BDD" : "\u67E5\u770B\u539F\u8BDD"), /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => edit(entry) }, "\u7F16\u8F91"), /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "ghost", size: "sm", onClick: () => {
     setError("");
     setForgetting(entry);
-  } }, "\u5FD8\u6389"))), source?.id === entry.id && /* @__PURE__ */ import_react9.default.createElement("blockquote", null, source.text)))), editing && /* @__PURE__ */ import_react9.default.createElement(
+  } }, "\u5FD8\u6389"))), source?.id === entry.id && /* @__PURE__ */ import_react10.default.createElement("blockquote", null, source.text)))), editing && /* @__PURE__ */ import_react10.default.createElement(
     import_dsh_client_ui_primitives4.Modal,
     {
       open: true,
       title: editing.id ? "\u7F16\u8F91\u4E8B\u5B9E" : "\u8BB0\u5F55\u4E8B\u5B9E",
       closeLabel: "\u5173\u95ED",
       onClose: () => setEditing(null),
-      footer: /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "primary", onClick: save, disabled: busy || !editing.topic.trim() || !editing.fact.trim() }, "\u4FDD\u5B58\u4E8B\u5B9E")
+      footer: /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "primary", onClick: save, disabled: busy || !editing.topic.trim() || !editing.fact.trim() }, "\u4FDD\u5B58\u4E8B\u5B9E")
     },
-    /* @__PURE__ */ import_react9.default.createElement("div", { className: "maid-native-form" }, /* @__PURE__ */ import_react9.default.createElement(TextField, { label: "\u4E3B\u9898", value: editing.topic, onChange: (event) => change("topic", event.target.value), maxLength: 120 }), /* @__PURE__ */ import_react9.default.createElement(TextField, { label: "\u8303\u56F4", value: editing.scope, onChange: (event) => change("scope", event.target.value), placeholder: "\u5168\u5C40", maxLength: 120 }), /* @__PURE__ */ import_react9.default.createElement(
+    /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-native-form" }, /* @__PURE__ */ import_react10.default.createElement(TextField, { label: "\u4E3B\u9898", value: editing.topic, onChange: (event) => change("topic", event.target.value), maxLength: 120 }), /* @__PURE__ */ import_react10.default.createElement(TextField, { label: "\u8303\u56F4", value: editing.scope, onChange: (event) => change("scope", event.target.value), placeholder: "\u5168\u5C40", maxLength: 120 }), /* @__PURE__ */ import_react10.default.createElement(
       EditorField,
       {
         label: "\u4E8B\u5B9E",
@@ -1494,8 +1788,8 @@ function Memory() {
         onSubmit: save,
         onCancel: () => setEditing(null)
       }
-    ), /* @__PURE__ */ import_react9.default.createElement(StateMessage, { error }))
-  ), forgetting && /* @__PURE__ */ import_react9.default.createElement(
+    ), /* @__PURE__ */ import_react10.default.createElement(StateMessage, { error }))
+  ), forgetting && /* @__PURE__ */ import_react10.default.createElement(
     import_dsh_client_ui_primitives4.Modal,
     {
       open: true,
@@ -1504,14 +1798,14 @@ function Memory() {
       closeLabel: "\u5173\u95ED",
       onClose: () => setForgetting(null),
       description: "\u5FD8\u6389\u300C" + forgetting.topic + "\u300D\u91CC\u7684\u8FD9\u6761\u4E8B\u5B9E\uFF1F",
-      footer: /* @__PURE__ */ import_react9.default.createElement(import_react9.default.Fragment, null, /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "outline", onClick: () => setForgetting(null) }, "\u53D6\u6D88"), /* @__PURE__ */ import_react9.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "primary", onClick: forget, disabled: busy }, "\u786E\u8BA4\u5FD8\u6389"))
+      footer: /* @__PURE__ */ import_react10.default.createElement(import_react10.default.Fragment, null, /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "outline", onClick: () => setForgetting(null) }, "\u53D6\u6D88"), /* @__PURE__ */ import_react10.default.createElement(import_dsh_client_ui_primitives4.Button, { variant: "primary", onClick: forget, disabled: busy }, "\u786E\u8BA4\u5FD8\u6389"))
     },
-    /* @__PURE__ */ import_react9.default.createElement(StateMessage, { error })
+    /* @__PURE__ */ import_react10.default.createElement(StateMessage, { error })
   ));
 }
 
 // ui/maid/settings-panel.jsx
-var import_react10 = __toESM(require("react"), 1);
+var import_react11 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives5 = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // ui/maid/settings-panel.css
@@ -1519,10 +1813,10 @@ var settings_panel_default = ".maid-settings {\n  box-sizing: border-box;\n  gap
 
 // ui/maid/settings-panel.jsx
 function MaidSettings() {
-  const [settings, setSettings] = (0, import_react10.useState)(null);
-  const [busy, setBusy] = (0, import_react10.useState)(false);
-  const [error, setError] = (0, import_react10.useState)("");
-  (0, import_react10.useEffect)(() => {
+  const [settings, setSettings] = (0, import_react11.useState)(null);
+  const [busy, setBusy] = (0, import_react11.useState)(false);
+  const [error, setError] = (0, import_react11.useState)("");
+  (0, import_react11.useEffect)(() => {
     const controller = new AbortController();
     api("settings", { signal: controller.signal }).then((value) => {
       if (!controller.signal.aborted) setSettings(value);
@@ -1544,7 +1838,7 @@ function MaidSettings() {
     }
   }
   const enabled = settings?.sessionMessages !== false;
-  return /* @__PURE__ */ import_react10.default.createElement("section", { className: "maid-native-sheet maid-native-settings maid-settings", "aria-label": "\u8BBE\u7F6E" }, /* @__PURE__ */ import_react10.default.createElement("style", null, settings_panel_default), /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-section" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-row" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-copy" }, /* @__PURE__ */ import_react10.default.createElement("h3", null, "Maid \u7248\u672C"), /* @__PURE__ */ import_react10.default.createElement("p", null, "0.1.23", " \xB7 \u66F4\u65B0\u8BF7\u524D\u5F80 DSH \u8BBE\u7F6E \u2192 Narwal\u3002")))), /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-section" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-row" }, /* @__PURE__ */ import_react10.default.createElement("div", { className: "maid-settings-copy" }, /* @__PURE__ */ import_react10.default.createElement("h3", null, "\u8DE8\u4F1A\u8BDD\u6D88\u606F"), /* @__PURE__ */ import_react10.default.createElement("p", null, "\u5141\u8BB8 Maid \u5728\u4F60\u660E\u786E\u8981\u6C42\u65F6\uFF0C\u628A\u6D88\u606F\u53D1\u7ED9\u5176\u4ED6 DSH \u4F1A\u8BDD\u3002")), /* @__PURE__ */ import_react10.default.createElement(
+  return /* @__PURE__ */ import_react11.default.createElement("section", { className: "maid-native-sheet maid-native-settings maid-settings", "aria-label": "\u8BBE\u7F6E" }, /* @__PURE__ */ import_react11.default.createElement("style", null, settings_panel_default), /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-section" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-row" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-copy" }, /* @__PURE__ */ import_react11.default.createElement("h3", null, "Maid \u7248\u672C"), /* @__PURE__ */ import_react11.default.createElement("p", null, "0.1.23", " \xB7 \u66F4\u65B0\u8BF7\u524D\u5F80 DSH \u8BBE\u7F6E \u2192 Narwal\u3002")))), /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-section" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-row" }, /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-settings-copy" }, /* @__PURE__ */ import_react11.default.createElement("h3", null, "\u8DE8\u4F1A\u8BDD\u6D88\u606F"), /* @__PURE__ */ import_react11.default.createElement("p", null, "\u5141\u8BB8 Maid \u5728\u4F60\u660E\u786E\u8981\u6C42\u65F6\uFF0C\u628A\u6D88\u606F\u53D1\u7ED9\u5176\u4ED6 DSH \u4F1A\u8BDD\u3002")), /* @__PURE__ */ import_react11.default.createElement(
     import_dsh_client_ui_primitives5.Switch,
     {
       checked: enabled,
@@ -1552,7 +1846,7 @@ function MaidSettings() {
       label: "\u8DE8\u4F1A\u8BDD\u6D88\u606F",
       onChange: (next) => void toggle("sessionMessages", next)
     }
-  )), /* @__PURE__ */ import_react10.default.createElement(StateMessage, { error, loading: settings === null && !error ? "\u6B63\u5728\u8BFB\u53D6\u8BBE\u7F6E\u2026" : void 0 }), /* @__PURE__ */ import_react10.default.createElement("p", { className: "maid-settings-hint" }, enabled ? "\u5DF2\u5F00\u542F\uFF1AMaid \u62E5\u6709 maid_message_session \u5DE5\u5177\uFF0C\u53EF\u4EE5\u7ED9\u522B\u7684\u4F1A\u8BDD\u4F20\u8BDD\u3002" : "\u5DF2\u5173\u95ED\uFF1A\u8BE5\u5DE5\u5177\u5DF2\u4ECE Maid \u7684\u5DE5\u5177\u5217\u8868\u4E2D\u79FB\u9664\u3002")));
+  )), /* @__PURE__ */ import_react11.default.createElement(StateMessage, { error, loading: settings === null && !error ? "\u6B63\u5728\u8BFB\u53D6\u8BBE\u7F6E\u2026" : void 0 }), /* @__PURE__ */ import_react11.default.createElement("p", { className: "maid-settings-hint" }, enabled ? "\u5DF2\u5F00\u542F\uFF1AMaid \u62E5\u6709 maid_message_session \u5DE5\u5177\uFF0C\u53EF\u4EE5\u7ED9\u522B\u7684\u4F1A\u8BDD\u4F20\u8BDD\u3002" : "\u5DF2\u5173\u95ED\uFF1A\u8BE5\u5DE5\u5177\u5DF2\u4ECE Maid \u7684\u5DE5\u5177\u5217\u8868\u4E2D\u79FB\u9664\u3002")));
 }
 
 // ui/maid/conversation-header.css
@@ -1571,7 +1865,7 @@ function registerMaidConversationHeader(ctx, useAttention, profile, register) {
     const { sessionId: maidSessionId } = useAttention();
     const { name, version } = profile.useProfile();
     const isMaid = Boolean(maidSessionId) && sessionId === maidSessionId;
-    (0, import_react11.useLayoutEffect)(() => {
+    (0, import_react12.useLayoutEffect)(() => {
       if (!isMaid) return;
       if (headers === 0) {
         disposeViews = ctx.slots.inject("conversation.view", () => {
@@ -1582,7 +1876,7 @@ function registerMaidConversationHeader(ctx, useAttention, profile, register) {
             label: () => title2
           }, ({ sessionId: sessionId2 }) => {
             if (sessionId2 !== useAttention().sessionId) return null;
-            return /* @__PURE__ */ import_react11.default.createElement("div", { className: "maid-conversation-panel" }, /* @__PURE__ */ import_react11.default.createElement(Panel, { ...profile }));
+            return /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-conversation-panel" }, /* @__PURE__ */ import_react12.default.createElement(Panel, { ...profile }));
           }));
           return () => disposers.forEach((dispose) => dispose());
         });
@@ -1596,7 +1890,7 @@ function registerMaidConversationHeader(ctx, useAttention, profile, register) {
       };
     }, [isMaid]);
     if (!isMaid) return null;
-    return /* @__PURE__ */ import_react11.default.createElement("span", { className: "maid-conversation-identity", "data-maid-header": "" }, /* @__PURE__ */ import_react11.default.createElement("span", { "aria-hidden": "true" }, /* @__PURE__ */ import_react11.default.createElement(MaidAvatar, { version, size: 24 })), /* @__PURE__ */ import_react11.default.createElement("span", { className: "maid-conversation-name", title: name }, name));
+    return /* @__PURE__ */ import_react12.default.createElement("span", { className: "maid-conversation-identity", "data-maid-header": "" }, /* @__PURE__ */ import_react12.default.createElement("span", { "aria-hidden": "true" }, /* @__PURE__ */ import_react12.default.createElement(MaidAvatar, { version, size: 24 })), /* @__PURE__ */ import_react12.default.createElement("span", { className: "maid-conversation-name", title: name }, name));
   });
   ctx.effect(() => {
     const tag = document.createElement("style");
@@ -1607,7 +1901,7 @@ function registerMaidConversationHeader(ctx, useAttention, profile, register) {
 }
 
 // ui/maid/notebook.jsx
-var import_react12 = __toESM(require("react"), 1);
+var import_react13 = __toESM(require("react"), 1);
 var import_dsh_client_ui_primitives6 = require("@deepseek-ai/dsh-client-ui-primitives");
 var later = ["waiting", "blocked"];
 var ended = ["completed", "cancelled"];
@@ -1616,11 +1910,11 @@ var repeatOptions = [{ id: "once", label: "\u4EC5\u4E00\u6B21" }, { id: "daily",
 var dayOptions = ["\u4E00", "\u4E8C", "\u4E09", "\u56DB", "\u4E94", "\u516D", "\u65E5"].map((day, index) => ({ id: String(index + 1), label: "\u5468" + day }));
 var zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 function useNotebook() {
-  const [model, setModel] = (0, import_react12.useState)(null);
-  const [error, setError] = (0, import_react12.useState)("");
-  const scope = (0, import_react12.useRef)(null);
-  const requests = (0, import_react12.useRef)(0);
-  const refresh = (0, import_react12.useCallback)(async () => {
+  const [model, setModel] = (0, import_react13.useState)(null);
+  const [error, setError] = (0, import_react13.useState)("");
+  const scope = (0, import_react13.useRef)(null);
+  const requests = (0, import_react13.useRef)(0);
+  const refresh = (0, import_react13.useCallback)(async () => {
     const signal = scope.current?.signal;
     const request = ++requests.current;
     try {
@@ -1633,7 +1927,7 @@ function useNotebook() {
       if (!signal?.aborted && request === requests.current) setError(error2.message);
     }
   }, []);
-  (0, import_react12.useEffect)(() => {
+  (0, import_react13.useEffect)(() => {
     const controller = new AbortController();
     scope.current = controller;
     let timer;
@@ -1662,14 +1956,14 @@ function statusIcon(task) {
 }
 function TaskList({ title: title2, items, open, empty: empty2 }) {
   if (items.length === 0 && !empty2) return null;
-  return /* @__PURE__ */ import_react12.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react12.default.createElement("h3", null, title2), items.length === 0 ? /* @__PURE__ */ import_react12.default.createElement("p", { className: "maid-native-muted" }, empty2) : /* @__PURE__ */ import_react12.default.createElement("ul", { className: "maid-native-list" }, items.map((task) => /* @__PURE__ */ import_react12.default.createElement("li", { key: task.id }, /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { className: "maid-native-row", icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.StateDot, { state: statusIcon(task) }), onClick: () => open(task.id) }, /* @__PURE__ */ import_react12.default.createElement("span", null, task.title), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: task.status === "waiting" && task.kind === "task" ? "warning" : "quiet" }, statusOf(task)))))));
+  return /* @__PURE__ */ import_react13.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react13.default.createElement("h3", null, title2), items.length === 0 ? /* @__PURE__ */ import_react13.default.createElement("p", { className: "maid-native-muted" }, empty2) : /* @__PURE__ */ import_react13.default.createElement("ul", { className: "maid-native-list" }, items.map((task) => /* @__PURE__ */ import_react13.default.createElement("li", { key: task.id }, /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { className: "maid-native-row", icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.StateDot, { state: statusIcon(task) }), onClick: () => open(task.id) }, /* @__PURE__ */ import_react13.default.createElement("span", null, task.title), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: task.status === "waiting" && task.kind === "task" ? "warning" : "quiet" }, statusOf(task)))))));
 }
 function MaidDock({ openNotebook }) {
   const { model, error, refresh } = useNotebook();
-  const [expanded, setExpanded] = (0, import_react12.useState)(null);
-  const [failure, setFailure] = (0, import_react12.useState)("");
-  const [busy, setBusy] = (0, import_react12.useState)(null);
-  const [taskId, setTaskId] = (0, import_react12.useState)(null);
+  const [expanded, setExpanded] = (0, import_react13.useState)(null);
+  const [failure, setFailure] = (0, import_react13.useState)("");
+  const [busy, setBusy] = (0, import_react13.useState)(null);
+  const [taskId, setTaskId] = (0, import_react13.useState)(null);
   if (!model && !error) return null;
   const notices = model?.notices ?? [];
   const interrupted = model?.interruptedInputs ?? [];
@@ -1689,34 +1983,34 @@ function MaidDock({ openNotebook }) {
       setBusy(null);
     }
   }
-  return /* @__PURE__ */ import_react12.default.createElement("section", { className: "maid-native-dock", "aria-label": "Maid \u52A8\u6001" }, /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement("section", { className: "maid-native-dock", "aria-label": "Maid \u52A8\u6001" }, /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.DisclosureRow,
     {
       title: "Maid \u52A8\u6001",
-      icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconChecklistOutlineRegular, { size: 16 }),
+      icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconChecklistOutlineRegular, { size: 16 }),
       open,
       expandable: true,
       expandOnRowClick: true,
       onToggle: () => setExpanded(!open),
-      collapsedContent: decision && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "warning" }, "\u5F85\u4F60\u5904\u7406")
+      collapsedContent: decision && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "warning" }, "\u5F85\u4F60\u5904\u7406")
     },
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-dock-body" }, /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error: failure || error }), latest && /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-activity" }, /* @__PURE__ */ import_react12.default.createElement("p", null, latest.text), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => setTaskId(latest.taskId) }, "\u67E5\u770B\u4EFB\u52A1")), interrupted.map((input) => /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-activity", key: input.id }, /* @__PURE__ */ import_react12.default.createElement("p", null, /* @__PURE__ */ import_react12.default.createElement("strong", null, "\u5F85\u91CD\u65B0\u6295\u9012"), " \xB7 ", input.text), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", disabled: busy === input.id, onClick: () => retry(input) }, "\u91CD\u8BD5"))), notices.length > 1 && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: openNotebook }, "\u67E5\u770B\u5168\u90E8\u52A8\u6001"))
-  ), taskId && /* @__PURE__ */ import_react12.default.createElement(TaskDialog, { model, id: taskId, onClose: () => setTaskId(null), refresh }));
+    /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-dock-body" }, /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error: failure || error }), latest && /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-activity" }, /* @__PURE__ */ import_react13.default.createElement("p", null, latest.text), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => setTaskId(latest.taskId) }, "\u67E5\u770B\u4EFB\u52A1")), interrupted.map((input) => /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-activity", key: input.id }, /* @__PURE__ */ import_react13.default.createElement("p", null, /* @__PURE__ */ import_react13.default.createElement("strong", null, "\u5F85\u91CD\u65B0\u6295\u9012"), " \xB7 ", input.text), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", disabled: busy === input.id, onClick: () => retry(input) }, "\u91CD\u8BD5"))), notices.length > 1 && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: openNotebook }, "\u67E5\u770B\u5168\u90E8\u52A8\u6001"))
+  ), taskId && /* @__PURE__ */ import_react13.default.createElement(TaskDialog, { model, id: taskId, onClose: () => setTaskId(null), refresh }));
 }
 function Notebook() {
   const { model, error, refresh } = useNotebook();
-  const [dialog, setDialog] = (0, import_react12.useState)(null);
-  const [scheduleFilter, setScheduleFilter] = (0, import_react12.useState)("current");
-  const [filterOpen, setFilterOpen] = (0, import_react12.useState)(false);
+  const [dialog, setDialog] = (0, import_react13.useState)(null);
+  const [scheduleFilter, setScheduleFilter] = (0, import_react13.useState)("current");
+  const [filterOpen, setFilterOpen] = (0, import_react13.useState)(false);
   const openTask = (id) => setDialog({ kind: "detail", id });
-  if (!model) return /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-sheet" }, /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error, loading: "\u6B63\u5728\u8BFB\u53D6\u8BB0\u4E8B\u672C\u2026", retry: refresh }));
+  if (!model) return /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-sheet" }, /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error, loading: "\u6B63\u5728\u8BFB\u53D6\u8BB0\u4E8B\u672C\u2026", retry: refresh }));
   const tasks = model.tasks.filter((task) => task.kind !== "schedule");
   const waiting = tasks.filter((task) => later.includes(task.status) && task.kind !== "watch");
   const finished2 = tasks.filter((task) => ended.includes(task.status));
   const working = tasks.filter((task) => !waiting.includes(task) && !finished2.includes(task));
   const selectedSchedule = model.schedules.find((item) => item.id === dialog?.id);
   const visibleSchedules = scheduleFilter === "all" ? model.schedules : model.schedules.filter((item) => item.status !== "ended");
-  return /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-sheet" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconEditOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "note" }) }, "\u5199\u7B14\u8BB0"), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconPlusOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "task" }) }, "\u65B0\u5EFA\u4EFB\u52A1")), /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error, retry: refresh }), /* @__PURE__ */ import_react12.default.createElement(TaskList, { title: "\u5F85\u4F60\u5904\u7406", items: waiting, open: openTask }), /* @__PURE__ */ import_react12.default.createElement(TaskList, { title: "\u6B63\u5728\u8DDF\u8FDB", items: working, open: openTask, empty: "\u5F53\u524D\u6CA1\u6709\u6B63\u5728\u8DDF\u8FDB\u7684\u4EFB\u52A1\u3002" }), model.scheduleAvailable && /* @__PURE__ */ import_react12.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u5B9A\u65F6\u5B89\u6392"), /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-sheet" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconEditOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "note" }) }, "\u5199\u7B14\u8BB0"), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconPlusOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "task" }) }, "\u65B0\u5EFA\u4EFB\u52A1")), /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error, retry: refresh }), /* @__PURE__ */ import_react13.default.createElement(TaskList, { title: "\u5F85\u4F60\u5904\u7406", items: waiting, open: openTask }), /* @__PURE__ */ import_react13.default.createElement(TaskList, { title: "\u6B63\u5728\u8DDF\u8FDB", items: working, open: openTask, empty: "\u5F53\u524D\u6CA1\u6709\u6B63\u5728\u8DDF\u8FDB\u7684\u4EFB\u52A1\u3002" }), model.scheduleAvailable && /* @__PURE__ */ import_react13.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u5B9A\u65F6\u5B89\u6392"), /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-actions" }, /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.Menu,
     {
       open: filterOpen,
@@ -1729,11 +2023,11 @@ function Notebook() {
       },
       portal: true,
       autoFocus: true,
-      anchor: /* @__PURE__ */ import_react12.default.createElement(
+      anchor: /* @__PURE__ */ import_react13.default.createElement(
         import_dsh_client_ui_primitives6.Button,
         {
           size: "sm",
-          icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconSlidersTwoOutlineRegular, { size: 16 }),
+          icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconSlidersTwoOutlineRegular, { size: 16 }),
           "aria-haspopup": "menu",
           "aria-expanded": filterOpen,
           onClick: () => setFilterOpen((current) => !current)
@@ -1741,16 +2035,16 @@ function Notebook() {
         "\u7B5B\u9009"
       )
     }
-  ), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconPlusOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "schedule" }) }, "\u65B0\u5EFA"))), visibleSchedules.length === 0 && /* @__PURE__ */ import_react12.default.createElement("p", { className: "maid-native-muted" }, model.schedules.length === 0 ? "\u8FD8\u6CA1\u6709\u5B9A\u65F6\u4EFB\u52A1\u3002" : "\u6CA1\u6709\u672A\u7ED3\u675F\u7684\u5B9A\u65F6\u4EFB\u52A1\u3002"), /* @__PURE__ */ import_react12.default.createElement("ul", { className: "maid-native-list" }, visibleSchedules.map((item) => /* @__PURE__ */ import_react12.default.createElement("li", { key: item.id }, /* @__PURE__ */ import_react12.default.createElement(
+  ), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconPlusOutlineRegular, { size: 16 }), onClick: () => setDialog({ kind: "schedule" }) }, "\u65B0\u5EFA"))), visibleSchedules.length === 0 && /* @__PURE__ */ import_react13.default.createElement("p", { className: "maid-native-muted" }, model.schedules.length === 0 ? "\u8FD8\u6CA1\u6709\u5B9A\u65F6\u4EFB\u52A1\u3002" : "\u6CA1\u6709\u672A\u7ED3\u675F\u7684\u5B9A\u65F6\u4EFB\u52A1\u3002"), /* @__PURE__ */ import_react13.default.createElement("ul", { className: "maid-native-list" }, visibleSchedules.map((item) => /* @__PURE__ */ import_react13.default.createElement("li", { key: item.id }, /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.Button,
     {
       className: "maid-native-row",
-      icon: /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.IconClockOutlineRegular, { size: 16 }),
+      icon: /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.IconClockOutlineRegular, { size: 16 }),
       onClick: () => setDialog({ kind: "schedule", id: item.id })
     },
-    /* @__PURE__ */ import_react12.default.createElement("span", null, item.title),
-    /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "quiet" }, item.next ? "\u4E0B\u6B21 " + dateTime(item.next) : statusLabel[item.status])
-  ), item.result && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => openTask(item.taskId) }, "\u67E5\u770B\u4E0A\u6B21\u7ED3\u679C"))))), model.notes.length > 0 && /* @__PURE__ */ import_react12.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u7B14\u8BB0"), /* @__PURE__ */ import_react12.default.createElement("ul", { className: "maid-native-list" }, model.notes.map((note) => /* @__PURE__ */ import_react12.default.createElement("li", { className: "maid-native-note", key: note.id }, /* @__PURE__ */ import_react12.default.createElement("p", null, note.text), /* @__PURE__ */ import_react12.default.createElement("small", null, dateTime(note.at)))))), /* @__PURE__ */ import_react12.default.createElement(TaskList, { title: "\u5DF2\u7ED3\u675F", items: finished2, open: openTask }), model.notices.length > 0 && /* @__PURE__ */ import_react12.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u8FD1\u671F\u52A8\u6001"), /* @__PURE__ */ import_react12.default.createElement("ul", { className: "maid-native-list" }, model.notices.map((notice) => /* @__PURE__ */ import_react12.default.createElement("li", { className: "maid-native-note", key: notice.id }, /* @__PURE__ */ import_react12.default.createElement("p", null, notice.text), /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react12.default.createElement("small", null, dateTime(notice.at)), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => openTask(notice.taskId) }, "\u67E5\u770B\u4EFB\u52A1")))))), dialog?.kind === "detail" && /* @__PURE__ */ import_react12.default.createElement(TaskDialog, { model, id: dialog.id, onClose: () => setDialog(null), refresh }), (dialog?.kind === "task" || dialog?.kind === "note") && /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react13.default.createElement("span", null, item.title),
+    /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "quiet" }, item.next ? "\u4E0B\u6B21 " + dateTime(item.next) : statusLabel[item.status])
+  ), item.result && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => openTask(item.taskId) }, "\u67E5\u770B\u4E0A\u6B21\u7ED3\u679C"))))), model.notes.length > 0 && /* @__PURE__ */ import_react13.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u7B14\u8BB0"), /* @__PURE__ */ import_react13.default.createElement("ul", { className: "maid-native-list" }, model.notes.map((note) => /* @__PURE__ */ import_react13.default.createElement("li", { className: "maid-native-note", key: note.id }, /* @__PURE__ */ import_react13.default.createElement("p", null, note.text), /* @__PURE__ */ import_react13.default.createElement("small", null, dateTime(note.at)))))), /* @__PURE__ */ import_react13.default.createElement(TaskList, { title: "\u5DF2\u7ED3\u675F", items: finished2, open: openTask }), model.notices.length > 0 && /* @__PURE__ */ import_react13.default.createElement("section", { className: "maid-native-section" }, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u8FD1\u671F\u52A8\u6001"), /* @__PURE__ */ import_react13.default.createElement("ul", { className: "maid-native-list" }, model.notices.map((notice) => /* @__PURE__ */ import_react13.default.createElement("li", { className: "maid-native-note", key: notice.id }, /* @__PURE__ */ import_react13.default.createElement("p", null, notice.text), /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-heading" }, /* @__PURE__ */ import_react13.default.createElement("small", null, dateTime(notice.at)), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { size: "sm", onClick: () => openTask(notice.taskId) }, "\u67E5\u770B\u4EFB\u52A1")))))), dialog?.kind === "detail" && /* @__PURE__ */ import_react13.default.createElement(TaskDialog, { model, id: dialog.id, onClose: () => setDialog(null), refresh }), (dialog?.kind === "task" || dialog?.kind === "note") && /* @__PURE__ */ import_react13.default.createElement(
     NewWork,
     {
       kind: dialog.kind,
@@ -1758,15 +2052,15 @@ function Notebook() {
       close: () => setDialog(null),
       refresh
     }
-  ), dialog?.kind === "schedule" && (!dialog.id || selectedSchedule) && /* @__PURE__ */ import_react12.default.createElement(ScheduleEditor, { initial: selectedSchedule, close: () => setDialog(null), refresh }));
+  ), dialog?.kind === "schedule" && (!dialog.id || selectedSchedule) && /* @__PURE__ */ import_react13.default.createElement(ScheduleEditor, { initial: selectedSchedule, close: () => setDialog(null), refresh }));
 }
 function NewWork({ kind, workspaces, close, refresh }) {
-  const [title2, setTitle] = (0, import_react12.useState)("");
-  const [text, setText] = (0, import_react12.useState)("");
-  const [workspaceId, setWorkspace] = (0, import_react12.useState)("");
-  const [busy, setBusy] = (0, import_react12.useState)(false);
-  const [error, setError] = (0, import_react12.useState)("");
-  const request = (0, import_react12.useRef)(null);
+  const [title2, setTitle] = (0, import_react13.useState)("");
+  const [text, setText] = (0, import_react13.useState)("");
+  const [workspaceId, setWorkspace] = (0, import_react13.useState)("");
+  const [busy, setBusy] = (0, import_react13.useState)(false);
+  const [error, setError] = (0, import_react13.useState)("");
+  const request = (0, import_react13.useRef)(null);
   const isTask = kind === "task";
   const ready = Boolean(text.trim()) && (!isTask || Boolean(title2.trim()));
   async function save() {
@@ -1786,16 +2080,16 @@ function NewWork({ kind, workspaces, close, refresh }) {
       setBusy(false);
     }
   }
-  return /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.Modal,
     {
       open: true,
       title: isTask ? "\u65B0\u5EFA\u4EFB\u52A1" : "\u5199\u7B14\u8BB0",
       closeLabel: "\u5173\u95ED",
       onClose: close,
-      footer: /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "outline", onClick: close }, "\u53D6\u6D88"), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", onClick: save, disabled: !ready || busy }, "\u4FDD\u5B58"))
+      footer: /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "outline", onClick: close }, "\u53D6\u6D88"), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", onClick: save, disabled: !ready || busy }, "\u4FDD\u5B58"))
     },
-    /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-form" }, isTask && /* @__PURE__ */ import_react12.default.createElement(TextField, { label: "\u4EFB\u52A1\u540D\u79F0", value: title2, maxLength: 120, onChange: (event) => setTitle(event.target.value) }), /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-form" }, isTask && /* @__PURE__ */ import_react13.default.createElement(TextField, { label: "\u4EFB\u52A1\u540D\u79F0", value: title2, maxLength: 120, onChange: (event) => setTitle(event.target.value) }), /* @__PURE__ */ import_react13.default.createElement(
       EditorField,
       {
         label: isTask ? "\u76EE\u6807" : "\u7B14\u8BB0",
@@ -1804,7 +2098,7 @@ function NewWork({ kind, workspaces, close, refresh }) {
         onSubmit: save,
         onCancel: close
       }
-    ), isTask && workspaces.length > 0 && /* @__PURE__ */ import_react12.default.createElement(
+    ), isTask && workspaces.length > 0 && /* @__PURE__ */ import_react13.default.createElement(
       ChoiceField,
       {
         label: "\u5DE5\u4F5C\u533A",
@@ -1812,16 +2106,16 @@ function NewWork({ kind, workspaces, close, refresh }) {
         onChange: setWorkspace,
         choices: [{ id: "", label: "\u4E2A\u4EBA\u4E8B\u52A1" }, ...workspaces.map((item) => ({ id: item.id, label: item.title }))]
       }
-    ), /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error }))
+    ), /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error }))
   );
 }
 function TaskDialog({ id, model, onClose, refresh }) {
-  const [task, setTask] = (0, import_react12.useState)(null);
-  const [error, setError] = (0, import_react12.useState)("");
-  const [reply2, setReply] = (0, import_react12.useState)("");
-  const [busy, setBusy] = (0, import_react12.useState)(false);
+  const [task, setTask] = (0, import_react13.useState)(null);
+  const [error, setError] = (0, import_react13.useState)("");
+  const [reply2, setReply] = (0, import_react13.useState)("");
+  const [busy, setBusy] = (0, import_react13.useState)(false);
   const item = model?.tasks.find((row) => row.id === id);
-  (0, import_react12.useEffect)(() => {
+  (0, import_react13.useEffect)(() => {
     const controller = new AbortController();
     api("task?id=" + encodeURIComponent(id), { signal: controller.signal }).then(setTask).catch((error2) => {
       if (!controller.signal.aborted) setError(error2.message);
@@ -1845,17 +2139,17 @@ function TaskDialog({ id, model, onClose, refresh }) {
   const continueTask = () => act("task/reply", { text: reply2.trim() || "\u8BF7\u63A5\u7740\u5B8C\u6210\u8FD9\u4EF6\u4E8B\u3002" });
   const followUp = task?.kind === "task" && later.includes(task.status);
   const stoppable = task && task.kind !== "schedule" && !ended.includes(task.status);
-  return /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.Modal,
     {
       open: true,
       title: item?.title || "\u4EFB\u52A1\u8BE6\u60C5",
       closeLabel: "\u5173\u95ED",
       onClose,
-      footer: /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, stoppable && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "outline", disabled: busy, onClick: () => act("task/cancel") }, "\u505C\u6B62\u8DDF\u8FDB"), followUp && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", disabled: busy, onClick: continueTask }, "\u7EE7\u7EED\u4EFB\u52A1"))
+      footer: /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, stoppable && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "outline", disabled: busy, onClick: () => act("task/cancel") }, "\u505C\u6B62\u8DDF\u8FDB"), followUp && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", disabled: busy, onClick: continueTask }, "\u7EE7\u7EED\u4EFB\u52A1"))
     },
-    /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error, loading: !task ? "\u6B63\u5728\u8BFB\u53D6\u4EFB\u52A1\u2026" : void 0 }),
-    task && /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-form" }, /* @__PURE__ */ import_react12.default.createElement("div", null, /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "neutral" }, statusOf(task))), /* @__PURE__ */ import_react12.default.createElement("section", null, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u76EE\u6807"), /* @__PURE__ */ import_react12.default.createElement("p", null, task.goal)), task.result && /* @__PURE__ */ import_react12.default.createElement("section", null, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u7ED3\u679C"), /* @__PURE__ */ import_react12.default.createElement("p", null, task.result)), task.history.length > 0 && /* @__PURE__ */ import_react12.default.createElement("section", null, /* @__PURE__ */ import_react12.default.createElement("h3", null, "\u8FDB\u5C55"), /* @__PURE__ */ import_react12.default.createElement("ol", { className: "maid-native-list" }, task.history.map((entry) => /* @__PURE__ */ import_react12.default.createElement("li", { className: "maid-native-note", key: entry.id }, /* @__PURE__ */ import_react12.default.createElement("small", null, dateTime(entry.at)), /* @__PURE__ */ import_react12.default.createElement("p", null, entry.text))))), followUp && /* @__PURE__ */ import_react12.default.createElement(
+    /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error, loading: !task ? "\u6B63\u5728\u8BFB\u53D6\u4EFB\u52A1\u2026" : void 0 }),
+    task && /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-form" }, /* @__PURE__ */ import_react13.default.createElement("div", null, /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "neutral" }, statusOf(task))), /* @__PURE__ */ import_react13.default.createElement("section", null, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u76EE\u6807"), /* @__PURE__ */ import_react13.default.createElement("p", null, task.goal)), task.result && /* @__PURE__ */ import_react13.default.createElement("section", null, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u7ED3\u679C"), /* @__PURE__ */ import_react13.default.createElement("p", null, task.result)), task.history.length > 0 && /* @__PURE__ */ import_react13.default.createElement("section", null, /* @__PURE__ */ import_react13.default.createElement("h3", null, "\u8FDB\u5C55"), /* @__PURE__ */ import_react13.default.createElement("ol", { className: "maid-native-list" }, task.history.map((entry) => /* @__PURE__ */ import_react13.default.createElement("li", { className: "maid-native-note", key: entry.id }, /* @__PURE__ */ import_react13.default.createElement("small", null, dateTime(entry.at)), /* @__PURE__ */ import_react13.default.createElement("p", null, entry.text))))), followUp && /* @__PURE__ */ import_react13.default.createElement(
       EditorField,
       {
         label: "\u8865\u5145\u4FE1\u606F",
@@ -1877,16 +2171,16 @@ function localScheduleFields(value) {
 }
 function ScheduleEditor({ initial, close, refresh }) {
   const nativeSchedule = initial?.native === true;
-  const [title2, setTitle] = (0, import_react12.useState)("");
-  const [goal, setGoal] = (0, import_react12.useState)("");
-  const [repeat, setRepeat] = (0, import_react12.useState)(repeatOptions.some((option) => option.id === initial?.repeat) ? initial.repeat : "weekly");
-  const [weekday, selectDay] = (0, import_react12.useState)(String(initial?.weekday ?? 5));
-  const [date, setDate] = (0, import_react12.useState)(() => localScheduleFields(initial?.scheduledAt).date);
-  const [time, setTime] = (0, import_react12.useState)(() => initial?.repeat === "once" ? localScheduleFields(initial.scheduledAt).time : initial?.time || "09:00");
-  const [timeZone, setZone] = (0, import_react12.useState)(initial?.repeat === "once" ? zone : initial?.timeZone || zone);
-  const [busy, setBusy] = (0, import_react12.useState)(false);
-  const [error, setError] = (0, import_react12.useState)("");
-  const stableId = (0, import_react12.useRef)(null);
+  const [title2, setTitle] = (0, import_react13.useState)("");
+  const [goal, setGoal] = (0, import_react13.useState)("");
+  const [repeat, setRepeat] = (0, import_react13.useState)(repeatOptions.some((option) => option.id === initial?.repeat) ? initial.repeat : "weekly");
+  const [weekday, selectDay] = (0, import_react13.useState)(String(initial?.weekday ?? 5));
+  const [date, setDate] = (0, import_react13.useState)(() => localScheduleFields(initial?.scheduledAt).date);
+  const [time, setTime] = (0, import_react13.useState)(() => initial?.repeat === "once" ? localScheduleFields(initial.scheduledAt).time : initial?.time || "09:00");
+  const [timeZone, setZone] = (0, import_react13.useState)(initial?.repeat === "once" ? zone : initial?.timeZone || zone);
+  const [busy, setBusy] = (0, import_react13.useState)(false);
+  const [error, setError] = (0, import_react13.useState)("");
+  const stableId = (0, import_react13.useRef)(null);
   const ready = Boolean(time && timeZone.trim() && (repeat !== "once" || date) && (initial || title2.trim() && goal.trim()));
   async function save(active) {
     if (busy || typeof active !== "boolean" && (nativeSchedule || !ready)) return;
@@ -1904,7 +2198,7 @@ function ScheduleEditor({ initial, close, refresh }) {
       setBusy(false);
     }
   }
-  return /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Modal, { open: true, title: initial?.title || "\u65B0\u5EFA\u5B9A\u65F6\u4EFB\u52A1", closeLabel: "\u5173\u95ED", onClose: close, footer: /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, initial && initial.status !== "ended" && /* @__PURE__ */ import_react12.default.createElement(
+  return /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Modal, { open: true, title: initial?.title || "\u65B0\u5EFA\u5B9A\u65F6\u4EFB\u52A1", closeLabel: "\u5173\u95ED", onClose: close, footer: /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, initial && initial.status !== "ended" && /* @__PURE__ */ import_react13.default.createElement(
     import_dsh_client_ui_primitives6.Button,
     {
       variant: "outline",
@@ -1912,7 +2206,7 @@ function ScheduleEditor({ initial, close, refresh }) {
       onClick: () => save(initial.status === "paused")
     },
     initial.status === "paused" ? "\u6062\u590D\u4EFB\u52A1" : "\u6682\u505C\u4EFB\u52A1"
-  ), !nativeSchedule && /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", disabled: !ready || busy, onClick: () => save() }, "\u4FDD\u5B58\u5B89\u6392")) }, /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-form" }, initial ? /* @__PURE__ */ import_react12.default.createElement("p", null, initial.goal) : /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement(TextField, { label: "\u540D\u79F0", value: title2, maxLength: 120, onChange: (event) => setTitle(event.target.value) }), /* @__PURE__ */ import_react12.default.createElement(
+  ), !nativeSchedule && /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Button, { variant: "primary", disabled: !ready || busy, onClick: () => save() }, "\u4FDD\u5B58\u5B89\u6392")) }, /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-form" }, initial ? /* @__PURE__ */ import_react13.default.createElement("p", null, initial.goal) : /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, /* @__PURE__ */ import_react13.default.createElement(TextField, { label: "\u540D\u79F0", value: title2, maxLength: 120, onChange: (event) => setTitle(event.target.value) }), /* @__PURE__ */ import_react13.default.createElement(
     EditorField,
     {
       label: "\u6267\u884C\u5185\u5BB9",
@@ -1921,11 +2215,11 @@ function ScheduleEditor({ initial, close, refresh }) {
       onSubmit: () => save(),
       onCancel: close
     }
-  )), nativeSchedule ? /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement("div", { className: "maid-native-heading" }, initial.scheduledAt && /* @__PURE__ */ import_react12.default.createElement("p", null, "\u8BA1\u5212\u65F6\u95F4 ", dateTime(initial.scheduledAt)), /* @__PURE__ */ import_react12.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "quiet" }, statusLabel[initial.status])), /* @__PURE__ */ import_react12.default.createElement("p", { className: "maid-native-muted" }, "\u53EF\u5728 DSH \u7684\u300C\u81EA\u52A8\u5316\u4EFB\u52A1\u300D\u4E2D\u4FEE\u6539\u6267\u884C\u89C4\u5219\u3002")) : /* @__PURE__ */ import_react12.default.createElement(import_react12.default.Fragment, null, /* @__PURE__ */ import_react12.default.createElement(ChoiceField, { label: "\u91CD\u590D", value: repeat, choices: repeatOptions, onChange: setRepeat }), repeat === "once" && /* @__PURE__ */ import_react12.default.createElement(TextField, { label: "\u65E5\u671F", type: "date", value: date, onChange: (event) => setDate(event.target.value) }), repeat === "weekly" && /* @__PURE__ */ import_react12.default.createElement(ChoiceField, { label: "\u661F\u671F", value: weekday, choices: dayOptions, onChange: selectDay }), /* @__PURE__ */ import_react12.default.createElement(TextField, { label: "\u65F6\u95F4", type: "time", value: time, onChange: (event) => setTime(event.target.value) }), /* @__PURE__ */ import_react12.default.createElement(TextField, { label: "\u65F6\u533A", value: timeZone, onChange: (event) => setZone(event.target.value), maxLength: 100 })), /* @__PURE__ */ import_react12.default.createElement(StateMessage, { error })));
+  )), nativeSchedule ? /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, /* @__PURE__ */ import_react13.default.createElement("div", { className: "maid-native-heading" }, initial.scheduledAt && /* @__PURE__ */ import_react13.default.createElement("p", null, "\u8BA1\u5212\u65F6\u95F4 ", dateTime(initial.scheduledAt)), /* @__PURE__ */ import_react13.default.createElement(import_dsh_client_ui_primitives6.Tag, { tone: "quiet" }, statusLabel[initial.status])), /* @__PURE__ */ import_react13.default.createElement("p", { className: "maid-native-muted" }, "\u53EF\u5728 DSH \u7684\u300C\u81EA\u52A8\u5316\u4EFB\u52A1\u300D\u4E2D\u4FEE\u6539\u6267\u884C\u89C4\u5219\u3002")) : /* @__PURE__ */ import_react13.default.createElement(import_react13.default.Fragment, null, /* @__PURE__ */ import_react13.default.createElement(ChoiceField, { label: "\u91CD\u590D", value: repeat, choices: repeatOptions, onChange: setRepeat }), repeat === "once" && /* @__PURE__ */ import_react13.default.createElement(TextField, { label: "\u65E5\u671F", type: "date", value: date, onChange: (event) => setDate(event.target.value) }), repeat === "weekly" && /* @__PURE__ */ import_react13.default.createElement(ChoiceField, { label: "\u661F\u671F", value: weekday, choices: dayOptions, onChange: selectDay }), /* @__PURE__ */ import_react13.default.createElement(TextField, { label: "\u65F6\u95F4", type: "time", value: time, onChange: (event) => setTime(event.target.value) }), /* @__PURE__ */ import_react13.default.createElement(TextField, { label: "\u65F6\u533A", value: timeZone, onChange: (event) => setZone(event.target.value), maxLength: 100 })), /* @__PURE__ */ import_react13.default.createElement(StateMessage, { error })));
 }
 
 // ui/maid/sidebar-notebook.jsx
-var import_react13 = __toESM(require("react"), 1);
+var import_react14 = __toESM(require("react"), 1);
 var notebookKind = "maidNotebook";
 var notebookId = "@ceasarxuu/dsh-maid/notebook";
 var guideKind = "guide";
@@ -2028,14 +2322,14 @@ function keepMaidTabsVisible(sidebar, attention) {
 }
 function registerMaidSidebar(ctx, register, useAttention, attention) {
   ctx.effect(() => ctx.sidebarRightTabs.register({ id: notebookId, kind: notebookKind, title: () => "\u8BB0\u4E8B\u672C" }), "maid: notebook");
-  register("sidebar.right.pane.tab", { key: notebookId }, ({ sessionId }) => sessionId === useAttention().sessionId ? /* @__PURE__ */ import_react13.default.createElement(Notebook, null) : null);
+  register("sidebar.right.pane.tab", { key: notebookId }, ({ sessionId }) => sessionId === useAttention().sessionId ? /* @__PURE__ */ import_react14.default.createElement(Notebook, null) : null);
   register(titleSlot, { key: notebookId }, () => "\u8BB0\u4E8B\u672C");
   register(titleSlot, { key: guideId, priority: -1 }, ({ sessionId, useTabInfo }) => {
     const isMaid = useAttention().sessionId === sessionId;
     const info = useTabInfo();
     const title2 = isMaid ? "\u65B0\u5EFA" : info.tab.title;
     const NativeTitle = ctx.slots.entries(titleSlot).find((entry) => entry.options.key === guideId && (entry.options.priority ?? 0) === 0)?.component;
-    return NativeTitle ? /* @__PURE__ */ import_react13.default.createElement(NativeTitle, { useTabInfo: () => ({ ...info, tab: { ...info.tab, title: title2 } }) }) : title2;
+    return NativeTitle ? /* @__PURE__ */ import_react14.default.createElement(NativeTitle, { useTabInfo: () => ({ ...info, tab: { ...info.tab, title: title2 } }) }) : title2;
   });
   ctx.effect(() => keepMaidTabsVisible(ctx.sidebarRight, attention), "maid: right sidebar");
   return () => {
@@ -2179,9 +2473,9 @@ function observeAttention(ctx) {
   return { subscribe, getSnapshot: () => current, setSessionId: (sessionId) => publish({ ...current, sessionId }) };
 }
 function OpenConversation({ open }) {
-  const [attempt, setAttempt] = (0, import_react14.useState)(0);
-  const [error, setError] = (0, import_react14.useState)("");
-  (0, import_react14.useEffect)(() => {
+  const [attempt, setAttempt] = (0, import_react15.useState)(0);
+  const [error, setError] = (0, import_react15.useState)("");
+  (0, import_react15.useEffect)(() => {
     const controller = new AbortController();
     setError("");
     void open(controller.signal).catch((error2) => {
@@ -2189,12 +2483,12 @@ function OpenConversation({ open }) {
     });
     return () => controller.abort();
   }, [open, attempt]);
-  return /* @__PURE__ */ import_react14.default.createElement("div", { className: "maid-native-opening" }, error ? /* @__PURE__ */ import_react14.default.createElement(import_react14.default.Fragment, null, /* @__PURE__ */ import_react14.default.createElement("p", { role: "alert" }, error), /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.Button, { onClick: () => setAttempt((value) => value + 1) }, "\u91CD\u8BD5")) : /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.TextShimmer, { active: true }, "\u6B63\u5728\u6253\u5F00 Maid\u2026"));
+  return /* @__PURE__ */ import_react15.default.createElement("div", { className: "maid-native-opening" }, error ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement("p", { role: "alert" }, error), /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.Button, { onClick: () => setAttempt((value) => value + 1) }, "\u91CD\u8BD5")) : /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.TextShimmer, { active: true }, "\u6B63\u5728\u6253\u5F00 Maid\u2026"));
 }
 function apply2(ctx) {
   const attention = observeAttention(ctx);
   const profile = observeMaidProfile(ctx);
-  const useAttention = () => (0, import_react14.useSyncExternalStore)(attention.subscribe, attention.getSnapshot);
+  const useAttention = () => (0, import_react15.useSyncExternalStore)(attention.subscribe, attention.getSnapshot);
   const register = (name, options, component) => ctx.effect(() => ctx.slots.inject(name, () => ctx.slots.register({ name, ...options }, component)), "maid: " + name);
   registerMaidConversationHeader(ctx, useAttention, profile, register);
   const openNotebook = registerMaidSidebar(ctx, register, useAttention, attention);
@@ -2243,22 +2537,22 @@ function apply2(ctx) {
     create: () => ({ empty: true, replace: () => true, apply: () => true }),
     isActive: (ready) => ready === true
   }), "maid: conversation activity");
-  register("main", { key: "maid" }, () => /* @__PURE__ */ import_react14.default.createElement(OpenConversation, { open }));
+  register("main", { key: "maid" }, () => /* @__PURE__ */ import_react15.default.createElement(OpenConversation, { open }));
   register("sidebar.panellist", { id: "maid", order: -10, label: () => "Maid" }, () => {
     const { count } = useAttention();
-    return /* @__PURE__ */ import_react14.default.createElement("span", { className: "maid-native-entry" }, /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.IconNewChatOutlineRegular, { size: 18 }), count > 0 && /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.Tag, { tone: "warning", className: "maid-native-count" }, /* @__PURE__ */ import_react14.default.createElement("span", { "aria-label": count + " \u4EF6\u4E8B\u5F85\u4F60\u5904\u7406" }, count > 9 ? "9+" : count)));
+    return /* @__PURE__ */ import_react15.default.createElement("span", { className: "maid-native-entry" }, /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.IconNewChatOutlineRegular, { size: 18 }), count > 0 && /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.Tag, { tone: "warning", className: "maid-native-count" }, /* @__PURE__ */ import_react15.default.createElement("span", { "aria-label": count + " \u4EF6\u4E8B\u5F85\u4F60\u5904\u7406" }, count > 9 ? "9+" : count)));
   });
   register("conversation.input.right", { id: "maid-notebook", order: 5 }, ({ sessionId }) => {
     const attention2 = useAttention();
     if (sessionId !== attention2.sessionId) return null;
-    return /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.Button, { size: "sm", variant: "toolbar", icon: /* @__PURE__ */ import_react14.default.createElement(import_dsh_client_ui_primitives7.IconChecklistOutlineRegular, { size: 16 }), onClick: openNotebook }, "\u8BB0\u4E8B\u672C");
+    return /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.Button, { size: "sm", variant: "toolbar", icon: /* @__PURE__ */ import_react15.default.createElement(import_dsh_client_ui_primitives7.IconChecklistOutlineRegular, { size: 16 }), onClick: openNotebook }, "\u8BB0\u4E8B\u672C");
   });
   register("conversation.input.dock", { id: "maid-activity", order: 5 }, ({ sessionId }) => {
     const isMaid = useAttention().sessionId === sessionId;
-    (0, import_react14.useLayoutEffect)(() => {
+    (0, import_react15.useLayoutEffect)(() => {
       if (isMaid) ctx.uiConversation.binding(sessionId).activate(activityView);
     }, [isMaid, sessionId]);
-    return isMaid ? /* @__PURE__ */ import_react14.default.createElement(import_react14.default.Fragment, null, /* @__PURE__ */ import_react14.default.createElement(ConversationAvatars, { useProfile: profile.useProfile }), /* @__PURE__ */ import_react14.default.createElement(MaidDock, { openNotebook })) : null;
+    return isMaid ? /* @__PURE__ */ import_react15.default.createElement(import_react15.default.Fragment, null, /* @__PURE__ */ import_react15.default.createElement(ConversationAvatars, { useProfile: profile.useProfile }), /* @__PURE__ */ import_react15.default.createElement(MaidDock, { openNotebook })) : null;
   });
 }
 

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { bridgeHost } from './bridge.js'
 import { border, sub, title, btn, btnDanger, card } from './styles.js'
 import { UpdateSection } from './update.js'
+import { RelaySection } from './relay.js'
 
 const wifiColor = '#5785df'
 const relayColor = '#3a9e80'
@@ -266,6 +267,7 @@ export function NarwalPairings({ t, port }) {
 							onRename: (id, label) => { void rename(id, label) }, onWebUpdate: updateWeb,
 						})))),
 		failed && !(full && failed === 'pairingLimit') ? React.createElement('div', { style: { ...sub, color: '#e5484d', marginTop: 10 } }, t(failed)) : null,
+		React.createElement(RelaySection, { port, t }),
 		React.createElement(TrafficSection, { traffic, t }),
 		React.createElement(UpdateSection, { port, t })
 	)

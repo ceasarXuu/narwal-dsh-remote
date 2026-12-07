@@ -114,7 +114,18 @@
     "README.md",
     "LICENSE",
     "vendor/toqr.mjs",
-    "vendor/LICENSE-toqr.md"
+    "vendor/LICENSE-toqr.md",
+    "pairing-panel.js",
+    "relay-access-operations.js",
+    "relay-access-http.js",
+    "relay-access-controller.js",
+    "relay-access-session.js",
+    "relay-access-status.js",
+    "relay-access-receipts.js",
+    "relay-access-upgrade.js",
+    "vendor/relay-access.mjs",
+    "relay-access-transactions.js",
+    "relay-access-revocations.js"
   ],
   "dsh": {
     "bundle": {
@@ -133,7 +144,9 @@
         "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-primitives"
       ],
-      "external": ["@deepseek-ai/dsh-client-ui-primitives"]
+      "external": [
+        "@deepseek-ai/dsh-client-ui-primitives"
+      ]
     }
   },
   "narwalRuntime": {
@@ -190,7 +203,18 @@
       "traffic-usage.js",
       "user-questions.js",
       "vendor/toqr.mjs",
-      "workspace-expansion.js"
+      "workspace-expansion.js",
+      "pairing-panel.js",
+      "relay-access-operations.js",
+      "relay-access-http.js",
+      "relay-access-controller.js",
+      "relay-access-session.js",
+      "relay-access-status.js",
+      "relay-access-receipts.js",
+      "relay-access-upgrade.js",
+      "vendor/relay-access.mjs",
+      "relay-access-transactions.js",
+      "relay-access-revocations.js"
     ]
   },
   "devDependencies": {
@@ -202,7 +226,8 @@
     "dev": "node scripts/build-client.mjs --watch",
     "check": "node scripts/check-client.mjs",
     "pack": "node scripts/pack.mjs",
-    "test": "node --test tests/"
+    "test": "node --test 'tests/*.test.mjs'",
+    "sync:relay-access": "node scripts/sync-relay-access.mjs"
   },
   "private": true
 }

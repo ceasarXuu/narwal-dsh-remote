@@ -1,0 +1,11 @@
+{
+  "generator": "scripts/sync-relay-access.mjs",
+  "entry": "relay-access.ts",
+  "output": "vendor/relay-access.mjs",
+  "sources": {
+    "relay-access-base.ts": "1619827579199f6067d2a8d31b3f1deba80ed8021078f065850d38af330c53be",
+    "relay-access-digest.ts": "e906e925322968402fcc9e7db6e8637d0f06e0f28b6ef4f1f691418f8c3f8d36",
+    "relay-access.ts": "d007ec961aa7de2d176c4b41a0905ec468c6bd6755114ab01dfc325bb081ede8"
+  },
+  "outputSha256": "4ceb36d892e1fbcc4b28423cd39938a7e656e568143c9ad86dc2372adbcd20d9"
+}

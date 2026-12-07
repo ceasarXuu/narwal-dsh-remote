@@ -1,38 +1,47 @@
 // 中继拨号器（从 relay-v2.js 抽出的重连逻辑）。
 //
-// D2-A 的选路不再看配对记录：format 3 的 `pairings.json` 只有身份与设备白名单字段，
-// 任何 host token/resume 都在独立的 access-v1 记录里。拨号前必须逐次读取并校验 access，
-// 缺记录、水位不符或损坏一律视为「该设备的中继不可用」，只保留 Noise 直连。
-//
-// 这里只承接旧 v2 的 legacy 归档（origin + host 凭据 + 到期时间）。现代 access
-// 路线（v3 HTTP 客户端、route 下发）属于 D2-B，届时在此增加 route 分支即可，而不是
-// 在配对记录里重新塞回凭据。
+// 选路只看独立 access-v1 记录：format 3 的 `pairings.json` 没有 host 凭据。
+// - v3（D2-B）：`selectedRoute=access` + 独立路由实体，用 `desktopToken` 与
+//   `X-Narwal-Route-Id` 拨 `/v3/ws/host`，**省略** resume 头；
+// - 旧 v2：设备 `legacy` 归档，用 host token + resume 头拨 `/v2/ws/host`。
+// 缺记录、损坏、总开关关闭、设备开关关闭、路线过期/非 active 一律视为「这条设备暂不
+// 拨中继」，只保留 Noise 直连，绝不回退到配对记录里的旧 `relay` 字段。
 import { PAIR_ID } from './relay-pairing-store.js'
 
 const TOKEN = /^[0-9a-f]{64}$/
+const ROUTE_ID = /^[0-9a-f]{32}$/
 const HEALTHY_MS = 20_000
 
-/** 持久 origin（https/http）→ 拨号 origin（wss/ws），路径固定 /v2/ws/host。 */
-export function relaySocketUrl(origin) {
+/** 持久 origin（https/http）→ 拨号 origin（wss/ws）；路径默认旧 v2 host。 */
+export function relaySocketUrl(origin, path = '/v2/ws/host') {
 	const url = new URL(origin)
 	url.protocol = ['https:', 'wss:'].includes(url.protocol) ? 'wss:' : 'ws:'
 	const socket = new URL(url.origin)
-	socket.pathname = '/v2/ws/host'
+	socket.pathname = path
 	return socket
 }
 
-/**
- * 按独立 access 记录选出这次拨号的目标。
- *
- * 返回 null 表示「没有可用路线」：access 缺失/损坏、设备未绑定同一 phoneKey、
- * 开关关闭、凭据不完整或已过期。绝不回退到配对记录里的旧 `relay` 字段。
- */
-export function selectDialTarget(access, record, now = Date.now()) {
-	if (!access || !record || !PAIR_ID.test(record.id ?? '') || !TOKEN.test(record.phoneKey ?? '')) return null
-	const device = access.devices?.[record.id]
-	// 设备身份必须以持久绑定为准：领取流程先写 access 再交付历史凭据。
-	if (!device || device.phoneKey !== record.phoneKey) return null
-	if (device.allowRelay !== true) return null
+/** 账户桌面凭据 + 路由归属齐全才允许 v3 拨号（任一项不满足都只直连）。 */
+function accessTarget(access, record, device, now) {
+	if (access?.policy?.enabled !== true || device.allowRelay !== true) return null
+	const selected = device.selectedRoute
+	if (selected?.kind !== 'access') return null
+	const route = access.accessRoutes?.[selected.routeId]
+	if (!route || route.routeId !== selected.routeId || route.origin !== selected.origin) return null
+	if (route.remoteState !== 'active') return null
+	if (!Number.isSafeInteger(route.expiresAt) || route.expiresAt <= now) return null
+	const account = access.accountsByOrigin?.[route.origin]
+	if (!account || account.ownerId !== route.ownerId || account.relayDesktopId !== route.relayDesktopId) return null
+	if (account.verificationState !== 'verified' || !TOKEN.test(account.desktopToken ?? '')) return null
+	return {
+		kind: 'access', origin: route.origin, url: relaySocketUrl(route.origin, '/v3/ws/host'),
+		token: account.desktopToken, routeId: route.routeId, expiresAt: route.expiresAt,
+	}
+}
+
+/** 旧 v2 归档：总开关与设备开关同时打开才拨号，凭据仍来自 access 而不是配对记录。 */
+function legacyTarget(access, device, now) {
+	if (access?.policy?.enabled !== true || device.allowRelay !== true) return null
 	const legacy = device.legacy
 	if (!legacy || !TOKEN.test(legacy.hostToken) || !TOKEN.test(legacy.hostResume)) return null
 	if (!Number.isSafeInteger(legacy.expiresAt) || legacy.expiresAt <= now) return null
@@ -43,12 +52,38 @@ export function selectDialTarget(access, record, now = Date.now()) {
 }
 
 /**
+ * 按独立 access 记录选出这次拨号的目标。
+ *
+ * 返回 null 表示「没有可用路线」：access 缺失/损坏、设备未绑定同一 phoneKey、
+ * 总开关或设备开关关闭、凭据不完整或已过期。
+ */
+export function selectDialTarget(access, record, now = Date.now()) {
+	if (!access || !record || !PAIR_ID.test(record.id ?? '') || !TOKEN.test(record.phoneKey ?? '')) return null
+	const device = access.devices?.[record.id]
+	// 设备身份必须以持久绑定为准：领取流程先写 access 再交付历史凭据。
+	if (!device || device.phoneKey !== record.phoneKey) return null
+	const selected = device.selectedRoute
+	// 选中 v3 后即使路线 revoked/过期也绝不回退旧 v2；只有显式选中 legacy 才拨 v2。
+	if (selected?.kind === 'access') return accessTarget(access, record, device, now)
+	if (selected?.kind === 'legacy') return legacyTarget(access, device, now)
+	return null
+}
+
+/** 只给面板/诊断用的脱敏视图：绝不返回 token/resume。 */
+export function describeDialTarget(target) {
+	if (!target) return null
+	return { kind: target.kind, origin: target.origin, expiresAt: target.expiresAt,
+		...(target.routeId ? { routeId: target.routeId } : {}) }
+}
+
+/**
  * 每个配对一条重连链：指数退避 + Retry-After，鉴权失败（401/403/4003/4005）即终止。
  * 目标逐次从 access 现读，access 在他处被修复/轮换后下一次尝试自然换路。
  */
 export class RelayDialer {
 	/** `readAccess()` 返回已校验的 access 状态或 null（缺失/损坏一律视为中继暂停）。 */
-	constructor({ bridge, pairings, readAccess, accept, now = Date.now, schedule = setTimeout, cancel = clearTimeout }) {
+	constructor({ bridge, pairings, readAccess, accept, now = Date.now, schedule = setTimeout, cancel = clearTimeout,
+		canDial = () => true }) {
 		this.bridge = bridge
 		this.pairings = pairings
 		this.readAccess = readAccess
@@ -57,6 +92,7 @@ export class RelayDialer {
 		this.now = now
 		this.schedule = schedule
 		this.cancel = cancel
+		this.canDial = canDial
 		this.entries = new Map()
 		this.closed = false
 	}
@@ -65,7 +101,11 @@ export class RelayDialer {
 		return typeof this.pairings === 'function' ? this.pairings() : this.pairings
 	}
 
+	#allowed() { try { return this.canDial() === true } catch { return false } }
+
 	#target(record) {
+		// 每次重试/实际拨号都复查收敛闸门；冻结后不再建立新连接。
+		if (!this.#allowed()) return null
 		try {
 			return selectDialTarget(this.readAccess(), record, this.now())
 		} catch {
@@ -106,7 +146,10 @@ export class RelayDialer {
 			let socket
 			try {
 				socket = new this.bridge.deps.WS(target.url, {
-					headers: { authorization: `Bearer ${target.token}`, 'x-narwal-relay-resume': target.resume },
+					// v3 Host 用桌面凭据 + 路线头；resume 只属于旧 v2 phone 角色，绝不能带上。
+					headers: target.kind === 'access'
+						? { authorization: `Bearer ${target.token}`, 'x-narwal-route-id': target.routeId }
+						: { authorization: `Bearer ${target.token}`, 'x-narwal-relay-resume': target.resume },
 					maxPayload: 65535, maxFragments: 8, maxBufferedChunks: 128, maxPendingAutoPongs: 8,
 					perMessageDeflate: false, handshakeTimeout: 5_000,
 				})
@@ -164,3 +207,5 @@ export class RelayDialer {
 		for (const id of [...this.entries.keys()]) this.stop(id)
 	}
 }
+
+export { ROUTE_ID }

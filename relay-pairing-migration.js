@@ -13,7 +13,7 @@ import { join } from 'node:path'
 
 import {
 	anchorProfile, assertPrivateDirectory, format3FromFormat2, readPrivateFile, sha256Hex,
-	validatePairingState, withStateLock, writeFileDurableSync,
+	validatePairingState, writeFileDurableSync,
 } from './relay-pairing-store.js'
 import {
 	applyRevisionBumps, emptyAccessState, RelayAccessError, RelayAccessStore, validateAccessState,
@@ -77,6 +77,7 @@ function deviceFromRecord(record, previousDevice, now) {
 	// 首次迁移必须显式落盘决定与选路：合法旧路线默认 keep_legacy 并保持原入口，
 	// 没有旧路线则留空（不因默认值批量授权）。已有决定一律保留，不重写目标。
 	const decision = previousDevice?.routeDecision ?? (legacy ? { kind: 'keep_legacy', sourceRef: `format2:${record.id}` } : undefined)
+	// 迁移不自动选中路由；旧 v2 路线是这对设备历史上唯一明确的入口，保留 legacy 指针。
 	const selected = previousDevice?.selectedRoute ?? (legacy ? { kind: 'legacy', origin: legacy.origin } : undefined)
 	const device = {
 		...(record.phoneKey ? { phoneKey: record.phoneKey } : {}),
@@ -88,9 +89,9 @@ function deviceFromRecord(record, previousDevice, now) {
 				expiresAt: legacy.expiresAt, ...(pendingPhone ? { pendingPhone } : {}),
 			},
 		} : {}),
-		...(previousDevice?.route ? { route: previousDevice.route } : {}),
+		...(previousDevice?.authorityState ? { authorityState: previousDevice.authorityState } : { authorityState: legacy ? 'paused' : 'unconfigured' }),
 		...(decision ? { routeDecision: decision } : {}),
-		...(selected ? { selectedRoute: selected } : {}),
+		...(selected ? { selectedRoute: selected } : { selectedRoute: 'none' }),
 	}
 	return { device, issue: archived.issue }
 }
@@ -121,9 +122,12 @@ export function reconcileAccessFromFormat2(state, previous, { now = Date.now() }
 		format: 1,
 		// 由 preparePairingUpgrade 写入真实摘要/阶段；对账阶段不伪造 journal。
 		migration: previous.migration ?? null,
-		policy: { ...previous.policy },
+		policy: { enabled: previous.policy.enabled === true || (virginAccess(previous) && Object.values(devices).some(device => device.allowRelay === true && device.legacy !== undefined)),
+			defaultAllowRelay: previous.policy.defaultAllowRelay === true },
+		targetOrigin: previous.targetOrigin ?? null,
 		// 新账户为空：绝不因有 legacy 而兑换邀请或复制旧余额。
-		accounts: previous.accounts,
+		accountsByOrigin: previous.accountsByOrigin ?? {},
+		accessRoutes: previous.accessRoutes ?? {},
 		devices,
 		pendingOps: previous.pendingOps,
 		receipts: previous.receipts,
@@ -132,27 +136,23 @@ export function reconcileAccessFromFormat2(state, previous, { now = Date.now() }
 	applyRevisionBumps(previous, rebuilt)
 	return { state: rebuilt, issues }
 }
+/** 严格读取（format 2 分支）：无法确认的 access 绝不按空状态继续写盘；首次迁移沿用旧路线开启效果。 */
+const virginAccess = state => Object.keys(state.devices ?? {}).length === 0 && Object.keys(state.accountsByOrigin ?? {}).length === 0
 
-/** 严格读取（format 2 分支）：无法确认的 access 绝不按空状态继续写盘。 */
-function readAccessForMigration(access) {
+function readAccessForMigration(access, tx) {
 	try {
 		// 迁移判定只用**逻辑视图**：读不得产生落盘副作用。待前滚的候选会在真正发布时
 		// （`writeLocked` → `#publishLocked`）或显式 `repair()` 里才 adopt。
 		return access.verifyLocked() ?? emptyAccessState()
 	} catch (error) {
+		// D1 旧形必须在同一把 profile 锁内先升级，再参与配对迁移。
+		if (error?.code === 'ACCESS_MIGRATION_REQUIRED') return access.migrateLocked(tx) ?? emptyAccessState()
 		throw new RelayAccessError('ACCESS_UNREADABLE', `relay access state cannot be read: ${error.message}`, { cause: error })
 	}
 }
 
-/**
- * format 3 分支：access/水位不可用时仍只运行直连，迁移返回 none 且不写任何文件。
- *
- * 同样只用逻辑视图：判定阶段（commit 前的幂等复查）不允许前滚候选，否则「什么都没提交」
- * 也会改写磁盘；真正需要前滚的时机只有发布与 `repair()`。
- */
-function readAccessOrNull(access) {
-	return access.verifyLocked()
-}
+/** format 3 分支：只用逻辑视图；判定阶段不前滚候选，真正前滚只在发布/repair。 */
+function readAccessOrNull(access) { return access.verifyLocked() }
 
 function readPairingSnapshot(paths) {
 	let raw
@@ -302,7 +302,7 @@ export async function preparePairingUpgrade(profileDir, { accessStore, hooks = {
 	const paths = statePaths(profileDir)
 	assertPrivateDirectory(paths.dir)
 	const access = accessStore ?? new RelayAccessStore(profileDir, { hooks, waitMs })
-	return withStateLock(paths.lock, async () => {
+	return access.withLockedLease(async accessTx => {
 		const snapshot = readPairingSnapshot(paths)
 		if (snapshot.validated.format === 3) {
 			let current
@@ -317,11 +317,11 @@ export async function preparePairingUpgrade(profileDir, { accessStore, hooks = {
 			assertJournalOwnsBackup(paths, current.migration)
 			// 与 commit 同一门禁：当前 core 必须属于这份 journal 的同一事务。
 			assertCoreMatchesJournal(paths, snapshot.validated.state, current)
-			access.writeLocked({ ...current, migration: { ...current.migration, phase: 'committed' } })
+			access.writeLocked(accessTx, { ...current, migration: { ...current.migration, phase: 'committed' } })
 			return { phase: 'committed', sourceSha256: current.migration.sourceSha256, format: 3, reentrant: true, issues: [] }
 		}
 		const sourceSha256 = snapshot.sourceSha256
-		const previous = readAccessForMigration(access)
+		const previous = readAccessForMigration(access, accessTx)
 		const journalSource = previous.migration?.sourceSha256 ?? null
 		const reentrant = backupMatches(paths, sourceSha256)
 		if (!reentrant) {
@@ -344,9 +344,9 @@ export async function preparePairingUpgrade(profileDir, { accessStore, hooks = {
 		for (const pairId of Object.keys(journal.devices)) {
 			if (!PAIR_ID.test(pairId)) throw new RelayAccessError('ACCESS_DEVICE_INVALID', 'device index is not a pair id')
 		}
-		access.writeLocked(validateAccessState(journal))
+		access.writeLocked(accessTx, validateAccessState(journal))
 		return { phase: 'prepared', sourceSha256, format: 2, reentrant, issues: reconciled.issues.map(issue => ({ ...issue, sourceSha256 })) }
-	}, { waitMs })
+	})
 }
 
 /**
@@ -357,7 +357,7 @@ export async function commitPairingUpgrade(profileDir, { accessStore, hooks = {}
 	const paths = statePaths(profileDir)
 	assertPrivateDirectory(paths.dir)
 	const access = accessStore ?? new RelayAccessStore(profileDir, { hooks, waitMs })
-	return withStateLock(paths.lock, async () => {
+	return access.withLockedLease(async accessTx => {
 		const snapshot = readPairingSnapshot(paths)
 		if (snapshot.validated.format === 3) {
 			let current
@@ -368,10 +368,10 @@ export async function commitPairingUpgrade(profileDir, { accessStore, hooks = {}
 			// 同一事务的另一半：当前 format 3 core 必须正好是 journal 指向的那份 format 2
 			// 的投影（身份+记录逐字一致），否则说明 core 已被别的写入替换，不得补标记。
 			assertCoreMatchesJournal(paths, snapshot.validated.state, current)
-			access.writeLocked({ ...current, migration: { ...current.migration, phase: 'committed' } })
+			access.writeLocked(accessTx, { ...current, migration: { ...current.migration, phase: 'committed' } })
 			return { phase: 'committed', sourceSha256: current.migration.sourceSha256, reentrant: true }
 		}
-		const current = readAccessForMigration(access)
+		const current = readAccessForMigration(access, accessTx)
 		if (current.migration?.phase !== 'prepared' || current.migration.sourceSha256 !== snapshot.sourceSha256) {
 			throw new RelayAccessError('ACCESS_MIGRATION_NOT_PREPARED', 'commit requires a prepared journal for this snapshot')
 		}
@@ -382,9 +382,9 @@ export async function commitPairingUpgrade(profileDir, { accessStore, hooks = {}
 		const next = validatePairingState(format3FromFormat2(snapshot.validated.state))
 		if (next.format !== 3) throw new RelayAccessError('PAIRING_INVALID', 'format 3 projection failed validation')
 		writeFileDurableSync(paths.pairings, JSON.stringify(next.state), { mode: 0o600, hooks })
-		access.writeLocked(validateAccessState({ ...current, migration: { ...current.migration, phase: 'committed' } }))
+		access.writeLocked(accessTx, validateAccessState({ ...current, migration: { ...current.migration, phase: 'committed' } }))
 		return { phase: 'committed', sourceSha256: snapshot.sourceSha256, reentrant: false, backup: paths.backup }
-	}, { waitMs })
+	})
 }
 
 /**
@@ -408,8 +408,7 @@ export function readDesktopRelayState(pairings, accessStore) {
 	return { format, access, relay: 'ready' }
 }
 
-/**
- * access 是否已经收敛到可以消费旧材料的阶段。
+/** access 是否已经收敛到可以消费旧材料的阶段。
  *
  * `migration === null` 是全新 format 3（没有待恢复的旧快照）；`committed` 是迁移已提交。
  * `prepared`/缺失 journal 都属于「下次启动还要用原始字节复核」的中间态，此时任何消费都会

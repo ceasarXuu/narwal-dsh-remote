@@ -216,3 +216,43 @@ test('relay access storage and dialer ship in both the tarball and the runtime o
 	assert.equal(/invites\/redeem/.test(relay), false, 'the redeem client must stay removed')
 	assert.equal(/host\.token/.test(relay), false, 'the desktop host credential must stay out of the pairing runtime')
 })
+
+/**
+ * #9 D2-B：v3 账户/路由客户端、控制器、授权下发与面板模块必须同时随整包和 overlay 发布；
+ * 手写模块守住 500 行上限。
+ */
+test('relay access v3 runtime ships in both manifests and stays reviewable', async () => {
+	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
+	const modules = ['relay-access-operations.js', 'relay-access-transactions.js', 'relay-access-http.js',
+		'relay-access-controller.js', 'relay-access-session.js', 'relay-access-status.js',
+		'relay-access-receipts.js', 'relay-access-revocations.js', 'relay-access-upgrade.js', 'pairing-panel.js', 'vendor/relay-access.mjs']
+	const missing = modules.flatMap(name => [
+		...(pkg.files.includes(name) ? [] : [`files: ${name}`]),
+		...(pkg.narwalRuntime.files.includes(name) ? [] : [`narwalRuntime.files: ${name}`]),
+	])
+	assert.deepEqual(missing, [])
+	for (const name of modules) assert.ok((await repoFile(name)).length > 0, `missing packaged file: ${name}`)
+	for (const name of modules.filter(file => file.endsWith('.js'))) {
+		const lines = (await repoFile(name)).toString('utf8').replace(/\n$/, '').split('\n').length
+		assert.ok(lines <= 500, `${name} exceeds 500 lines: ${lines}`)
+	}
+})
+
+/**
+ * P0 协议产物是金样：`vendor/relay-access.mjs` 的摘要必须与记录一致；有 P0 源码的机器
+ * 还要重跑生成器逐字核对，防止手抄协议。
+ */
+test('the vendored relay access protocol matches its golden metadata', async () => {
+	const { createHash } = await import('node:crypto')
+	const { existsSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const metadata = JSON.parse((await repoFile('vendor/relay-access.sources.json')).toString('utf8'))
+	const vendor = await repoFile('vendor/relay-access.mjs')
+	assert.equal(metadata.generator, 'scripts/sync-relay-access.mjs')
+	assert.equal(metadata.outputSha256, createHash('sha256').update(vendor).digest('hex'))
+	for (const [name, digest] of Object.entries(metadata.sources)) assert.match(digest, /^[0-9a-f]{64}$/, name)
+	/* 源码目录存在时重跑生成器；不存在则只依赖已提交的金样摘要（不 skip）。 */
+	const { sourceDirectory, check } = await import('../scripts/sync-relay-access.mjs')
+	const directory = sourceDirectory()
+	if (existsSync(join(directory, 'relay-access.ts'))) await check({ directory })
+})

@@ -9,7 +9,7 @@
 // - 已发出但未扫码的旧待领码是唯一交付例外：领取成功后，先把 `phoneKey` 持久绑定到
 //   access，再通过加密 `paired` 交付一次历史 phone 凭据；交付成功后清除 pendingPhone。
 // - access 写失败不影响直连配对：领取照常完成，只是这次不交付中继材料。
-import { existsSync, lstatSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -21,6 +21,10 @@ import {
 	bindAndTakeLegacyPendingPhone, commitPairingUpgrade, isConverged, preparePairingUpgrade,
 } from './relay-pairing-migration.js'
 import { RelayDialer } from './relay-dialer.js'
+import { RelayAccessController } from './relay-access-controller.js'
+import { RelayAccessHttp } from './relay-access-http.js'
+import { echoedRelayAccess, offerCapabilities, relayAccessActivation } from './relay-access-session.js'
+import { preflightAccess, readPairingFormat, safeAccessPhase } from './relay-access-upgrade.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
 import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refreshTimeout } from './refresh-read.js'
 
@@ -97,6 +101,13 @@ export class RelayV2 {
 			// 用取值函数而不是快照：测试与迁移会替换 store 实例，拨号必须看到最新那份。
 			bridge, pairings: () => this.pairings, readAccess: () => this.access.verify(),
 			accept: (socket, mode, record, transport, onReady) => this.accept(socket, mode, record, transport, onReady),
+			canDial: () => this.converged,
+		})
+		this.http = options.http ?? new RelayAccessHttp(options.httpOptions)
+		this.controller = options.controller ?? new RelayAccessController({
+			store: this.access, http: this.http, pairings: () => this.pairings, dialer: () => this.dialer,
+			defaultOrigin: () => configuredRelayUrl(bridge), bridge, now: options.now,
+			terminate: id => this.active.get(id)?.terminate(), converged: () => this.converged,
 		})
 		// 装配层（open()）在迁移未收敛时改写这两项；默认按全新 profile 视为可写。
 		this.upgrade = { state: 'converged', reason: null }
@@ -146,6 +157,7 @@ export class RelayV2 {
 		const relay = new RelayV2(bridge, noise, { ...options, accessStore })
 		const freeze = reason => {
 			relay.upgrade = { state: 'blocked', reason }
+			relay.dialer.stopAll()
 			relay.pairings.freeze(reason)
 			bridge.log.warn('relay upgrade not converged (%s); direct pairing only and pairing writes are frozen', reason)
 		}
@@ -156,6 +168,7 @@ export class RelayV2 {
 			 */
 			relay.upgrade = { state: 'converged', reason: 'access-unpublished' }
 			relay.everPublished = false
+			try { await relay.controller.boot() } catch (error) { freeze(error?.code ?? 'access-boot-failed') }
 			return relay
 		}
 		try {
@@ -183,6 +196,11 @@ export class RelayV2 {
 			freeze('pairing-not-migrated')
 			return relay
 		}
+		// v3 前把 D1 旧形一次性迁到 P0 路由实体形状（同一 profile 锁/水位）。
+		try { await accessStore.migrate?.() } catch (error) {
+			freeze(error?.code ?? 'access-migration-failed')
+			return relay
+		}
 		const access = safeAccessPhase(accessStore)
 		// 迁移已提交但 access 不可用：区分「从未发布」与「发布后丢失」。
 		if (!access.converged) {
@@ -196,6 +214,8 @@ export class RelayV2 {
 		}
 		relay.upgrade = { state: 'converged', reason: null }
 		relay.everPublished = true
+		// v3 状态必须在拨号前迁到 P0 路由实体形状；失败只停中继，直连照常。
+		try { await relay.controller.boot() } catch (error) { freeze(error?.code ?? 'access-boot-failed') }
 		return relay
 	}
 
@@ -291,10 +311,11 @@ export class RelayV2 {
 						.catch(() => { try { socket.terminate() } catch { /* already gone */ } })
 					offered = ++this.generation
 					// 只对已认证直连 session 候选公布：手机无需向旧桥试探未知帧。
+					const capabilities = offerCapabilities(mode, transport)
 					sendControl(noise, session, socket, {
 						type: 'offer',
 						...(offersCompactReplies ? { compactReplies: true } : {}),
-						...(refreshCapability(mode, transport) ? { capabilities: { refreshRead: true } } : {}),
+						...(capabilities ? { capabilities } : {}),
 					})
 					return
 				}
@@ -348,7 +369,15 @@ export class RelayV2 {
 				this.candidates.delete(socket)
 				previous?.terminate()
 				clearTimeout(timer)
-				sendControl(noise, session, socket, { type: 'activated', ...(compactReplies ? { compactReplies: true } : {}) })
+				// 授权只发给回显严格 true、且 Noise 候选/配对/access 三方仍是同一 phoneKey 的胜出候选。
+				const latest = this.pairings.paired(id)
+				const candidateKey = noise.remotePublicKey(session)
+				if (!latest || latest.phoneKey !== record.phoneKey || candidateKey !== record.phoneKey) throw new Error('Pairing changed during activation')
+				const relayAccess = echoedRelayAccess(activation) ? this.authorization(id, candidateKey) : null
+				sendControl(noise, session, socket, { type: 'activated', ...(compactReplies ? { compactReplies: true } : {}),
+					...(relayAccess ? { relayAccess } : {}) })
+				// Wi-Fi 直连激活不代表中继可达；只有 relay transport 的激活才更新内存观测。
+				if (transport === 'relay') this.controller?.markReachable(id)
 				onReady?.()
 				void this.bridge.attach(adapter, {
 					id, label: current.label, transport,
@@ -379,7 +408,8 @@ export class RelayV2 {
 		const { record } = enrolled
 		// 交付只在这一步之后：绑定与消费同一事务，access 不可用时仍继续直连配对。
 		const delivered = deliveryMode === 'relay' ? await this.bindAndTakePendingPhone(record) : null
-		// 先建重连链再发帧：帧发不出去也不能让这台设备的中继停在起点。
+		// 先落设备策略（新领取用 defaultAllowRelay），再建重连链：帧发不出去也不能停在起点。
+		await this.controller?.registerDevice(record, { deliveryMode }).catch(() => {})
 		this.startDialer(record)
 		sendControl(this.noise, session, socket, {
 			type: 'paired', desktopId, hostname: hostname(), ...(delivered ? { relay: delivered } : {}),
@@ -430,7 +460,9 @@ export class RelayV2 {
 		for (const record of this.pairings.list()) if (record.phoneKey) this.startDialer(record)
 	}
 
-	revoke(id) {
+	async revoke(id) {
+		// 撤销持久化失败或冻结必须阻断后续删除副作用；绝不吞错继续删本地记录。
+		await this.controller?.revokePairing(id)
 		this.bridge.push?.revoke(id)
 		this.pairings.revoke(id)
 		this.bridge.attachmentUploads.revoke(id)
@@ -440,60 +472,20 @@ export class RelayV2 {
 		this.highest.delete(id)
 	}
 
+	/** 本次激活的 P0 授权投影；迁移未收敛/access 不可读时不下发。 */
+	authorization(pairId, phoneKey) {
+		if (!this.converged) return null
+		try {
+			// 一次 verify 快照同时用于 access.phoneKey 核对与授权投影。
+			return relayAccessActivation(this.access.verify(), pairId, { now: Date.now(),
+				reachability: this.controller?.reachabilityFor(pairId), phoneKey })
+		} catch { return null }
+	}
+
 	stop() {
 		this.closed = true
 		this.dialer.stopAll()
 		for (const socket of this.candidates) socket.terminate()
 		for (const socket of this.active.values()) socket.terminate()
-	}
-}
-
-/** 磁盘上的配对格式（读不到按未知处理）。 */
-function readPairingFormat(store) {
-	try { return store.load()?.format ?? 3 } catch { return null }
-}
-
-/**
- * 首启前的只读核验：只有「`access-v1.json` 不存在 **且** 水位为 0/null」才是真首建。
- *
- * 只看水位不够：水位文件可能还没来得及写、或者被删了，而 `access-v1.json` 仍在（甚至
- * 已损坏）。那说明这份 profile 发布过（或至少尝试发布过）中继授权，绝不能因为水位看起来
- * 「干净」就重建身份、放开配对写入，把现场覆盖掉。
- */
-function preflightAccess(accessStore) {
-	try {
-		// 用 `lstat` 看目录项本身：`existsSync` 跟随软链接，悬空软链接会被误判成「不存在」。
-		// 只有明确 `ENOENT` 才算不存在；悬空软链接/权限错误一律视为存在或异常。
-		try {
-			lstatSync(accessStore.file)
-			return { neverPublished: false, reason: 'access-present-without-pairings' }
-		} catch (error) {
-			if (error?.code !== 'ENOENT') return { neverPublished: false, reason: 'access-unreadable' }
-		}
-		const watermark = accessStore.loadWatermark()
-		const neverPublished = watermark.commitSeq === 0 && watermark.accessSha256 === null
-		if (neverPublished) return { neverPublished: true, reason: null }
-		return { neverPublished: false, reason: 'access-published-without-pairings' }
-	} catch {
-		return { neverPublished: false, reason: 'access-unreadable' }
-	}
-}
-
-/**
- * access 当前 phase 与「是否已收敛」；损坏/缺失都算未收敛。
- *
- * `neverPublished` 只在**水位也从未提交过**时为真：全新/纯直连 profile 的正常状态。
- */
-function safeAccessPhase(accessStore) {
-	try {
-		const state = accessStore.verify()
-		if (state === null) {
-			const watermark = accessStore.loadWatermark()
-			return { converged: false, reason: 'access-missing', neverPublished: watermark.commitSeq === 0 && watermark.accessSha256 === null }
-		}
-		if (isConverged(state)) return { converged: true, reason: null }
-		return { converged: false, reason: `migration-${state.migration?.phase ?? 'unknown'}` }
-	} catch (error) {
-		return { converged: false, reason: error?.missing ? 'access-missing' : 'access-corrupt' }
 	}
 }

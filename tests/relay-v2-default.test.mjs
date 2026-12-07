@@ -156,12 +156,12 @@ test('a runtime never dials from a format 2 pairing record when access has no ro
 test('the dialer route comes from the access record, never from the pairing record', async t => {
 	const { relay, dir } = await relayFor(t)
 	const access = new RelayAccessStore(dir)
-	await access.update(() => access.load(), state => ({ state: { ...state, policy: { ...state.policy, targetOrigin: ORIGIN } } }))
+	await access.update(() => access.load(), state => ({ state: { ...state, targetOrigin: ORIGIN, policy: { ...state.policy, enabled: true } } }))
 	const record = { id: PAIR_ID, phoneKey: KEY_B }
 	// access 里还没有这台设备：不拨号。
 	assert.equal(selectDialTarget(access.verify(), record), null)
 	await access.update(() => access.load(), state => ({ state: { ...state, devices: { ...state.devices, [PAIR_ID]: {
-		phoneKey: KEY_B, allowRelay: true, revision: 1,
+		phoneKey: KEY_B, allowRelay: true, revision: 1, selectedRoute: { kind: 'legacy', origin: ORIGIN },
 		legacy: { origin: ORIGIN, hostToken: SENTINEL.hostToken, hostResume: SENTINEL.hostResume, expiresAt: Date.now() + 60_000 },
 	} } } }))
 	const target = selectDialTarget(access.verify(), record)

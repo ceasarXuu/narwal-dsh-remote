@@ -311,6 +311,9 @@ export function acquireFileLockSync(lockPath, { waitMs = 2_000, hooks = {} } = {
 	}
 }
 
+/** 调用方是否正持有这把锁（同一进程的异步锁）：外部事务句柄只允许从这里取得。 */
+export const stateLockHeldByThisProcess = lockPath => heldLocks.get(lockPath) === 'async'
+
 export async function withStateLock(lockPath, operation, { waitMs = 2_000, hooks = {} } = {}) {
 	const deadline = Date.now() + waitMs
 	let delay = LOCK_INITIAL_BACKOFF_MS

@@ -1,12 +1,11 @@
 import { createRequire } from 'node:module'
 
 import {
-	configuredTailnetHost, pairHosts, relaySummary, replyJson, v1PairingRequest, v2PairingRequest,
+	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingRequest,
 } from './bridge-pairing.js'
-import { grantLocalWeb, localWebStatus, revokeLocalWeb } from './local-web.js?websocket-preview'
-import { MAX_PAIRINGS } from './token-store.js?device-pairing'
-import { PAIR_ID, publicPairing } from './relay-pairing-store.js'
-import { configuredRelayUrl } from './relay-v2.js'
+import { grantLocalWeb, revokeLocalWeb } from './local-web.js?websocket-preview'
+import { handleRelayAccess, handleTokens, readBody } from './pairing-panel.js'
+import { PAIR_ID } from './relay-pairing-store.js'
 import { MAX_WORKSPACE_EXPANSION_BYTES, publishWorkspaceExpansion } from './workspace-expansion.js'
 
 /* 地址与二维码职责已拆到 bridge-pairing.js；保持既有导出名不变。 */
@@ -20,12 +19,6 @@ const VERSION = (() => {
 		return 'unknown'
 	}
 })()
-
-function panelToken(token) {
-	if (!token) return null
-	const { deviceId, ...visible } = token
-	return visible
-}
 
 /** 只有本机回环才允许「首次创建令牌」的引导路径。 */
 function isLoopback(addr) {
@@ -81,22 +74,6 @@ function auditLine(ctx, event, details) {
 		import('node:fs').then((fs) => fs.appendFileSync('/tmp/narwal-audit.log', line)).catch(() => {})
 		ctx.logger('narwal-server.audit').info('%s :: %o', event, details ?? {})
 	} catch { /* logger missing in test harness */ }
-}
-
-function readBody(req, limit = Infinity) {
-	return new Promise((resolve, reject) => {
-		const chunks = []
-		let size = 0
-		req.on('data', (chunk) => {
-			size += chunk.length
-			if (size <= limit) chunks.push(chunk)
-		})
-		req.on('end', () => {
-			if (size > limit) reject(new RangeError('Request body too large'))
-			else resolve(Buffer.concat(chunks).toString('utf8'))
-		})
-		req.on('error', reject)
-	})
 }
 
 /**
@@ -222,6 +199,15 @@ export async function handlePanelRequest(bridge, req, res) {
 	}
 	const localPanel = isTrustedLocal(req) && /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers?.host ?? '')
 	const localWebPanel = localPanel && isLocalWebPanel(bridge, origin)
+	if (url.pathname === '/relay-access') {
+		if (!localPanel) return res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end()
+		try { await handleRelayAccess(bridge, req, res, { corsHeaders }) }
+		catch (error) {
+			bridge.log.warn('relay access request failed: %s', error?.message ?? String(error))
+			if (!res.headersSent) replyJson(res, { ...corsHeaders, 'cache-control': 'no-store' }, { ok: false, error: 'relay-access-failed' }, 503)
+		}
+		return
+	}
 	if (req.method === 'POST' && url.pathname === '/local-web') {
 		if (!localWebPanel) return res.writeHead(403, corsHeaders).end()
 		return updateLocalWeb(bridge, req, res, corsHeaders)
@@ -364,87 +350,8 @@ export async function handlePanelRequest(bridge, req, res) {
 			return
 		}
 		if (url.pathname === '/tokens') {
-			if (req.method === 'GET') {
-				const relayOrigin = configuredRelayUrl(bridge)
-				replyJson(res, corsHeaders, {
-				pairHost: pairHosts(bridge)[0],
-				/*
-				 * 面板展示的默认中继 origin；只表示入口，绝不代表已兑换的凭据。
-				 * 非法配置不回显（字段直接省略），避免把带凭据的原值带到面板。
-				 */
-				...(relayOrigin ? { relayUrl: relayOrigin } : {}),
-				tokens: [...bridge.store.list().map(panelToken), ...(v2?.pairings.list().map(record => ({
-					// 迁移未收敛时不展示归档出来的中继效果：那还不是已发布的授权。
-					...publicPairing(record, v2?.converged ? relaySummary(v2, record) : null),
-					...(localWebPanel && record.phoneKey ? { localWeb: localWebStatus(bridge, record.id) } : {}),
-				})) ?? [])],
-					maxPairings: MAX_PAIRINGS,
-				})
-				return
-			}
-			let body
-			try {
-				body = JSON.parse(await readBody(req))
-			} catch {
-				body = {}
-			}
-			if (bridge.stopping || res.destroyed) return
-			if (body?.action === 'create') {
-				/*
-				 * D2-A：配对邀请里不再有任何中继凭据或邀请码。
-				 * - `relay` 缺省或显式 `null` 继续受理（旧调用的空值）；
-				 * - 带凭据/邀请的 `relay` 一律明确拒绝，绝不静默忽略后继续发一张会「看起来
-				 *   能走中继」的码。
-				 */
-				if (body.relay != null) return replyJson(res, corsHeaders, { ok: false, error: 'relay-invite-unavailable' }, 422)
-				if (v2) {
-					// 迁移未收敛：快照必须保持原样，明确告诉面板「暂时不能新增配对」。
-					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
-					let created
-					try { created = await v2.create(body.label) }
-					catch (error) {
-						if (error?.code === 'PAIRING_FROZEN') return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
-						return replyJson(res, corsHeaders, { ok: false, error: 'pairing-unavailable' }, 422)
-					}
-					if (!created) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-limit' }, 409)
-					return replyJson(res, corsHeaders, publicPairing(created))
-				}
-				/* Noise 运行时不可用时的旧直连兜底：只发 v1 令牌，依旧不含中继材料。 */
-				const token = bridge.store.create(body?.label)
-				if (!token) {
-					replyJson(res, corsHeaders, { ok: false, error: 'pairing-limit' }, 409)
-					return
-				}
-				auditLine(bridge.ctx, 'token/create', { id: token.id, label: token.label, byToken: matched.id, at: Date.now() })
-				replyJson(res, corsHeaders, token)
-				return
-			}
-			if (body?.action === 'relabel' && typeof body?.id === 'string') {
-				if (v2?.pairings.list().some(record => record.id === body.id)) {
-					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
-					const relabeled = v2.pairings.relabel(body.id, body.label)
-					return replyJson(res, corsHeaders, { ok: true, token: publicPairing(relabeled, relaySummary(v2, relabeled)) })
-				}
-				auditLine(bridge.ctx, 'token/relabel', { id: body.id, next: String(body?.label ?? '').slice(0, 24), byToken: matched.id, at: Date.now() })
-				const updated = bridge.store.relabel?.(body.id, body?.label) ?? null
-				replyJson(res, corsHeaders, { ok: true, token: panelToken(updated) })
-				return
-			}
-			if (body?.action === 'revoke' && typeof body?.id === 'string') {
-				if (v2?.pairings.list().some(record => record.id === body.id)) {
-					if (!v2.converged) return replyJson(res, corsHeaders, { ok: false, error: 'pairing-frozen' }, 503)
-					revokeLocalWeb(bridge, body.id)
-					v2.revoke(body.id)
-					return replyJson(res, corsHeaders, { ok: true })
-				}
-				auditLine(bridge.ctx, 'token/revoke', { id: body.id, byToken: matched.id, at: Date.now() })
-				bridge.store.revoke?.(body.id)
-				bridge.killDevicesByTokenId(body.id, 'token revoked')
-				replyJson(res, corsHeaders, { ok: true })
-				return
-			}
-			res.writeHead(400, corsHeaders)
-			res.end()
+			await handleTokens(bridge, req, res, { corsHeaders, localPanel, localWebPanel, v2,
+				audit: (event, details) => auditLine(bridge.ctx, event, details) })
 			return
 		}
 		/* /qr.svg */

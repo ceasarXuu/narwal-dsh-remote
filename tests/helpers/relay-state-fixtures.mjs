@@ -53,7 +53,8 @@ export const format2State = () => ({
 			relay: relayBranch(Date.now() + 600_000) }],
 })
 
-export const device = (overrides = {}) => ({ phoneKey: PHONE_KEY, allowRelay: true, authorityId: newAuthorityId(), revision: 1, ...overrides })
+export const device = (overrides = {}) => ({ phoneKey: PHONE_KEY, allowRelay: true, authorityState: 'granted',
+	selectedRoute: 'none', authorityId: newAuthorityId(), revision: 1, ...overrides })
 
 /** 按「目标文件 + 写点」注入崩溃：只有命中时抛错，其它写点正常完成并记账。 */
 export function crashHooks(target, point, hits = []) {
@@ -77,7 +78,7 @@ export async function accessProfile(t, devices) {
 	const profile = await tempProfile(t)
 	const store = new RelayAccessStore(profile)
 	await store.update(() => store.load(), current => ({ state: { ...current,
-		policy: { ...current.policy, targetOrigin: ORIGIN }, ...(devices ? { devices } : {}) } }))
+		targetOrigin: ORIGIN, ...(devices ? { devices } : {}) } }))
 	return { profile, store }
 }
 
@@ -102,7 +103,7 @@ export const KILL = "process.kill(process.pid, 'SIGKILL')"
 export const PRELUDE = `const { RelayAccessStore } = await load('relay-access-store.js')`
 export const SCRIPT_PUBLISH = `${PRELUDE}
 const store = new RelayAccessStore(M.profile, { hooks: { publishAfterWatermark: () => ${KILL} } })
-await store.update(() => store.load(), () => ({ format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true, targetOrigin: '${ORIGIN}' }, accounts: {}, devices: {}, pendingOps: [], receipts: [] }))`
+await store.update(() => store.load(), () => ({ format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: '${ORIGIN}', accountsByOrigin: {}, accessRoutes: {}, devices: {}, pendingOps: [], receipts: [] }))`
 export const SCRIPT_MIGRATE = `${PRELUDE}
 const { commitPairingUpgrade, preparePairingUpgrade } = await load('relay-pairing-migration.js')
 const access = new RelayAccessStore(M.profile)
