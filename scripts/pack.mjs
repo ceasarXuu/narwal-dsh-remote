@@ -4,6 +4,7 @@ import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, r
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { transform } from 'esbuild'
 import { BOOTSTRAP_FILES } from '../runtime-updates.js'
 import { buildClient } from './build-client.mjs'
 import { checkArtifact } from './check-client.mjs'
@@ -72,14 +73,17 @@ try {
     ...BOOTSTRAP_FILES.filter(file => !['client.js', 'cordis.patch.yml', 'package.json'].includes(file)),
     ...pkg.narwalRuntime.files,
   ]
-  for (const file of runtimeFiles) {
+  await Promise.all(runtimeFiles.map(async file => {
     const output = join(staging, file)
-    execFileSync('npm', [
-      'exec', '--yes', '--registry=https://registry.npmjs.org', '--package=terser@5.51.2', '--',
-      'terser', output, '--compress', '--mangle', '--comments', 'some', '--output', output,
-    ], { stdio: 'inherit' })
-    execFileSync(process.execPath, ['--check', output], { stdio: 'inherit' })
-  }
+    const { code } = await transform(readFileSync(output, 'utf8'), {
+      loader: 'js',
+      format: 'esm',
+      minify: true,
+      legalComments: 'inline',
+      sourcefile: file,
+    })
+    writeFileSync(output, code)
+  }))
 
   if (noiseDirectory === undefined) delete pkg.private
   delete pkg.scripts
