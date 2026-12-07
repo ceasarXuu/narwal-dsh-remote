@@ -1,7 +1,7 @@
 import { once } from 'node:events'
 import { createServer, STATUS_CODES } from 'node:http'
 import { hostname } from 'node:os'
-import { supportsArtifactDownloads } from './artifact-downloads.js'
+import { createArtifactDownloads, supportsArtifactDownloads } from './artifact-downloads.js'
 import { AttachmentUploads } from './attachment-uploads.js'
 import { configuredTailnetHost, handlePanelRequest } from './bridge-panel.js?websocket-preview'
 import { handleDeviceFrame } from './bridge-rpc.js?attachment-upload'
@@ -21,6 +21,24 @@ import { TodayTokenUsage } from './token-usage.js'
 import { openQuestionEvents, watchPendingQuestions } from './user-questions.js?event-result-args'
 const SESSION_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity', 'api-session/error']
 
+/**
+ * #15 D1 hello capabilities. Thumbnails need the encrypted transport and a
+ * working local backend; fidelity uploads are advertised independently and only
+ * when the resumable upload path is present.
+ */
+export function helloCapabilities(bridge, transport) {
+	const supported = Boolean(bridge.artifacts?.supports?.(bridge.ctx)) || supportsArtifactDownloads(bridge.ctx)
+	const artifactDownloads = Boolean(transport) && supported
+	const imageVariants = artifactDownloads && bridge.artifacts?.imageVariants === true
+		&& bridge.artifacts?.thumbnails?.available !== false
+	const resumable = Boolean(transport) && bridge.attachmentUploads.available === true
+	return {
+		artifactDownloads,
+		...(imageVariants && { imageVariants: 1 }),
+		...(resumable && { resumableUploads: true, binaryUploads: true, originalImageUploads: 1 }),
+	}
+}
+
 class NarwalBridge {
 	constructor(ctx, config, deps) {
 		const { avatarVersion, ...account } = readDesktopAccount()
@@ -36,6 +54,7 @@ class NarwalBridge {
 		this.traffic = new TrafficUsage(this.store.dir, this.log)
 		this.todayTokenUsage = new TodayTokenUsage(ctx)
 		this.attachmentUploads = new AttachmentUploads(this)
+		this.artifacts = createArtifactDownloads()
 		this.devices = new Map()
 		this.maidRequests = new Set()
 		this.stopping = false
@@ -204,9 +223,9 @@ class NarwalBridge {
 		this.traffic.close()
 		this.todayTokenUsage.close()
 		this.log.info('bridge stopped; devices disposed')
-		return this.stopTask = Promise.allSettled([this.stopTask, this.attachmentUploads.close(), ...this.maidRequests])
-			.then(([server, uploads]) => {
-				for (const result of [server, uploads]) if (result.status === 'rejected') throw result.reason
+		return this.stopTask = Promise.allSettled([this.stopTask, this.attachmentUploads.close(), this.artifacts.close(), ...this.maidRequests])
+			.then(([server, uploads, artifacts]) => {
+				for (const result of [server, uploads, artifacts]) if (result.status === 'rejected') throw result.reason
 			})
 	}
 
@@ -336,8 +355,7 @@ class NarwalBridge {
 			payload: {
 				sessionId, label: device.label, host: this.hostLabel(), hostname: hostname(),
 				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, workspaceExpansion: true, compactHeartbeat: true, maid: Boolean(transport), localWeb: Boolean(transport), desktopId: this.store.getDesktopId(),
-				artifactDownloads: Boolean(transport) && supportsArtifactDownloads(this.ctx),
-				...(transport && this.attachmentUploads.available && { resumableUploads: true, binaryUploads: true }),
+				...helloCapabilities(this, transport),
 				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
 				maidSessionId: transport ? this.ctx.get('maidConversation')?.sessionId : undefined,
 			},

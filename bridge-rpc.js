@@ -17,6 +17,21 @@ function streamLog(event, details) {
 		import('node:fs').then((fs) => fs.appendFileSync('/tmp/narwal-stream.log', line)).catch(() => {})
 	} catch { }
 }
+const ARTIFACT_RPC_TIMEOUT_MS = 8000
+
+/** A unary artifact RPC is cancelled when its secure socket closes. */
+function artifactRequest(device) {
+	const controller = new AbortController()
+	const onClose = () => controller.abort()
+	try { device?.socket?.once?.('close', onClose) } catch { /* not an EventEmitter */ }
+	return {
+		signal: controller.signal,
+		deadline: Date.now() + ARTIFACT_RPC_TIMEOUT_MS,
+		done() {
+			try { device?.socket?.off?.('close', onClose) } catch { /* not an EventEmitter */ }
+		},
+	}
+}
 
 export function handleDeviceFrame(bridge, device, text) {
 	if (bridge.stopping || device.disposed) return
@@ -96,11 +111,12 @@ export function handleDeviceFrame(bridge, device, text) {
 			sendResult({ id, ok: false, error: { code: 'narwal/artifact-unavailable', message: '请使用加密配对后下载文件。' } })
 			return
 		}
-		void invokeArtifactDownload(bridge.ctx, method, args).then(value => {
+		const request = artifactRequest(device)
+		void invokeArtifactDownload(bridge.ctx, method, args, bridge.artifacts?.thumbnails, request).then(value => {
 			sendResult({ id, ok: true, value })
 		}).catch(error => {
 			sendResult({ id, ok: false, error: { code: error.code, message: error.message } })
-		})
+		}).finally(() => request.done())
 		return
 	}
 	if (ns === 'narwal' && method === 'attachmentUpload') {

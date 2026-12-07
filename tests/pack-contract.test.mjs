@@ -256,3 +256,23 @@ test('the vendored relay access protocol matches its golden metadata', async () 
 	const directory = sourceDirectory()
 	if (existsSync(join(directory, 'relay-access.ts'))) await check({ directory })
 })
+
+/**
+ * #15 D1：缩略图/图片类型模块必须同时随整包和 overlay 发布。它们被
+ * `artifact-downloads.js` / `attachment-uploads.js` 静态 import，漏掉任一份清单
+ * 都会让旧手机请求原件或新手机请求缩略图时在 import 阶段直接失败。
+ */
+test('#15 D1 thumbnail and image-type modules ship in both manifests', async () => {
+	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
+	const modules = ['artifact-thumbnails.js', 'artifact-thumbnails-macos.js', 'image-file-types.js']
+	const missing = modules.flatMap(name => [
+		...(pkg.files.includes(name) ? [] : [`files: ${name}`]),
+		...(pkg.narwalRuntime.files.includes(name) ? [] : [`narwalRuntime.files: ${name}`]),
+	])
+	assert.deepEqual(missing, [])
+	for (const name of modules) {
+		const text = (await repoFile(name)).toString('utf8')
+		assert.ok(text.length > 0, `missing packaged file: ${name}`)
+		assert.ok(text.replace(/\n$/, '').split('\n').length <= 500, `${name} exceeds 500 lines`)
+	}
+})

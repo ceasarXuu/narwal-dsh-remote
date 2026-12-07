@@ -3,6 +3,13 @@ import { createReadStream } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 
+import {
+	detectImageMediaType,
+	isOriginalImageMediaType,
+	mediaTypeMatchesImage,
+	normalizeImageFileName,
+} from './image-file-types.js'
+
 const ID = /^[A-Za-z0-9._:-]{1,128}$/
 const CHUNK_BYTES = 11_250
 const FILE_LIMIT = 32 * 1024 * 1024
@@ -14,6 +21,7 @@ const PAIR_RECORDS = 32
 const TOTAL_RECORDS = 128
 const TTL_MS = 10 * 60_000
 const RUN_DIR = /^run-([1-9]\d{0,9})-[A-Za-z0-9]{6}$/
+const HEAD_BYTES = 64 * 1024
 
 function uploadError(reason, message) {
 	return Object.assign(new Error(message), { code: `narwal/upload-${reason}` })
@@ -35,11 +43,15 @@ function missing() {
 	return uploadError('missing', '附件暂存已失效。请重新开始上传。')
 }
 
-function details({ name, size, mediaType }) {
-	if (typeof name !== 'string' || !name.trim() || name.length > 255 || /[\u0000-\u001f\u007f]/u.test(name) ||
-		!Number.isSafeInteger(size) || size < 0 || (mediaType !== undefined && mediaType !== 'image/jpeg')) throw badRequest()
+function details({ name, size, mediaType, preserveOriginal }) {
+	if (typeof name !== 'string' || !name.trim() || name.length > 4096 || /[\u0000-\u001f\u007f]/u.test(name) ||
+		!Number.isSafeInteger(size) || size < 0) throw badRequest()
+	if (preserveOriginal !== undefined && typeof preserveOriginal !== 'boolean') throw badRequest()
+	if (preserveOriginal === true) {
+		if (!isOriginalImageMediaType(mediaType)) throw badRequest()
+	} else if (mediaType !== undefined && mediaType !== 'image/jpeg') throw badRequest()
 	if (size > FILE_LIMIT) throw uploadError('limit', '单个附件不能超过 32 MiB。')
-	return { name, size, mediaType }
+	return { name, size, mediaType, preserveOriginal: preserveOriginal === true }
 }
 
 function decodeChunk({ offset, data }) {
@@ -123,7 +135,8 @@ export class AttachmentUploads {
 		if (action === 'open') {
 			const meta = details(args)
 			if (!upload) upload = this.reserve(key, pairId, sessionId, meta)
-			if (upload.name !== meta.name || upload.size !== meta.size || upload.mediaType !== meta.mediaType) throw conflict()
+			if (upload.requestName !== meta.name || upload.size !== meta.size || upload.mediaType !== meta.mediaType ||
+				upload.preserveOriginal !== meta.preserveOriginal) throw conflict()
 		}
 		if (!upload || upload.controller.signal.aborted) throw missing()
 		if (upload.queued >= 4) throw uploadError('limit', '附件当前有过多未完成的请求。')
@@ -153,7 +166,7 @@ export class AttachmentUploads {
 			throw uploadError('limit', '桌面附件暂存已满。请取消未完成的附件上传或稍后重试。')
 		}
 		const upload = {
-			key, pairId, sessionId, ...meta, offset: 0, queued: 0,
+			key, pairId, sessionId, ...meta, requestName: meta.name, offset: 0, queued: 0,
 			pending: Promise.resolve(), controller: new AbortController(), expiresAt: Date.now() + TTL_MS,
 		}
 		this.entries.set(key, upload)
@@ -206,20 +219,53 @@ export class AttachmentUploads {
 		return position(upload)
 	}
 
+	async readHead(upload, length) {
+		if (!length) return Buffer.alloc(0)
+		const handle = await this.stage(upload)
+		const head = Buffer.alloc(length)
+		let read = 0
+		while (read < length) {
+			const { bytesRead } = await handle.read(head, read, length - read, read)
+			if (!bytesRead) break
+			read += bytesRead
+		}
+		return head.subarray(0, read)
+	}
+
+	async verifyOriginal(upload) {
+		const prefix = await this.readHead(upload, Math.min(upload.size, 16))
+		let length = prefix.length
+		if (prefix.length >= 16 && prefix.toString('latin1', 4, 8) === 'ftyp') {
+			const declared = prefix.readUInt32BE(0)
+			if (declared >= 16) length = Math.min(upload.size, declared, HEAD_BYTES)
+		}
+		const head = length > prefix.length ? await this.readHead(upload, length) : prefix
+		const detected = detectImageMediaType(head)
+		if (!detected || !mediaTypeMatchesImage(upload.mediaType, detected)) {
+			throw uploadError('media-type', '文件内容与声明的图片类型不一致。')
+		}
+		const corrected = normalizeImageFileName(upload.name, detected)
+		if (Buffer.byteLength(corrected, 'utf8') > 255) throw badRequest()
+		upload.name = corrected
+	}
+
 	async finish(upload) {
 		if (upload.receiptId) return position(upload)
 		if (upload.offset !== upload.size) throw conflict()
 		const service = this.service
 		if (!service) throw unavailable()
 		await this.stage(upload)
+		if (upload.preserveOriginal) await this.verifyOriginal(upload)
 		const { sessionId, name, mediaType, controller: { signal } } = upload
 		const data = createReadStream(upload.path, { signal })
 		// An abort before DSH starts iterating still belongs to this request.
 		data.on('error', () => {})
 		try {
-			const result = mediaType
-				? await service.uploadImageStream({ sessionId, data, name, mediaType, signal })
-				: await service.uploadStream({ sessionId, data, name, signal })
+			const result = upload.preserveOriginal
+				? await service.uploadStream({ sessionId, data, name, mediaType, signal })
+				: mediaType
+					? await service.uploadImageStream({ sessionId, data, name, mediaType, signal })
+					: await service.uploadStream({ sessionId, data, name, signal })
 			if (typeof result?.receiptId !== 'string' || !result.receiptId) throw unavailable()
 			upload.receiptId = result.receiptId
 		} finally { data.destroy() }

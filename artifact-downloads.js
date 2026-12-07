@@ -3,8 +3,12 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath } from 'node:fs/promises'
 import { isAbsolute, posix, win32 } from 'node:path'
 
+import { createArtifactThumbnails, isThumbnailUnavailable, THUMBNAIL_MAX_EDGE } from './artifact-thumbnails.js'
+import { imageExtension, isImageMediaType } from './image-file-types.js'
+
 const CHUNK_BYTES = 256 * 1024
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
+const RPC_TIMEOUT_MS = 8000
 const ATTACHMENT_ID = /^sha256:[a-f0-9]{64}$/
 const SESSION_ID = /^[\w.:-]{1,512}$/
 const UNSAFE_PATH_CHARACTERS = /[\u0000-\u001f\u007f]/u
@@ -19,9 +23,6 @@ const MIME_TYPES = new Map(Object.entries({
 	'.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 	'.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 }))
-const IMAGE_EXTENSIONS = new Map([
-	['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/webp', 'webp'], ['image/gif', 'gif'],
-])
 
 function artifactError(reason, message) {
 	return Object.assign(new Error(message), { code: `narwal/artifact-${reason}` })
@@ -41,9 +42,70 @@ function mimeType(name) {
 
 function metadata(name, contentType, size, ...identity) {
 	if (!Number.isSafeInteger(size) || size < 0) throw unavailable()
-	if (size > MAX_ARTIFACT_BYTES) throw artifactError('too-large', '文件超过 128 MiB 下载上限。')
 	const version = createHash('sha256').update(JSON.stringify(identity)).digest('base64url')
 	return { name, mimeType: contentType, size, version, rangeReads: true }
+}
+
+function originalSizeAllowed(size) {
+	return size <= MAX_ARTIFACT_BYTES
+}
+
+function thumbnailName(name, mimeType) {
+	const stem = name.replace(/\.[^./\\]+$/, '') || 'image'
+	return `${stem}.thumbnail.${mimeType === 'image/png' ? 'png' : 'jpg'}`
+}
+
+function unavailableThumbnail(meta, reason) {
+	return {
+		name: meta.name,
+		mimeType: meta.mimeType,
+		size: 0,
+		version: meta.version,
+		variant: 'thumbnail',
+		maxEdge: THUMBNAIL_MAX_EDGE,
+		originalSize: meta.size,
+		originalDownloadable: originalSizeAllowed(meta.size),
+		downloadable: false,
+		reason,
+	}
+}
+
+function thumbnailRequest(source, signal, deadline) {
+	const { meta, key, readSource } = source
+	return { key, version: meta.version, size: meta.size, mediaType: meta.mimeType, readSource, signal, deadline }
+}
+
+function requestThumbnail(thumbnails, request) {
+	return typeof thumbnails.get === 'function' ? thumbnails.get(request) : thumbnails.thumbnail(request)
+}
+
+async function thumbnailFor(thumbnails, source, signal, deadline) {
+	const { meta } = source
+	if (!isImageMediaType(meta.mimeType)) return unavailableThumbnail(meta, 'not-image')
+	try {
+		const thumb = await requestThumbnail(thumbnails, thumbnailRequest(source, signal, deadline))
+		return {
+			name: thumbnailName(meta.name, thumb.mimeType),
+			mimeType: thumb.mimeType,
+			size: thumb.size,
+			version: meta.version,
+			variant: 'thumbnail',
+			maxEdge: THUMBNAIL_MAX_EDGE,
+			originalSize: meta.size,
+			originalDownloadable: originalSizeAllowed(meta.size),
+			downloadable: true,
+			width: thumb.width,
+			height: thumb.height,
+			variantVersion: thumb.variantVersion,
+		}
+	} catch (error) {
+		if (isThumbnailUnavailable(error)) {
+			if (error.reason === 'aborted' || signal?.aborted) throw artifactError('unavailable', '缩略图请求已取消。')
+			return unavailableThumbnail(meta, error.reason)
+		}
+		if (typeof error?.code === 'string' && error.code.startsWith('narwal/artifact-')) throw error
+		throw signal?.aborted ? artifactError('unavailable', '缩略图请求已取消。') : error
+	}
 }
 
 function requestReference({ sessionId, ref }) {
@@ -86,8 +148,8 @@ async function workspaceFile(ctx, sessionId, path, signal) {
 	const active = ctx.get('sessions')?.get(sessionId)?.header
 	const header = active ?? (await ctx.get('sessionPersistence')?.stat(sessionId, { signal }))?.header
 	if (!fs || typeof header?.cwd !== 'string' || !header.cwd) throw unavailable()
-	const locate = () => resolveWorkspaceFile(fs, header.cwd, path, signal)
-	const { target, pathOnHost, name, info } = await locate()
+	const locate = readSignal => resolveWorkspaceFile(fs, header.cwd, path, readSignal)
+	const { target, pathOnHost, name, info } = await locate(signal)
 	const local = fs.processPathFromHostPath?.(pathOnHost) === pathOnHost
 	if (!local) throw unavailable()
 	const native = await lstat(pathOnHost, { bigint: true })
@@ -95,10 +157,11 @@ async function workspaceFile(ctx, sessionId, path, signal) {
 	const identity = fileIdentity(native)
 	const meta = metadata(name, mimeType(name), info.size, sessionId, target.targetKey, info.version, identity)
 	return {
+		key: `path:${sessionId}:${pathOnHost}:${target.targetKey}`,
 		meta,
-		async read(offset, length) {
-			const data = await readLocalRange(pathOnHost, identity, offset, length, signal)
-			const current = await locate()
+		async readSource(offset, length, readSignal = signal) {
+			const data = await readLocalRange(pathOnHost, identity, offset, length, readSignal)
+			const current = await locate(readSignal)
 			if (current.target.targetKey !== target.targetKey || current.info.version !== info.version) throw changed()
 			return data
 		},
@@ -158,45 +221,103 @@ async function attachmentFile(ctx, sessionId, attachmentId, signal) {
 	const store = ctx.get('attachments')
 	if (!block || !store) throw unavailable()
 	const ref = block.attachment
-	const extension = block.type === 'image' ? IMAGE_EXTENSIONS.get(ref.mediaType) : undefined
-	const path = extension ? store.imageHostPath?.(ref) : store.fileHostPath?.(ref)
+	const extension = block.type === 'image' ? imageExtension(ref.mediaType) : undefined
+	const path = extension
+		? store.imageHostPath?.(ref) ?? store.fileHostPath?.(ref)
+		: store.fileHostPath?.(ref)
 	if (typeof path !== 'string' || !isAbsolute(path)) throw unavailable()
 	const info = await lstat(path, { bigint: true })
 	if (!info.isFile() || !Number.isSafeInteger(ref.bytes) || info.size !== BigInt(ref.bytes)) throw unavailable()
 	const name = typeof ref.name === 'string' && ref.name ? win32.basename(ref.name) : extension ? `image.${extension}` : 'file'
 	const identity = fileIdentity(info)
 	const meta = metadata(name, extension ? ref.mediaType : mimeType(name), ref.bytes, sessionId, attachmentId, identity)
-	return { meta, read: (offset, length) => readLocalRange(path, identity, offset, length, signal) }
+	return {
+		key: `attachment:${sessionId}:${attachmentId}`,
+		meta,
+		readSource: (offset, length, readSignal = signal) => readLocalRange(path, identity, offset, length, readSignal),
+	}
 }
 
 export function supportsArtifactDownloads(ctx) {
-	return typeof ctx.get('fs')?.lstat === 'function' && typeof ctx.get('sessionQuery')?.observeSession === 'function'
+	return typeof ctx?.get === 'function' && typeof ctx.get('fs')?.lstat === 'function'
+		&& typeof ctx.get('sessionQuery')?.observeSession === 'function'
 }
 
-export async function invokeArtifactDownload(ctx, method, args) {
+let fallbackThumbnails
+
+export function createArtifactDownloads({ thumbnails, ...thumbnailOptions } = {}) {
+	const service = thumbnails ?? createArtifactThumbnails(thumbnailOptions)
+	return {
+		thumbnails: service,
+		supports(ctx) { return supportsArtifactDownloads(ctx) },
+		get imageVariants() { return Boolean(service.available) },
+		invoke(ctx, method, args) { return invokeArtifactDownload(ctx, method, args, service) },
+		async close() { await service.close?.() },
+	}
+}
+
+function requestContext(options) {
+	const external = options instanceof AbortSignal ? options
+		: typeof options?.signal?.aborted === 'boolean' ? options.signal : undefined
+	const timeoutMs = Number.isSafeInteger(options?.timeoutMs) ? Math.max(1, options.timeoutMs) : RPC_TIMEOUT_MS
+	const deadline = Number.isSafeInteger(options?.deadline) ? options.deadline : Date.now() + timeoutMs
+	const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+	return { signal: external ? AbortSignal.any([external, timeout]) : timeout, deadline }
+}
+
+export async function invokeArtifactDownload(ctx, method, args, thumbnails, options) {
 	const { sessionId, ref } = requestReference(args)
-	const { offset, version, length = CHUNK_BYTES } = args
+	const { offset, version, length = CHUNK_BYTES, variantVersion } = args
+	const variant = args.variant
+	if (variant !== undefined && variant !== 'thumbnail') throw artifactError('bad-request', '无效的文件变体。')
 	const isRead = method === 'readArtifact'
 	if (isRead && (!Number.isSafeInteger(offset) || offset < 0 || typeof version !== 'string' || version.length !== 43
 		|| !Number.isSafeInteger(length) || length < 1 || length > CHUNK_BYTES)) {
 		throw artifactError('bad-request', '无效的文件分段。')
 	}
-	const signal = AbortSignal.timeout(8000)
+	const service = thumbnails ?? (fallbackThumbnails ??= createArtifactThumbnails())
+	const { signal, deadline } = requestContext(options)
 	try {
-		const { meta, read } = ref.kind === 'path'
+		const source = ref.kind === 'path'
 			? await workspaceFile(ctx, sessionId, ref.path, signal)
 			: await attachmentFile(ctx, sessionId, ref.attachmentId, signal)
-		if (!isRead) return meta
+		const { meta } = source
+		if (!isRead) {
+			if (variant !== 'thumbnail') {
+				if (!originalSizeAllowed(meta.size)) throw artifactError('too-large', '文件超过 128 MiB 下载上限。')
+				return meta
+			}
+			return await thumbnailFor(service, source, signal, deadline)
+		}
+		if (variant !== 'thumbnail') {
+			if (!originalSizeAllowed(meta.size)) throw artifactError('too-large', '文件超过 128 MiB 下载上限。')
+			if (version !== meta.version) throw changed()
+			if (offset > meta.size) throw artifactError('bad-request', '文件分段超出了文件末尾。')
+			const bytesToRead = Math.min(length, meta.size - offset)
+			if (!bytesToRead) return { data: '' }
+			const bytes = await source.readSource(offset, bytesToRead, signal)
+			if (bytes?.byteLength !== bytesToRead) throw changed()
+			const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+			return { data: args.encoding === 'binary' ? data : data.toString('base64') }
+		}
 		if (version !== meta.version) throw changed()
-		if (offset > meta.size) throw artifactError('bad-request', '文件分段超出了文件末尾。')
-		const bytesToRead = Math.min(length, meta.size - offset)
+		let thumb
+		try {
+			thumb = await requestThumbnail(service, thumbnailRequest(source, signal, deadline))
+		} catch (error) {
+			if (isThumbnailUnavailable(error)) throw artifactError('unavailable', '缩略图不可用，请读取原件。')
+			if (typeof error?.code === 'string' && error.code.startsWith('narwal/artifact-')) throw error
+			throw error
+		}
+		if (variantVersion !== thumb.variantVersion) throw changed()
+		if (offset > thumb.size) throw artifactError('bad-request', '文件分段超出了缩略图末尾。')
+		const bytesToRead = Math.min(length, thumb.size - offset)
 		if (!bytesToRead) return { data: '' }
-		const bytes = await read(offset, bytesToRead)
-		if (bytes?.byteLength !== bytesToRead) throw changed()
-		const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+		const data = thumb.bytes.subarray(offset, offset + bytesToRead)
 		return { data: args.encoding === 'binary' ? data : data.toString('base64') }
 	} catch (error) {
 		if (typeof error?.code === 'string' && error.code.startsWith('narwal/artifact-')) throw error
+		if (isThumbnailUnavailable(error)) throw artifactError('unavailable', '缩略图不可用，请读取原件。')
 		throw unavailable()
 	}
 }
