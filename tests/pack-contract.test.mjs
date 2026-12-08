@@ -6,11 +6,14 @@
 //
 // 运行：node --test 'tests/**/*.test.mjs'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { classifyRelease, normalizeBootstrap } from '../runtime-updates.js'
 import { buildClient } from '../scripts/build-client.mjs'
@@ -275,4 +278,188 @@ test('#15 D1 thumbnail and image-type modules ship in both manifests', async () 
 		assert.ok(text.length > 0, `missing packaged file: ${name}`)
 		assert.ok(text.replace(/\n$/, '').split('\n').length <= 500, `${name} exceeds 500 lines`)
 	}
+})
+
+/**
+ * #11 Phase 2 D2：#4 的拆分模块与 #5 的区间模块必须同时随整包和 overlay 发布；
+ * 运行时入口与投影模块必须真的接到这些文件，避免清单更新了但代码没接线。
+ */
+test('#11 D2 local-web wire/gzip and summary-gap modules ship in both manifests', async () => {
+	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
+	const modules = ['local-web.js', 'local-web-http.js', 'local-web-wire.js', 'local-web-socket.js',
+		'session-summary-gap.js', 'session-transcript.js']
+	const missing = modules.flatMap(name => [
+		...(pkg.files.includes(name) ? [] : [`files: ${name}`]),
+		...(pkg.narwalRuntime.files.includes(name) ? [] : [`narwalRuntime.files: ${name}`]),
+	])
+	assert.deepEqual(missing, [])
+	for (const name of modules) {
+		const text = (await repoFile(name)).toString('utf8')
+		assert.ok(text.length > 0, `missing packaged file: ${name}`)
+		assert.ok(text.replace(/\n$/, '').split('\n').length <= 500, `${name} exceeds 500 lines`)
+	}
+})
+
+/**
+ * 结果导向：不靠源码正则猜接线，也不只调用辅助函数。解压 `scripts/pack.mjs`
+ * 的 tar 包后，从产物里的真实 `bridge-rpc.js` 入口发起 RPC，验证 localWeb wire
+ * 与 summary gap 的响应；只要入口接线被移除，这些断言就会失败。
+ */
+test('the unpacked artifact answers real RPC calls through bridge-rpc.js', { timeout: 120_000 }, async t => {
+	const out = await mkdtemp(join(tmpdir(), 'narwal-pack-out-'))
+	const cache = await mkdtemp(join(tmpdir(), 'narwal-pack-cache-'))
+	t.after(() => rm(out, { recursive: true, force: true }))
+	t.after(() => rm(cache, { recursive: true, force: true }))
+	const env = { ...process.env, npm_config_cache: cache }
+	delete env.NARWAL_NOISE_DIR
+	const root = fileURLToPath(new URL('../', import.meta.url))
+	execFileSync(process.execPath, [join(root, 'scripts/pack.mjs'), out], { env, stdio: 'ignore' })
+
+	const tarball = (await readdir(out)).find(name => name.endsWith('.tgz'))
+	assert.ok(tarball, 'pack must produce a tarball')
+	const files = await readTar(await readFile(join(out, tarball)))
+	const directory = join(out, 'package')
+	for (const [name, bytes] of files) {
+		const path = join(directory, name)
+		await mkdir(dirname(path), { recursive: true })
+		await writeFile(path, bytes)
+	}
+	const load = name => import(pathToFileURL(join(directory, name)).href)
+
+	/* localWeb 的 RPC 入口：真实 HTTP 上游 + 解包后的 bridge-rpc。 */
+	const body = Buffer.from('packed wire body')
+	const server = createServer((_request, response) => {
+		response.writeHead(200, { 'content-length': String(body.length), 'content-type': 'text/plain' })
+		response.end(body)
+	})
+	await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+	t.after(() => new Promise(resolve => server.close(resolve)))
+	const port = server.address().port
+	const wire = await load('local-web-wire.js')
+	const rpc = await load('bridge-rpc.js')
+	assert.equal(typeof rpc.handleDeviceFrame, 'function')
+
+	const sent = []
+	const invoked = []
+	const grant = {
+		port, expiresAt: Date.now() + 60_000, fromLink: false,
+		responses: new Map(), sockets: new Map(), wire: 0,
+	}
+	const bridge = {
+		stopping: false, devices: new Map(),
+		deps: {
+			invoke: async request => {
+				invoked.push(request)
+				return {
+					records: [
+						{ type: 'event', event: { type: 'provider/noop', seq: 0, time: 1, data: {} } },
+						{ type: 'event', event: { type: 'provider/noop', seq: 1, time: 2, data: {} } },
+					],
+					hasMore: false,
+				}
+			},
+		},
+		send: (_device, frame) => sent.push(frame),
+		relayV2: { pairings: { paired: () => true } },
+		ctx: { get: () => undefined }, config: {}, localWeb: new Map([['t', grant]]),
+	}
+	const device = {
+		tokenId: 't', sessionId: 'd1', active: true, transport: 'relay', peer: {},
+		disposed: false, streams: new Map(), pendingUnsub: new Set(), activityRevision: 0,
+	}
+	async function call(request) {
+		const before = sent.length
+		/* 加密传输层已经解析过帧；真实入口按 `device.transport` 直接接收对象。 */
+		rpc.handleDeviceFrame(bridge, device, request)
+		for (let attempt = 0; attempt < 400; attempt += 1) {
+			const frame = sent.slice(before).find(item => item.id === request.id)
+			if (frame) return frame
+			await new Promise(resolve => setImmediate(resolve))
+		}
+		assert.fail(`no RPC response for ${request.method}`)
+	}
+
+	const opened = await call({
+		id: 'i1', ns: 'narwal', method: 'openLocalWeb',
+		args: { url: `http://127.0.0.1:${port}/a.txt`, sessionId: 's', wire: 1 },
+	})
+	assert.equal(opened.ok, true)
+	assert.equal(opened.value.wire, 1)
+	assert.equal(typeof opened.value.id, 'string')
+
+	const requested = await call({
+		id: 'i2', ns: 'narwal', method: 'localWebRequest',
+		args: { id: opened.value.id, path: '/a.txt', method: 'GET', headers: {} },
+	})
+	assert.ok(Buffer.isBuffer(requested.wire), 'the RPC entry must return a wire record')
+	const record = wire.decodeLocalWebRecord(6, requested.wire)
+	assert.equal(record.header.kind, 'localWebRequest')
+	assert.equal(record.header.eof, true)
+	assert.deepEqual(record.body, body)
+
+	/* summary gap 的 RPC 入口：私有信封必须被入口消费并投影，不能透传给宿主。 */
+	const page = await call({
+		id: 'i3', ns: 'session', method: 'page',
+		args: {
+			request: { address: { kind: 'session', sessionId: 's' }, throughSeq: 10, beforeSeq: 2, maxMessages: 10 },
+			narwalTranscript: { mode: 'summary', gapVersion: 1 },
+		},
+	})
+	assert.equal(page.ok, true)
+	assert.equal(page.value.gapVersion, 1)
+	assert.deepEqual(page.value.records, [{ type: 'gap', fromSeq: 0, toSeq: 1 }])
+	assert.ok(invoked.length >= 1)
+	assert.equal(JSON.stringify(invoked.at(-1).args).includes('narwalTranscript'), false,
+		'the private envelope must not reach the host request')
+
+	/* summary gap 的实时接线：首帧回显 gapVersion 后才创建合并器。 */
+	bridge.devices.set(device.sessionId, device)
+	let release
+	const held = new Promise(resolve => { release = resolve })
+	const streamed = [
+		{
+			type: 'snapshot', header: { id: 'session-1', createdAt: 1_700_000_000_000 },
+			cursor: 0, records: [], hasMore: false,
+			projections: { asOfSeq: 0, values: { title: 'T', inbox: {} } },
+		},
+		{ type: 'event', event: { type: 'provider/noop', seq: 1, time: 2, data: {} } },
+		{ type: 'event', event: { type: 'provider/noop', seq: 2, time: 3, data: {} } },
+	]
+	bridge.deps.stream = async () => ({
+		[Symbol.asyncIterator]() {
+			let index = 0
+			return {
+				async next() {
+					if (index < streamed.length) return { value: streamed[index++], done: false }
+					await held
+					return { value: undefined, done: true }
+				},
+				return() { release(); return Promise.resolve({ done: true }) },
+			}
+		},
+		dispose() { release() },
+	})
+	bridge.disposeStream = (_device, _id, task) => task.handle?.dispose?.()
+	const waitForFrame = async (predicate, label) => {
+		const deadline = Date.now() + 2000
+		while (Date.now() < deadline) {
+			const frame = sent.find(predicate)
+			if (frame) return frame
+			await new Promise(resolve => setTimeout(resolve, 10))
+		}
+		assert.fail(`no streamed frame: ${label}`)
+	}
+	rpc.handleDeviceFrame(bridge, device, {
+		id: 's2', ns: 'session', method: 'follow', stream: true,
+		args: {
+			request: { address: { kind: 'session', sessionId: 'session-1' }, activate: true, maxMessages: 10 },
+			narwalTranscript: { mode: 'summary', followVersion: 1, gapVersion: 1 },
+		},
+	})
+	const snapshot = await waitForFrame(frame => frame.id === 's2' && frame.item?.type === 'snapshot', 'snapshot')
+	assert.equal(snapshot.item.narwalFollow?.gapVersion, 1)
+	const gap = await waitForFrame(frame => frame.id === 's2' && frame.item?.type === 'gap', 'realtime gap')
+	assert.deepEqual(gap.item, { type: 'gap', fromSeq: 1, toSeq: 2 })
+	rpc.handleDeviceFrame(bridge, device, { unsubscribe: true, id: 's2' })
+	await new Promise(resolve => setImmediate(resolve))
 })

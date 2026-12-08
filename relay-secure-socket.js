@@ -1,6 +1,8 @@
 import { EventEmitter } from 'node:events'
 import { performance } from 'node:perf_hooks'
 
+import { decodeLocalWebRecord, MAX_WIRE_PAYLOAD, WIRE_DOWN_FLAG, WIRE_UP_FLAG } from './local-web-wire.js'
+
 const CHUNK_BYTES = 16 * 1024
 const MESSAGE_BYTES = 2 * 1024 * 1024
 const MAX_SEND_BUFFER = 128 * 1024
@@ -16,6 +18,7 @@ const LIVENESS_FLAG = 2
 const MAX_LEGACY_CONTROL_BYTES = 256
 const COMPACT_PING_OPCODE = 0
 const COMPACT_PONG_OPCODE = 1
+export const LOCAL_WEB_WIRE_FLAG = WIRE_DOWN_FLAG
 
 export function encodeArtifactReply(id, data) {
 	if (typeof id !== 'string' || !/^i[1-9]\d{0,15}$/.test(id) || !data.length || data.length + id.length + 1 > CHUNK_BYTES) {
@@ -82,6 +85,7 @@ export class RelaySecureSocket extends EventEmitter {
 		const body = plaintext.subarray(1)
 		if (flag === LIVENESS_FLAG) return this.receiveControl(body)
 		if (flag === BINARY_UPLOAD_FLAG) return this.receiveUpload(body)
+		if (flag === WIRE_UP_FLAG) return this.receiveLocalWeb(body)
 		if ((flag !== 0 && flag !== 1) || !body.length || body.length > CHUNK_BYTES ||
 			this.fragments.length >= MAX_FRAGMENTS || this.inboundBytes + body.length > MESSAGE_BYTES) {
 			throw new Error('Invalid secure message fragment')
@@ -115,6 +119,13 @@ export class RelaySecureSocket extends EventEmitter {
 			args: { action: 'append', sessionId, uploadId, offset, data: body.subarray(bodyOffset) } })
 	}
 
+	receiveLocalWeb(body) {
+		if (this.fragments.length || body.length < 3 || body.length > MAX_WIRE_PAYLOAD) throw new Error('Invalid binary local web record')
+		const { header, body: bytes } = decodeLocalWebRecord(WIRE_UP_FLAG, body)
+		this.emit('message', { id: header.rid, ns: 'narwal', method: 'localWebSocketWrite',
+			args: { wire: 1, id: header.id, socketId: header.socketId, data: bytes } })
+	}
+
 	receiveControl(body) {
 		/*
 		 * Stage A compact heartbeat: the whole plaintext record is `[2, opcode]`.
@@ -141,17 +152,22 @@ export class RelaySecureSocket extends EventEmitter {
 		sendProtected(this.noise, this.session, this.socket, pong)
 	}
 
-	send(data, done, unary = false) {
-		const artifact = Buffer.isBuffer(data)
-		const body = artifact ? data : Buffer.from(data)
+	send(data, done, unary = false, flag) {
+		const artifact = flag === undefined && Buffer.isBuffer(data)
+		const body = Buffer.isBuffer(data) ? data : Buffer.from(data)
 		if (this.closed || !this.selected()) return done?.(new Error('Secure socket is no longer active'))
+		/* 带 flag 的记录必须整条落在一个 16 KiB 分块里，否则接收端会把续片当 JSON。 */
+		if (flag !== undefined && body.length > MAX_WIRE_PAYLOAD) {
+			done?.(new Error('Secure wire record too large'))
+			return
+		}
 		if (!body.length || this.outboundBytes + body.length > MESSAGE_BYTES || this.outgoing.length >= MAX_PENDING_MESSAGES) {
 			done?.(new Error('Secure message budget exhausted'))
 			this.terminate()
 			return
 		}
-		const compact = this.compactReplies && unary && body.length <= CHUNK_BYTES
-		this.outgoing.push({ body, offset: 0, wireBytes: 0, interleavedBytes: 0, done, compact, artifact })
+		const compact = flag === undefined && this.compactReplies && unary && body.length <= CHUNK_BYTES
+		this.outgoing.push({ body, offset: 0, wireBytes: 0, interleavedBytes: 0, done, compact, artifact, flag })
 		this.outboundBytes += body.length
 		this.writeNext()
 	}
@@ -184,7 +200,7 @@ export class RelaySecureSocket extends EventEmitter {
 		const end = Math.min(item.offset + CHUNK_BYTES, item.body.length)
 		const complete = end === item.body.length
 		const plaintext = Buffer.allocUnsafe(end - item.offset + 1)
-		plaintext[0] = item.artifact ? ARTIFACT_REPLY_FLAG : interruptedMessage ? 3 : complete ? 0 : 1
+		plaintext[0] = item.flag ?? (item.artifact ? ARTIFACT_REPLY_FLAG : interruptedMessage ? 3 : complete ? 0 : 1)
 		item.body.copy(plaintext, 1, item.offset, end)
 		this.writing = true
 		try {

@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createStreamCompactor } from '../session-stream-compact.js'
-import { followEpoch, transcriptFollower, transcriptRequest } from '../session-transcript.js'
+import { followEpoch, projectTranscriptPage, transcriptFollower, transcriptRequest } from '../session-transcript.js'
 
 const LONG = 'a body long enough that omitting it really saves bytes on the wire'
 const INSTANCE = { name: 'bridge-a' }
@@ -65,6 +65,7 @@ test('the private transcript envelope never reaches the host request', () => {
 	assert.equal(JSON.stringify(transcript.hostArgs).includes('narwalTranscript'), false)
 	assert.equal(JSON.stringify(transcript.hostArgs).includes('sinceSeq'), false)
 	assert.equal(JSON.stringify(transcript.hostArgs).includes('streamCompact'), false)
+	assert.equal(JSON.stringify(transcript.hostArgs).includes('gapVersion'), false)
 	assert.equal(transcript.selection.followVersion, 1)
 	/* 未知 mode 仍然不接受，行为与旧协议一致。 */
 	assert.equal(transcriptRequest(args, ['process']), undefined)
@@ -268,6 +269,25 @@ test('a falsy item is ignored instead of emitting a frame', () => {
 	const follower = transcriptFollower({ mode: 'summary', followVersion: 1 }, { instance: INSTANCE })
 	assert.equal(follower(undefined), undefined)
 	assert.equal(follower(null), undefined)
+})
+
+test('gapVersion merges summary snapshots but not live or process projections', () => {
+	const records = [
+		record(0, 'user/message', { source: { kind: 'user' }, content: [] }),
+		record(1, 'provider/noop', {}),
+		record(2, 'provider/noop', {}),
+	]
+	const live = run({ mode: 'live', followVersion: 1, gapVersion: 1 }, snapshot(records), { instance: INSTANCE })
+	assert.equal(Object.hasOwn(live.narwalFollow, 'gapVersion'), false)
+	assert.deepEqual(seqs(live.records), [0, 1, 2])
+
+	const summary = run({ mode: 'summary', followVersion: 1, gapVersion: 1 }, snapshot(records), { instance: INSTANCE })
+	assert.equal(summary.narwalFollow.gapVersion, 1)
+	assert.deepEqual(summary.records.map(entry => entry.type), ['event', 'gap'])
+	assert.deepEqual(summary.records[1], { type: 'gap', fromSeq: 1, toSeq: 2 })
+
+	const page = projectTranscriptPage({ records, hasMore: true }, { mode: 'process', turn: 0, gapVersion: 1 })
+	assert.equal(Object.hasOwn(page, 'gapVersion'), false)
 })
 
 /* ---------------- #2：合成器的独立契约（不经桥） ---------------- */

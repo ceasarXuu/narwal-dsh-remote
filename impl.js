@@ -12,7 +12,7 @@ import { closeAllLocalWeb, closeLocalWebDevice } from './local-web.js?websocket-
 import { startMaid } from './maid/host/start.js'
 import { notificationTitles, sendLegacyNotice, taskTurnNotices } from './notification-content.js?final-reply'
 import { createPushNotifications, listenForPushRequests } from './push-notifications.js?live-activity'
-import { encodeArtifactReply } from './relay-secure-socket.js'
+import { encodeArtifactReply, LOCAL_WEB_WIRE_FLAG } from './relay-secure-socket.js'
 import { loadRelayV2 } from './relay-v2.js?attachment-upload'
 // A linked DSH profile can still have the pre-pairing modules in its ESM cache.
 import { TokenStore } from './token-store.js?device-pairing'
@@ -354,7 +354,7 @@ class NarwalBridge {
 			event: 'hello',
 			payload: {
 				sessionId, label: device.label, host: this.hostLabel(), hostname: hostname(),
-				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, workspaceExpansion: true, compactHeartbeat: true, maid: Boolean(transport), localWeb: Boolean(transport), desktopId: this.store.getDesktopId(),
+				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, compactHeartbeat: true, maid: Boolean(transport), localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
 				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
 				maidSessionId: transport ? this.ctx.get('maidConversation')?.sessionId : undefined,
@@ -407,14 +407,15 @@ class NarwalBridge {
 	send(device, frame, { meter = true, unary = false } = {}) {
 		if (device.disposed) return
 		try {
-			const payload = device.transport && Buffer.isBuffer(frame.value?.data)
-				? encodeArtifactReply(frame.id, frame.value.data) : JSON.stringify(frame)
+			const wire = device.transport && Buffer.isBuffer(frame.wire) ? frame.wire : undefined
+			const payload = wire ?? (device.transport && Buffer.isBuffer(frame.value?.data)
+				? encodeArtifactReply(frame.id, frame.value.data) : JSON.stringify(frame))
 			const transport = device.transport ?? (device.socket === this.relay?.socket ? 'relay' : 'wifi')
 			const bytes = meter ? Buffer.byteLength(payload) : 0
 			const sent = (error, wireBytes) => {
 				if (!error && bytes) this.traffic.record(transport, wireBytes ?? bytes)
 			}
-			if (device.transport) device.socket.send(payload, sent, unary && typeof frame.ok === 'boolean' && /^[ir][1-9]\d{0,15}$/.test(frame.id))
+			if (device.transport) device.socket.send(payload, sent, unary && typeof frame.ok === 'boolean' && /^[ir][1-9]\d{0,15}$/.test(frame.id), wire ? LOCAL_WEB_WIRE_FLAG : undefined)
 			else device.socket.send(payload, sent)
 		} catch { /* closing */ }
 	}

@@ -1,38 +1,25 @@
 import { randomUUID } from 'node:crypto'
-import { request as httpRequest } from 'node:http'
+
+import {
+	applyGzip, decodeBlock, LEGACY_CHUNK_BYTES, MAX_RESOURCE_BYTES, prepareHttpRequest,
+	readHttpChunk, responseCookies, responseMetadata, safePath, unavailable as httpUnavailable, upstream, websocketHeaders,
+} from './local-web-http.js'
 import { LocalWebSocket } from './local-web-socket.js'
+import { encodeLocalWebRecord, HTTP_DATA_BYTES, RPC_ID, WIRE_DOWN_FLAG } from './local-web-wire.js'
 
 const TTL_MS = 30 * 60_000
-const IDLE_MS = 20_000
-const CHUNK_BYTES = 32 * 1024
-const MAX_RESOURCE_BYTES = 8 * 1024 * 1024
-const MAX_HEADER_BYTES = 8 * 1024
+export const IDLE_MS = 20_000
 const MAX_INFLIGHT = 6
 const MAX_DESKTOP_INFLIGHT = 24
 const MAX_SOCKETS_PER_PREVIEW = 4
 const MAX_DESKTOP_SOCKETS = 12
 const MAX_PATH_LENGTH = 4096
-const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
-const REQUEST_HEADERS = new Set([
-	'accept', 'accept-language', 'authorization', 'content-type', 'cookie', 'if-match', 'if-modified-since',
-	'if-none-match', 'if-range', 'if-unmodified-since', 'range', 'x-csrf-token', 'x-xsrf-token', 'x-requested-with',
-])
-const RESPONSE_HEADERS = new Set([
-	'allow', 'cache-control', 'content-disposition', 'content-encoding', 'content-language', 'content-range',
-	'content-security-policy', 'content-type', 'etag', 'expires', 'last-modified', 'vary', 'www-authenticate',
-	'x-content-type-options',
-])
-const WEBSOCKET_REQUEST_HEADERS = new Set([
-	'cookie', 'authorization', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions',
-])
 const WEBSOCKET_RESPONSE_HEADERS = ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']
-const BASE64 = /^(?:[a-z\d+/]{4})*(?:[a-z\d+/]{2}==|[a-z\d+/]{3}=)?$/i
 const CONTROL = /[\u0000-\u001f\u007f]/u
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?=[/?#]|$)/i
 const SESSION_ID = /^[\w.:-]{1,512}$/
 const LINK_IN_TEXT = /(?:^|[\s([<"'`，。！？、；：])[*_]*(http:\/\/[^\s<>"'`，。！？、；：）】》〉」』〗]+)/gi
 const LINK_END = /[).,!?;\]}*_]+$/
-const REDIRECT_CODES = new Set([301, 302, 303, 307, 308])
 
 const WEBSOCKET_METHODS = new Set(['localWebSocketOpen', 'localWebSocketRead', 'localWebSocketWrite', 'localWebSocketClose'])
 export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebClose', ...WEBSOCKET_METHODS])
@@ -91,12 +78,6 @@ function parseService(url) {
 	return { port, origin: new URL(`http://${host}:${port}`).origin, path: `${safePath(pathname + search)}${hash}` }
 }
 
-function safePath(path) {
-	if (typeof path !== 'string' || path.length > MAX_PATH_LENGTH || !path.startsWith('/') || path.startsWith('//') ||
-		path.includes('\\') || path.includes('#') || CONTROL.test(path)) throw invalid()
-	return path
-}
-
 function containsServiceLink(text, target) {
 	if (typeof text !== 'string') return false
 	for (const [match, candidate] of text.matchAll(LINK_IN_TEXT)) {
@@ -139,6 +120,9 @@ function grantStore(bridge) {
 function finish(grant, record) {
 	clearTimeout(record.idle)
 	grant.responses.delete(record.id)
+	/* gzip 缓冲槽位只在这里释放：EOF、撤销/断线、空闲超时与出错都会走到 finish。 */
+	record.release?.()
+	record.release = undefined
 	record.request?.destroy()
 }
 
@@ -168,7 +152,15 @@ export function closeLocalWebDevice(bridge, device) {
 	device.localWebOpening?.abort()
 	delete device.localWebOpening
 	const grant = bridge.localWeb?.get(device.tokenId)
-	if (grant) closeExchanges(grant, device)
+	if (!grant) return
+	closeExchanges(grant, device)
+	/* 预览 ID 绑定到当前连接：断开/换代后旧 ID 立即失效，只保留端口分享授权。 */
+	grant.id = undefined
+	grant.origin = undefined
+	if (grant.wireDevice === device) {
+		grant.wire = 0
+		grant.wireDevice = undefined
+	}
 }
 
 export function closeAllLocalWeb(bridge) {
@@ -198,7 +190,7 @@ function sharePort(bridge, pairId, port, fromLink) {
 	revokeLocalWeb(bridge, pairId)
 	const expiresAt = Date.now() + TTL_MS
 	const expiry = setTimeout(() => revokeLocalWeb(bridge, pairId), TTL_MS).unref()
-	const grant = { port, expiresAt, expiry, fromLink, responses: new Map(), sockets: new Map() }
+	const grant = { port, expiresAt, expiry, fromLink, responses: new Map(), sockets: new Map(), wire: 0 }
 	grantStore(bridge).set(pairId, grant)
 	return grant
 }
@@ -208,127 +200,16 @@ export function grantLocalWeb(bridge, pairId, port) {
 	return { port, expiresAt }
 }
 
-function requestBody(method, encoded) {
-	if (encoded === undefined || encoded === '') return undefined
-	if (method === 'GET' || method === 'HEAD') throw invalid()
-	return decodeBlock(encoded)
-}
-
-function decodeBlock(encoded) {
-	if (typeof encoded !== 'string') throw invalid()
-	if (encoded.length > Math.ceil(CHUNK_BYTES / 3) * 4) throw tooLarge()
-	if (!BASE64.test(encoded)) throw invalid()
-	const body = Buffer.from(encoded, 'base64')
-	if (body.length > CHUNK_BYTES) throw tooLarge()
-	return body
-}
-
-function requestHeaders(grant, raw, body, allowed = REQUEST_HEADERS) {
-	if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw invalid()
-	const headers = { host: new URL(grant.origin).host, 'accept-encoding': 'identity' }
-	let size = 0
-	for (const [key, value] of Object.entries(raw)) {
-		const name = key.toLowerCase()
-		if (typeof value !== 'string' || CONTROL.test(value)) throw invalid()
-		size += Buffer.byteLength(key) + Buffer.byteLength(value)
-		if (size > MAX_HEADER_BYTES) throw tooLarge()
-		if (allowed.has(name)) headers[name] = value
-		if (name === 'origin') headers.origin = grant.origin
-		if (name === 'referer') {
-			try {
-				const ref = new URL(value)
-				if (ref.protocol === 'http:' && ref.hostname === '127.0.0.1') {
-					headers.referer = grant.origin + safePath(ref.pathname + ref.search)
-				}
-			} catch { /* Ignore referers that cannot belong to the app viewer. */ }
-		}
-	}
-	if (body) headers['content-length'] = String(body.length)
-	return headers
-}
-
-function redirectPath(grant, path, location) {
-	try {
-		const target = new URL(location, grant.origin + path)
-		const { origin, username, password, pathname, search, hash } = target
-		if (origin === grant.origin && !username && !password) return safePath(pathname + search) + hash
-	} catch { /* The app never leaves this service in a private preview. */ }
-	throw error('redirect', '网页试图跳转到未共享的地址。')
-}
-
-function sameHostCookie(cookie, hostname) {
-	const [value, ...attributes] = cookie.split(';')
-	if (/^__narwal_web\s*=/i.test(value.trim())) return undefined
-	const removeDomain = /^\s*domain\s*=/i
-	for (const attribute of attributes) {
-		if (removeDomain.test(attribute) && attribute.replace(removeDomain, '').trim().replace(/^\./, '').toLowerCase() !== hostname) {
-			return undefined
-		}
-	}
-	return [value, ...attributes.filter(attribute => !removeDomain.test(attribute))].join(';')
-}
-
-function responseCookies(grant, response) {
-	const hostname = new URL(grant.origin).hostname
-	return (response.headers['set-cookie'] ?? []).map(cookie => sameHostCookie(cookie, hostname)).filter(Boolean)
-}
-
-function responseMetadata(grant, path, response) {
-	const status = response.statusCode
-	if (!status || status < 200) throw unavailable()
-	const headers = {}
-	for (const name of RESPONSE_HEADERS) {
-		const value = response.headers[name]
-		if (typeof value === 'string') headers[name] = value
-	}
-	const location = response.headers.location
-	if (typeof location === 'string' && REDIRECT_CODES.has(status)) headers.location = redirectPath(grant, path, location)
-	const cookies = responseCookies(grant, response)
-	if (Buffer.byteLength(JSON.stringify({ headers, cookies })) > MAX_HEADER_BYTES) throw tooLarge()
-	return { status, headers, ...(cookies.length ? { cookies } : {}) }
-}
-
 function setIdle(grant, record) {
 	clearTimeout(record.idle)
 	record.idle = setTimeout(() => finish(grant, record), IDLE_MS).unref()
-}
-
-function upstream(grant, record, path, method, headers, body) {
-	return new Promise((resolve, reject) => {
-		record.request = httpRequest({ hostname: '127.0.0.1', port: grant.port, path, method, headers, agent: false }, resolve)
-		record.request.on('error', reject)
-		record.request.on('upgrade', (_response, socket) => { socket.destroy(); reject(unavailable()) })
-		record.request.end(body)
-	})
-}
-
-async function nextChunk(record) {
-	const chunks = []
-	let size = 0
-	let eof = false
-	while (size < CHUNK_BYTES) {
-		let buffer = record.pending
-		if (!buffer?.length) {
-			const next = await record.iterator.next()
-			if (next.done) { eof = true; break }
-			buffer = next.value
-		}
-		const count = Math.min(buffer.length, CHUNK_BYTES - size)
-		chunks.push(buffer.subarray(0, count))
-		record.pending = buffer.subarray(count)
-		size += count
-	}
-	const offset = record.offset
-	record.offset += size
-	if (record.offset > MAX_RESOURCE_BYTES) throw tooLarge()
-	return { offset, body: Buffer.concat(chunks, size).toString('base64'), eof }
 }
 
 async function readChunk(grant, record) {
 	try {
 		record.busy = true
 		setIdle(grant, record)
-		const reply = await nextChunk(record)
+		const reply = await readHttpChunk(record)
 		if (!grant.responses.has(record.id)) throw notShared()
 		record.last = reply
 		if (reply.eof) finish(grant, record)
@@ -339,35 +220,62 @@ async function readChunk(grant, record) {
 	}
 }
 
-async function start(bridge, grant, device, args) {
-	const path = safePath(args.path)
-	const method = args.method
-	if (!METHODS.has(method)) throw invalid()
-	const body = requestBody(method, args.body)
-	const headers = requestHeaders(grant, args.headers, body)
+function wireEnabled(grant, device, rid) {
+	return grant.wire === 1 && grant.wireDevice === device && RPC_ID.test(typeof rid === 'string' ? rid : '')
+}
+
+function wireReply(record, rid, header, bytes) {
+	if (record.wire !== 1 || !RPC_ID.test(typeof rid === 'string' ? rid : '')) return
+	return { wire: encodeLocalWebRecord(WIRE_DOWN_FLAG, { rid, ...header }, bytes) }
+}
+
+function readReply(record, rid, chunk) {
+	return wireReply(record, rid, { kind: 'localWebRead', offset: chunk.offset, eof: chunk.eof }, chunk.bytes)
+		?? { offset: chunk.offset, body: chunk.bytes.toString('base64'), eof: chunk.eof }
+}
+
+async function start(bridge, grant, device, args, rid) {
+	const prepared = prepareHttpRequest(grant, args)
 	const total = [...bridge.localWeb.values()].reduce((count, sharing) => count + sharing.responses.size, 0)
 	if (grant.responses.size >= MAX_INFLIGHT || total >= MAX_DESKTOP_INFLIGHT) throw error('busy', '当前网页请求太多，请稍后重试。')
-	const record = { device, id: randomUUID(), offset: 0, busy: true }
+	const record = { device, id: randomUUID(), offset: 0, busy: true, wire: wireEnabled(grant, device, rid) ? 1 : 0 }
 	grant.responses.set(record.id, record)
 	try {
 		setIdle(grant, record)
-		const response = await upstream(grant, record, path, method, headers, body)
+		const response = await upstream(grant, record, prepared)
 		if (!grant.responses.has(record.id)) throw notShared()
-		const metadata = responseMetadata(grant, path, response)
-		if (method !== 'HEAD' && /^\d+$/.test(response.headers['content-length'] ?? '')
+		const metadata = responseMetadata(grant, prepared.path, response)
+		if (prepared.method !== 'HEAD' && /^\d+$/.test(response.headers['content-length'] ?? '')
 			&& Number(response.headers['content-length']) > MAX_RESOURCE_BYTES) throw tooLarge()
-		record.iterator = response[Symbol.asyncIterator]()
+		let iterator = response[Symbol.asyncIterator]()
+		const compressed = await applyGzip({
+			bridge, args, prepared, metadata, response, wire: record.wire === 1,
+		})
+		if (compressed) {
+			metadata.headers = compressed.headers
+			iterator = [compressed.body][Symbol.iterator]()
+			/* 缓冲槽位随记录生命周期释放，不能在这里提前归还。 */
+			record.release = compressed.release
+		}
+		record.iterator = iterator
 		const chunk = await readChunk(grant, record)
-		return { ...metadata, body: chunk.body, ...(chunk.eof ? {} : { responseId: record.id }) }
+		const header = {
+			kind: 'localWebRequest', status: metadata.status, headers: metadata.headers, offset: 0, eof: chunk.eof,
+			...(metadata.cookies?.length ? { cookies: metadata.cookies } : {}),
+			...(chunk.eof ? {} : { responseId: record.id }),
+		}
+		return wireReply(record, rid, header, chunk.bytes) ?? {
+			...metadata, body: chunk.bytes.toString('base64'), ...(chunk.eof ? {} : { responseId: record.id }),
+		}
 	} catch (cause) {
 		finish(grant, record)
 		throw cause
 	}
 }
 
-async function openSocket(bridge, grant, device, args) {
+async function openSocket(bridge, grant, device, args, rid) {
 	const path = safePath(args.path)
-	const headers = requestHeaders(grant, args.headers, undefined, WEBSOCKET_REQUEST_HEADERS)
+	const headers = websocketHeaders(grant, args.headers)
 	if (!headers.origin || headers['sec-websocket-version'] !== '13' ||
 		!/^[A-Za-z\d+/]{22}==$/.test(headers['sec-websocket-key'] ?? '')) throw invalid()
 	headers.connection = 'Upgrade'
@@ -376,19 +284,20 @@ async function openSocket(bridge, grant, device, args) {
 	if (grant.sockets.size >= MAX_SOCKETS_PER_PREVIEW || total >= MAX_DESKTOP_SOCKETS) {
 		throw error('busy', '当前网页连接太多，请稍后重试。')
 	}
-	const socket = new LocalWebSocket(device, CHUNK_BYTES)
+	const wire = wireEnabled(grant, device, rid)
+	const socket = new LocalWebSocket(device, wire ? HTTP_DATA_BYTES : LEGACY_CHUNK_BYTES, wire)
 	grant.sockets.set(socket.id, socket)
 	try {
-		const response = await socket.open(grant.port, path, headers, MAX_HEADER_BYTES)
+		const response = await socket.open(grant.port, path, headers, 8 * 1024)
 		if (!grant.sockets.has(socket.id)) throw notShared()
 		if (response.statusCode !== 101 || response.headers.upgrade?.toLowerCase() !== 'websocket' ||
-			typeof response.headers['sec-websocket-accept'] !== 'string') throw unavailable()
+			typeof response.headers['sec-websocket-accept'] !== 'string') throw httpUnavailable()
 		const negotiated = {}
 		for (const name of WEBSOCKET_RESPONSE_HEADERS) {
 			if (typeof response.headers[name] === 'string') negotiated[name] = response.headers[name]
 		}
 		const cookies = responseCookies(grant, response)
-		if (Buffer.byteLength(JSON.stringify({ headers: negotiated, cookies })) > MAX_HEADER_BYTES) throw tooLarge()
+		if (Buffer.byteLength(JSON.stringify({ headers: negotiated, cookies })) > 8 * 1024) throw tooLarge()
 		return { socketId: socket.id, headers: negotiated, cookies }
 	} catch (cause) {
 		finishSocket(grant, socket)
@@ -396,8 +305,8 @@ async function openSocket(bridge, grant, device, args) {
 	}
 }
 
-async function invokeWebSocket(bridge, grant, device, method, args) {
-	if (method === 'localWebSocketOpen') return openSocket(bridge, grant, device, args)
+async function invokeWebSocket(bridge, grant, device, method, args, rid) {
+	if (method === 'localWebSocketOpen') return openSocket(bridge, grant, device, args, rid)
 	const socket = grant.sockets.get(args.socketId)
 	if (method === 'localWebSocketClose') {
 		if (socket?.device === device) finishSocket(grant, socket)
@@ -405,13 +314,19 @@ async function invokeWebSocket(bridge, grant, device, method, args) {
 	}
 	if (!socket || socket.device !== device) throw unavailable()
 	if (method === 'localWebSocketWrite') {
-		await socket.write(decodeBlock(args.body))
+		if (args.wire === 1) {
+			if (!socket.wire || !Buffer.isBuffer(args.data)) throw invalid()
+			await socket.write(args.data)
+		} else {
+			await socket.write(decodeBlock(args.body))
+		}
 		return { ok: true }
 	}
 	const block = await socket.read()
 	if (!grant.sockets.has(socket.id)) throw notShared()
 	if (block.eof) finishSocket(grant, socket)
-	return block
+	return wireReply({ wire: socket.wire ? 1 : 0 }, rid, { kind: 'localWebSocketRead', eof: block.eof }, block.bytes)
+		?? { body: block.bytes.toString('base64'), eof: block.eof }
 }
 
 async function openLocalWeb(bridge, device, args, grant) {
@@ -431,13 +346,16 @@ async function openLocalWeb(bridge, device, args, grant) {
 		closeExchanges(grant)
 		grant.origin = target.origin
 		grant.id = randomUUID()
-		return { id: grant.id, path: target.path }
+		const wire = args.wire === 1
+		grant.wire = wire ? 1 : 0
+		grant.wireDevice = wire ? device : undefined
+		return { id: grant.id, path: target.path, ...(wire ? { wire: 1 } : {}) }
 	} finally {
 		if (device.localWebOpening === opening) delete device.localWebOpening
 	}
 }
 
-export async function invokeLocalWeb(bridge, device, method, args) {
+export async function invokeLocalWeb(bridge, device, method, args, rid) {
 	if (device.disposed || !device.active || !device.transport || !device.peer ||
 		!bridge.relayV2?.pairings.paired(device.tokenId)) throw unavailable()
 	const grant = currentGrant(bridge, device.tokenId)
@@ -445,8 +363,8 @@ export async function invokeLocalWeb(bridge, device, method, args) {
 	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) throw notShared()
 	ensureUserPort(bridge, grant.port)
 	try {
-		if (WEBSOCKET_METHODS.has(method)) return await invokeWebSocket(bridge, grant, device, method, args)
-		if (method === 'localWebRequest') return await start(bridge, grant, device, args)
+		if (WEBSOCKET_METHODS.has(method)) return await invokeWebSocket(bridge, grant, device, method, args, rid)
+		if (method === 'localWebRequest') return await start(bridge, grant, device, args, rid)
 		if (method === 'localWebClose') {
 			if (grant.fromLink) revokeLocalWeb(bridge, device.tokenId)
 			else closeLocalWebDevice(bridge, device)
@@ -454,9 +372,9 @@ export async function invokeLocalWeb(bridge, device, method, args) {
 		}
 		const record = grant.responses.get(args.responseId)
 		if (!record || record.device !== device || record.busy) throw unavailable()
-		if (args.offset === record.last?.offset) return record.last
+		if (record.last && args.offset === record.last.offset) return readReply(record, rid, record.last)
 		if (args.offset !== record.offset) throw invalid()
-		try { return await readChunk(grant, record) }
+		try { return readReply(record, rid, await readChunk(grant, record)) }
 		catch (cause) { finish(grant, record); throw cause }
 	} catch (cause) {
 		if (typeof cause?.code === 'string' && cause.code.startsWith('narwal/local-web-')) throw cause

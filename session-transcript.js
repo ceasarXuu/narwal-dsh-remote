@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 
+import { mergeGapRecords } from './session-summary-gap.js'
+
 const replyTypes = new Set(['text', 'image', 'file'])
 const turnEvents = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'llm/retry', 'llm/retry-started'])
 const questionTool = 'ask_user_question'
@@ -77,8 +79,9 @@ function suffixStart(records, sinceSeq, cursor) {
 function followSnapshot(item, selection, follow, compact, records) {
 	if (!follow.versioned) return { records }
 	const { epoch, cursor, resumable, asked, staleEpoch } = follow
+	const gap = follow.versioned && selection.mode === 'summary' && selection.gapVersion === 1
 	if (!resumable) return asked ? { records, extra: { reset: true } } : { records }
-	const extra = { narwalFollow: { version: 1, epoch, compact: compact === true } }
+	const extra = { narwalFollow: { version: 1, epoch, compact: compact === true, ...(gap ? { gapVersion: 1 } : {}) } }
 	if (!asked) return { records, extra }
 	const sinceSeq = selection.sinceSeq
 	const start = isSeq(sinceSeq) && sinceSeq <= cursor && !staleEpoch
@@ -181,17 +184,96 @@ function questionResult(data, native) {
 	return native ? { message: { source: { callId: result.source?.callId }, content } } : { content }
 }
 
-function recordQuestionCall(record, calls) {
-	const { event } = record
-	if (event?.type === 'tool/call' && event.data?.name === questionTool && typeof event.data.callId === 'string') {
-		calls.add(event.data.callId)
-	}
+/**
+ * 可信调用身份：同一页/同一窗口里出现的 `tool/call` 名字优先于结果载荷形状。
+ * `names` 记录每个 callId 的工具名，`calls` 只保留已确认的提问调用。
+ */
+function newQuestionState() {
+	return { calls: new Set(), names: new Map(), strict: false }
 }
 
-function questionCallsIn(records) {
-	const calls = new Set()
-	for (const record of records) recordQuestionCall(record, calls)
-	return calls
+function noteToolCall(record, state) {
+	const { event } = record
+	/* 移动端整体跳过 ignorable 记录；它们也不参与问答身份判定。 */
+	if (event?.ignorable === true) return
+	let callId
+	let name
+	if (event?.type === 'tool/call') {
+		callId = event.data?.callId
+		name = event.data?.name
+	} else if (event?.type === 'tool/ptc-dispatch-start') {
+		callId = event.data?.subCallId ?? event.data?.callId
+		name = event.data?.name
+	} else return
+	if (typeof callId !== 'string' || typeof name !== 'string') return
+	state.names.set(callId, name)
+	if (name === questionTool) state.calls.add(callId)
+}
+
+function noteQuestionResult(record, state) {
+	const { event } = record
+	if (event?.ignorable === true) return
+	if (event?.type !== 'tool/result') return
+	if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return
+	const callId = event.data?.message?.source?.callId ?? event.data?.callId
+	if (typeof callId !== 'string') return
+	/* 结果自带的工具名就是可信身份：只有提问工具直接保留，其它工具直接折叠。 */
+	const resultName = event.data?.message?.source?.toolName ?? event.data?.name
+	if (typeof resultName === 'string') {
+		if (resultName !== questionTool) return
+		state.names.set(callId, resultName)
+		state.calls.add(callId)
+		return
+	}
+	/*
+	 * 已知调用身份永远优先：同页/同窗口里的普通工具即使返回同形 `answers`，
+	 * 也不得凭载荷形状混入摘要。
+	 */
+	const known = state.names.get(callId)
+	if (known !== undefined && known !== questionTool) return
+	if (!questionResult(event.data, true)) return
+	/* 翻页仍无法确认归属时必须折叠，不能凭形状把普通工具的正文当成答案。 */
+	if (known === undefined && state.strict) return
+	state.calls.add(callId)
+}
+
+function questionStateIn(records, identity) {
+	const state = newQuestionState()
+	state.strict = identity?.strict === true
+	/* `session/page` 向前翻页查到的调用名先注入，再以同页调用身份覆盖。 */
+	if (identity?.names instanceof Map) {
+		for (const [callId, name] of identity.names) {
+			if (typeof callId !== 'string' || typeof name !== 'string') continue
+			state.names.set(callId, name)
+			if (name === questionTool) state.calls.add(callId)
+		}
+	}
+	/* 先收集整页调用身份，再判断结果，避免结果先于同页调用被误判。 */
+	for (const record of records) noteToolCall(record, state)
+	for (const record of records) noteQuestionResult(record, state)
+	return state
+}
+
+/**
+ * `session/page` 投影前找出形状像答案、但本页既无调用身份也无结果工具名的 callId。
+ * 这些结果必须先向前翻页确认归属，查不到或不归属提问调用的只能折叠。
+ */
+export function pendingQuestionCallIds(records) {
+	if (!Array.isArray(records)) return []
+	const state = questionStateIn(records)
+	const pending = []
+	for (const record of records) {
+		const event = record?.event
+		if (event?.ignorable === true || event?.type !== 'tool/result') continue
+		if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
+		const callId = event.data?.message?.source?.callId ?? event.data?.callId
+		if (typeof callId !== 'string' || state.names.has(callId)) continue
+		const resultName = event.data?.message?.source?.toolName ?? event.data?.name
+		if (typeof resultName === 'string') continue
+		if (!questionResult(event.data, true) || pending.includes(callId)) continue
+		pending.push(callId)
+	}
+	return pending
 }
 
 function toolRecord(record, mode, questionCalls) {
@@ -258,11 +340,13 @@ function promptSources(messages) {
 	)) : undefined
 }
 
-export function projectTranscriptPage(page, { mode, turn }) {
+export function projectTranscriptPage(page, { mode, turn, gapVersion, questionNames, questionStrict }) {
 	if (!Array.isArray(page?.records)) return page
+	const gap = mode === 'summary' && gapVersion === 1
 	if (mode !== 'process') {
-		const questionCalls = questionCallsIn(page.records)
-		return { ...page, records: page.records.map(record => projectRecord(record, 'summary', questionCalls)) }
+		const questionState = questionStateIn(page.records, { names: questionNames, strict: questionStrict })
+		const records = page.records.map(record => projectRecord(record, 'summary', questionState.calls))
+		return { ...page, records: gap ? mergeGapRecords(records) : records, ...(gap ? { gapVersion: 1 } : {}) }
 	}
 	const nextBeforeSeq = page.records[0]?.event?.seq
 	const records = []
@@ -281,7 +365,7 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 	const { mode, resumeTurn } = selection ?? {}
 	let detailedTurn
 	let detailedAttempt
-	let questionCalls = new Set()
+	let questionState = newQuestionState()
 	return item => {
 		if (!item) return
 		if (item?.type === 'snapshot') {
@@ -294,13 +378,13 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 			const activeAttempt = detailedTurn !== undefined && assistantStream?.activeAttempt?.turn === detailedTurn
 				? assistantStream.activeAttempt : undefined
 			detailedAttempt = activeAttempt?.attemptId
-			questionCalls = questionCallsIn(records)
+			questionState = questionStateIn(records)
 			const { title, inbox } = projections?.values ?? {}
 			const snapshot = {
 				...item,
 				/* 先按完整原始快照投影，再裁后缀：回合边界、提问调用与 resumeTurn 都靠原窗识别。 */
 				records: records.map(record => projectRecord(record,
-					detailedTurn !== undefined && record.event?.data?.turn === detailedTurn ? 'live' : 'summary', questionCalls)),
+					detailedTurn !== undefined && record.event?.data?.turn === detailedTurn ? 'live' : 'summary', questionState.calls)),
 				assistantStream: activeAttempt ? { ...assistantStream, activeAttempt: {
 					...activeAttempt,
 					stream: activeAttempt.stream?.filter(entry => entry?.type === 'text-chunks' || entry?.type === 'reasoning-chunks'
@@ -311,7 +395,10 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 				} },
 			}
 			const followed = followSnapshot(item, selection, follow, compact, snapshot.records)
-			return { ...snapshot, records: followed.records, ...followed.extra }
+			/* 只有首帧实际回显 gapVersion:1 才折叠；epoch 不可证明时不得合并。 */
+			const gap = followed.extra?.narwalFollow?.gapVersion === 1
+			/* 原始序号先证明 sinceSeq 后缀并裁剪，随后才把已投影的后缀合并成区间。 */
+			return { ...snapshot, records: gap ? mergeGapRecords(followed.records) : followed.records, ...followed.extra }
 		}
 		if (item.type === 'assistant-stream') {
 			const frame = item.frame
@@ -331,10 +418,11 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 		const { type, data } = item?.event ?? {}
 		if (type === 'turn/start') detailedTurn = mode === 'live' ? data?.turn : undefined
 		const isDetailed = detailedTurn !== undefined && data?.turn === detailedTurn
-		recordQuestionCall(item, questionCalls)
-		const result = projectRecord(item, isDetailed ? 'live' : 'summary', questionCalls)
+		noteToolCall(item, questionState)
+		noteQuestionResult(item, questionState)
+		const result = projectRecord(item, isDetailed ? 'live' : 'summary', questionState.calls)
 		if (type === 'turn/end') {
-			questionCalls.clear()
+			questionState = newQuestionState()
 			detailedTurn = undefined
 			detailedAttempt = undefined
 		}

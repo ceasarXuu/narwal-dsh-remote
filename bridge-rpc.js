@@ -7,7 +7,8 @@ import { MAID_COMPANION_METHODS, invokeMaidCompanion, readMaidReadiness } from '
 import { readSessionSummaries } from './session-summaries.js'
 import { sessionControlFilter } from './session-control-filter.js'
 import { createStreamCompactor } from './session-stream-compact.js'
-import { projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
+import { createSummaryGapMerger } from './session-summary-gap.js'
+import { pendingQuestionCallIds, projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
 import { readWorkspaceExpansion } from './workspace-expansion.js'
 import { answerUserQuestion } from './user-questions.js?event-result-args'
 
@@ -18,6 +19,8 @@ function streamLog(event, details) {
 	} catch { }
 }
 const ARTIFACT_RPC_TIMEOUT_MS = 8000
+/* 摘要分页最多向前翻 4 页来找问答调用身份；查不到就按无法确认折叠。 */
+const QUESTION_LOOKBACK_PAGES = 4
 
 /** A unary artifact RPC is cancelled when its secure socket closes. */
 function artifactRequest(device) {
@@ -31,6 +34,47 @@ function artifactRequest(device) {
 			try { device?.socket?.off?.('close', onClose) } catch { /* not an EventEmitter */ }
 		},
 	}
+}
+
+/**
+ * 仅摘要分页需要：向前翻有限页，为形状像答案的结果找回真实 `tool/call` 工具名。
+ * 只有翻到的调用才算证明；查不到的结果由 `questionStrict` 折叠。
+ */
+async function questionNamesBefore(bridge, device, transcript, page, pending) {
+	const names = new Map()
+	const remaining = new Set(pending)
+	let beforeSeq = page.records[0]?.event?.seq
+	for (let depth = 0; depth < QUESTION_LOOKBACK_PAGES && remaining.size > 0; depth += 1) {
+		if (!Number.isSafeInteger(beforeSeq) || beforeSeq <= 0) break
+		const args = { ...transcript.hostArgs, request: { ...transcript.hostArgs?.request, beforeSeq } }
+		let older
+		try {
+			older = await bridge.deps.invoke({ namespace: 'session', method: 'page', args, peer: device.peer })
+		} catch { break }
+		const records = Array.isArray(older?.records) ? older.records : []
+		for (const record of records) {
+			const event = record?.event
+			if (event?.type !== 'tool/call' || typeof event.data?.name !== 'string') continue
+			const callId = event.data?.callId
+			if (!remaining.delete(callId)) continue
+			names.set(callId, event.data.name)
+		}
+		const oldest = records[0]?.event?.seq
+		if (!Number.isSafeInteger(oldest) || oldest <= 0 || oldest >= beforeSeq) break
+		beforeSeq = oldest
+	}
+	return names
+}
+
+/** 摘要页投影：只有出现待确认 `callId` 且本页不是会话起点时才额外翻页。 */
+function projectSummaryPage(bridge, device, transcript, page) {
+	const { selection } = transcript
+	const pending = pendingQuestionCallIds(page?.records)
+	if (pending.length === 0) return projectTranscriptPage(page, selection)
+	const startSeq = page.records[0]?.event?.seq
+	if (!Number.isSafeInteger(startSeq) || startSeq <= 0) return projectTranscriptPage(page, { ...selection, questionStrict: true })
+	return questionNamesBefore(bridge, device, transcript, page, pending).then(questionNames =>
+		projectTranscriptPage(page, { ...selection, questionNames, questionStrict: true }))
 }
 
 export function handleDeviceFrame(bridge, device, text) {
@@ -51,6 +95,7 @@ export function handleDeviceFrame(bridge, device, text) {
 			device.streams.delete(id)
 			bridge.disposeStream(device, id, task)
 			task.compactor?.cancel()
+			task.gap?.cancel()
 			bridge.send(device, { id, done: true })
 		} else if (/^s|^i/.test(id) && typeof request?.id === 'string' && device.pendingUnsub.add(id)) {
 			/* runStream 的 subscribe 若在展开中:未登记完成也提前记录,以免泄漏 */
@@ -97,8 +142,10 @@ export function handleDeviceFrame(bridge, device, text) {
 		return
 	}
 	if (ns === 'narwal' && LOCAL_WEB_METHODS.has(method)) {
-		void invokeLocalWeb(bridge, device, method, args).then(value => {
-			sendResult({ id, ok: true, value })
+		void invokeLocalWeb(bridge, device, method, args, id).then(value => {
+			if (Buffer.isBuffer(value?.wire)) {
+				if (device.activityRevision === revision) bridge.send(device, { id, wire: value.wire }, { unary: true })
+			} else sendResult({ id, ok: true, value })
 		}).catch(error => {
 			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/local-web-')
 			sendResult({ id, ok: false, error: known ? { code: error.code, message: error.message }
@@ -195,8 +242,10 @@ export function handleDeviceFrame(bridge, device, text) {
 	let result
 	const transcript = ns === 'session' && method === 'page' ? transcriptRequest(args, ['summary', 'process']) : undefined
 	if (transcript) {
-		result = bridge.deps.invoke({ namespace: ns, method, args: transcript.hostArgs, peer: device.peer })
-			.then(page => projectTranscriptPage(page, transcript.selection))
+		const load = bridge.deps.invoke({ namespace: ns, method, args: transcript.hostArgs, peer: device.peer })
+		result = transcript.selection.mode === 'summary'
+			? load.then(page => projectSummaryPage(bridge, device, transcript, page))
+			: load.then(page => projectTranscriptPage(page, transcript.selection))
 	} else if (ns === 'narwal' && method === 'getTodayTokenUsage') {
 		result = bridge.todayTokenUsage.read(args)
 	} else if (ns === 'narwal' && method === 'answerUserQuestion') {
@@ -236,6 +285,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 	}
 	let handle = null
 	let compactor
+	let gap
 	/* 私有信封永远不进宿主：即使 mode 不受支持，也只能把剥离后的参数交出去。 */
 	const { narwalFilter, narwalTranscript: _privateTranscript, ...hostArgs } = args
 	const follow = ns === 'session' && method === 'follow'
@@ -243,6 +293,8 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 	/* #2 只对显式请求 `streamCompact` 的 live 订阅启用；还要等首帧声明 compact 后才真正生效。 */
 	const wantsCompact = transcript?.selection.mode === 'live'
 		&& transcript.selection.followVersion === 1 && transcript.selection.streamCompact === true
+	/* #5 只对显式请求 `gapVersion: 1` 的 summary 订阅启用；还要等首帧回显后才真正生效。 */
+	const wantsGap = transcript?.selection.mode === 'summary' && transcript.selection.gapVersion === 1
 	const filter = transcript ? transcriptFollower(transcript.selection, { instance: bridge, compact: wantsCompact })
 		: ns === 'session' && method === 'control' ? sessionControlFilter(narwalFilter) : undefined
 	let streamArgs = transcript?.hostArgs ?? hostArgs
@@ -294,6 +346,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		throw(...throwArgs) { return delegate('throw', throwArgs) },
 		dispose(...disposeArgs) {
 			compactor?.cancel()
+			gap?.cancel()
 			if (typeof hostHandle?.dispose === 'function') return hostHandle.dispose.apply(hostHandle, disposeArgs)
 		},
 	}
@@ -312,11 +365,19 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		compactor = createStreamCompactor({ emit: emitItem })
 		task.compactor = compactor
 	}
+	const enableGap = item => {
+		if (gap) return
+		if (!wantsGap || item?.type !== 'snapshot') return
+		if (item.narwalFollow?.version !== 1 || item.narwalFollow?.gapVersion !== 1) return
+		gap = createSummaryGapMerger({ emit: emitItem })
+		task.gap = gap
+	}
 	device.streams.set(id, task)
 	if (device.pendingUnsub.has(id)) {
 		device.pendingUnsub.delete(id)
 		device.streams.delete(id)
 		compactor?.cancel()
+		gap?.cancel()
 		bridge.disposeStream(device, id, task)
 		bridge.send(device, { id, done: true })
 		return
@@ -331,6 +392,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 				if (device.streams.get(id) !== task) return
 				if (next?.done) {
 					compactor?.finish()
+					gap?.finish()
 					device.streams.delete(id)
 					bridge.send(device, { id, done: true })
 					return
@@ -341,15 +403,19 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 				if (first) {
 					first = false
 					enableCompact(item)
+					enableGap(item)
 				}
 				if (compactor) compactor.accept(raw, item)
-				else if (item !== undefined) bridge.send(device, { id, item })
+				else if (gap) {
+					if (item !== undefined) gap.accept(item)
+				} else if (item !== undefined) bridge.send(device, { id, item })
 			}
 		} catch (error) {
 			if (bridge.devices.get(device.sessionId) !== device) return
 			if (device.disposed || device.activityRevision !== revision) return
 			if (device.streams.get(id) !== task) return
 			compactor?.finish()
+			gap?.finish()
 			device.streams.delete(id)
 			bridge.send(device, {
 				id,
@@ -362,6 +428,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 			})
 		} finally {
 			compactor?.cancel()
+			gap?.cancel()
 			try { handle?.dispose?.() } catch { /* nop */ }
 		}
 	})()
