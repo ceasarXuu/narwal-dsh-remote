@@ -22,6 +22,26 @@ const ERROR = /^[a-z][a-z0-9-]{0,62}$/
 const version = value => (typeof value === 'string' && VERSION.test(value) ? value : undefined)
 const timestamp = value => (Number.isFinite(value) && value > 0 ? value : undefined)
 
+/*
+ * Windows 的 rename 覆盖不了正被任何句柄打开的目标文件（哪怕只是并发 readFile），
+ * 会抛 EPERM；POSIX 上覆盖已打开文件永远成功。只对这组瞬时锁错误在 win32 上
+ * 同步有限重试：保持 persist() 的全同步契约（4 次重试，退避共 185ms）。
+ */
+const RENAME_RETRY_DELAYS = [5, 20, 60, 100]
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const sleepTarget = new Int32Array(new SharedArrayBuffer(4))
+function renameWithRetry(from, to) {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			renameSync(from, to)
+			return
+		} catch (error) {
+			if (process.platform !== 'win32' || attempt >= RENAME_RETRY_DELAYS.length || !RENAME_RETRY_CODES.has(error?.code)) throw error
+			Atomics.wait(sleepTarget, 0, 0, RENAME_RETRY_DELAYS[attempt])
+		}
+	}
+}
+
 /** 只保留已知字段与合法值：文件是可编辑的，读取必须容错。 */
 export function normalizeState(value) {
 	const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -50,8 +70,8 @@ export function createUpdateStore(directory, log = () => {}) {
 	const read = () => {
 		try {
 			const stat = statSync(file)
-			/* 只接受 0600 自己的文件：别的权限说明被改过，按无记录处理。 */
-			if (!stat.isFile() || (stat.mode & 0o077) !== 0) return normalizeState(null)
+			/* 只接受 0600 自己的文件：别的权限说明被改过，按无记录处理。Windows 无 POSIX 权限位，跳过位检查。 */
+			if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) return normalizeState(null)
 			return normalizeState(JSON.parse(readFileSync(file, 'utf8')))
 		} catch {
 			return normalizeState(null)
@@ -73,7 +93,7 @@ export function createUpdateStore(directory, log = () => {}) {
 			try {
 				mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
 				writeFileSync(temp, JSON.stringify(next, null, 2), { mode: 0o600, flag: 'wx' })
-				renameSync(temp, file)
+				renameWithRetry(temp, file)
 			} catch (error) {
 				log(`cannot save the Narwal update state: ${error?.message ?? error}`)
 				return { ok: false, state: next, error: 'state-unwritable' }

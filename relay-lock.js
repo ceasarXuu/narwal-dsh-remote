@@ -10,12 +10,13 @@
 //    `link` 成功才算进入临界区。释放时只删「仍然是自己那条记录」的锁名与自己的暂存文件。
 //
 // 锁年龄从不作为删除依据：活锁一律保留，等待窗口耗尽就抛 FileLockTimeoutError。
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
 	closeSync, constants, fsyncSync, linkSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, writeSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:net'
 import { setTimeout as wait } from 'node:timers/promises'
 
 import { openPrivateSync, syncDirectory } from './relay-pairing-store.js'
@@ -123,10 +124,11 @@ function readPrivateText(file) {
 }
 
 /**
- * 接管互斥用的内核锁文件（与锁名同目录，隐藏名）。
+ * 接管互斥用的内核守卫（与锁名相邻派生，`path` 入参为其派生路径）。
  *
- * 用 `flock`/`O_EXLOCK` 这类**进程退出即由内核自动释放**的原语串行化接管：
- * 不用「再读一次」来弥补 TOCTOU——两个接管者根本不可能同时进入接管窗口。
+ * POSIX 用 `flock`/`O_EXLOCK`，Windows 用命名管道（见下）：两者都是**进程退出即由内核
+ * 自动释放**的原语，用来串行化接管：不用「再读一次」来弥补 TOCTOU——两个接管者根本
+ * 不可能同时进入接管窗口。
  */
 const guardPath = lockPath => `${lockPath}.takeover-guard`
 
@@ -166,7 +168,89 @@ function kernelGuardProbe() {
 	}
 }
 
-export const KERNEL_GUARD_SUPPORTED = kernelGuardProbe()
+/**
+ * Windows 命名管道守卫的管道名：由守卫路径 sha256 前 32 位十六进制确定性派生。
+ *
+ * 管道名是内核对象名，长度固定 58 字符（小写十六进制无路径分隔符），远低于 Windows
+ * 管道名限制；同一把锁在所有进程派生出同一名，不同锁互不相同。
+ */
+const windowsGuardPipePath = path => '\\\\.\\pipe\\narwal-takeover-' + createHash('sha256').update(path).digest('hex').slice(0, 32)
+
+/**
+ * 创建一台只用于「占名」的管道服务器并立即 `listen`：本守卫只借用绑定成功与否这一
+ * 内核事实，不收发任何协议字节。连接一律立即销毁；`error` 事件必须有处理器，否则
+ * 绑定失败会以未捕获 `error` 形式把宿主进程带崩（失败本身已由同步的 `listening`
+ * 标志表达，事件通道随后送达的错误码不参与同步判定）。
+ */
+function createPipeGuardServer(pipePath) {
+	const server = createServer(socket => { try { socket.destroy() } catch { /* 已关闭 */ } })
+	server.on('error', () => { /* 同步判定见 .listening；异步错误只吞掉防止未捕获崩溃 */ })
+	server.listen(pipePath)
+	return server
+}
+
+/**
+ * Windows 一次性能力探测（与 `kernelGuardProbe` 对标）：同一进程第二次绑定同一管道名
+ * 必须失败，才认定命名管道互斥可用。探测管道名带 PID+随机后缀，避免与真实守卫名或
+ * 其他进程的探测相撞而误判。
+ *
+ * 同步判定依据：`listen()` 返回时绑定结果已由内核确定（成功则 `.listening === true`，
+ * 占用/非法则 `false`），不必等异步 `listening`/`error` 事件——本模块的同步取锁路径
+ * （`acquireFileLockSync`）无法等待事件循环。探测失败则维持「不接管」行为。
+ */
+function windowsPipeGuardProbe() {
+	if (process.platform !== 'win32') return false
+	const probePath = `\\\\.\\pipe\\narwal-takeover-probe-${process.pid}-${randomBytes(8).toString('hex')}`
+	let first
+	let second
+	try {
+		first = createPipeGuardServer(probePath)
+		if (!first.listening) return false
+		second = createPipeGuardServer(probePath)
+		return !second.listening
+	} catch {
+		return false
+	} finally {
+		for (const server of [first, second]) {
+			if (server?.listening) { try { server.close() } catch { /* 已关闭 */ } }
+		}
+	}
+}
+
+// POSIX `O_EXLOCK` 探测与 Windows 命名管道探测任一通过、即认定内核守卫可用的平台。
+export const KERNEL_GUARD_SUPPORTED = kernelGuardProbe() || windowsPipeGuardProbe()
+
+/**
+ * Windows 接管守卫（`tryKernelGuard` 的 Windows 分支）：绑定派生管道名。
+ *
+ * 返回值与 POSIX 分支同构的三态契约：绑定成功返回 release 函数；绑定失败返回 `null`
+ * （别人正持有——`EADDRINUSE`；或管道名被其他用户抢注致 `EACCES`，同样按「未获得」
+ * 处理，绝不冒充成功）；平台能力探测已在初始化时一次性判定，此处不再返回 `undefined`。
+ * 管道是内核对象，进程退出自动释放，与 `O_EXLOCK` 在崩溃残留上等价。
+ */
+function tryWindowsPipeGuard(path, { hooks = {} } = {}) {
+	let server
+	try {
+		server = createPipeGuardServer(windowsGuardPipePath(path))
+	} catch {
+		// listen 同步抛错（如参数非法）：按未获得处理而不是让同步取锁路径崩溃。
+		return null
+	}
+	if (!server.listening) return null
+	let released = false
+	const release = () => {
+		if (released) return
+		released = true
+		try { server.close() } catch { /* 已关闭 */ }
+	}
+	try {
+		hooks.afterGuardAcquired?.(path, 'afterGuardAcquired')
+	} catch (error) {
+		release()
+		throw error
+	}
+	return release
+}
 
 /**
  * 尝试拿内核级独占锁，成功返回 release 函数，失败（别人持有）返回 null。
@@ -176,6 +260,8 @@ export const KERNEL_GUARD_SUPPORTED = kernelGuardProbe()
  */
 function tryKernelGuard(path, { hooks = {} } = {}) {
 	if (!KERNEL_GUARD_SUPPORTED) return undefined
+	// Windows 无 O_EXLOCK：用存活于进程期、退出即由内核释放的命名管道做等价内核互斥。
+	if (process.platform === 'win32') return tryWindowsPipeGuard(path, { hooks })
 	let fd
 	try {
 		fd = openSync(path, constants.O_CREAT | constants.O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)

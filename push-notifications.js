@@ -57,7 +57,7 @@ function previewContent(payload) {
 function load(file) {
 	try {
 		const stat = lstatSync(file)
-		if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error('Unsafe push state permissions')
+		if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Unsafe push state permissions')
 		const data = JSON.parse(readFileSync(file, 'utf8'))
 		if (data?.format !== 1 || !Array.isArray(data.bindings) || !Array.isArray(data.events)) throw new Error('Invalid push state')
 		return { bindings: new Map(data.bindings), events: new Map(data.events) }
@@ -313,7 +313,7 @@ export function createPushNotifications(bridge) {
 	if (!file || !endpoint || !bridge.relayV2) return
 	try {
 		const stat = lstatSync(file)
-		if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error('Unsafe push admission file')
+		if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Unsafe push admission file')
 		const admission = readFileSync(file, 'utf8').trim()
 		if (!hex(admission, 64)) throw new Error('Invalid push admission key')
 		return new PushNotifications({

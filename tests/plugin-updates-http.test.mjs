@@ -3,6 +3,7 @@
 // 运行：node --test 'tests/**/*.test.mjs'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { basename } from 'node:path'
 import test from 'node:test'
 
 import { createPluginUpdates } from '../plugin-updates.js'
@@ -200,7 +201,7 @@ test('stage() verifies the registry digest and content-addresses the overlay rel
 	assert.equal(staged.mode, 'overlay')
 	assert.equal(staged.version, '0.6.6')
 	assert.equal(staged.hash, hash)
-	assert.ok(staged.entry.endsWith('/impl.js'))
+	assert.equal(basename(staged.entry), 'impl.js')
 	const stat = await import('node:fs/promises').then(fs => fs.stat(staged.entry))
 	assert.equal(stat.isFile(), true, 'the staged entry must exist on disk')
 

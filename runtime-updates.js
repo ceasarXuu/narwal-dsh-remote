@@ -17,6 +17,26 @@ const FINGERPRINT = /^[0-9a-f]{64}$/
 const INTEGRITY = /^sha512-([A-Za-z0-9+/]{86}==)$/
 const FILE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)*[a-z0-9]+(?:-[a-z0-9]+)*\.m?js$/
 
+/*
+ * 与 update-state.js 的 persist() 同一处理：Windows 上目标被任何未带
+ * FILE_SHARE_DELETE 的句柄打开时 rename 抛 EPERM（POSIX 不会）。只对这组瞬时
+ * 锁错误在 win32 上同步有限重试（5/20/60/100ms，共 185ms），最后一次失败按原样抛出。
+ */
+const RENAME_RETRY_DELAYS = [5, 20, 60, 100]
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const sleepTarget = new Int32Array(new SharedArrayBuffer(4))
+function renameWithRetry(from, to) {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			renameSync(from, to)
+			return
+		} catch (error) {
+			if (process.platform !== 'win32' || attempt >= RENAME_RETRY_DELAYS.length || !RENAME_RETRY_CODES.has(error?.code)) throw error
+			Atomics.wait(sleepTarget, 0, 0, RENAME_RETRY_DELAYS[attempt])
+		}
+	}
+}
+
 /**
  * 引导文件：决定「下一版怎么加载、怎么更新、装到哪」的入口。
  *
@@ -369,11 +389,21 @@ export function createRuntimeUpdates(directory, bundledVersion, fetcher = fetch,
 					mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
 					writeFileSync(file, content, { mode: 0o600, flag: 'wx' })
 				}
+				const target = releaseDir(version, hash)
 				try {
-					renameSync(stage, releaseDir(version, hash))
+					renameWithRetry(stage, target)
 				} catch (error) {
-					if (error?.code !== 'ENOTEMPTY' && error?.code !== 'EEXIST') throw error
-					// Another process has already staged the same content-addressed release.
+					if (error?.code === 'ENOTEMPTY' || error?.code === 'EEXIST') {
+						// Another process has already staged the same content-addressed release.
+					} else if ((error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EBUSY') && existsSync(target)) {
+						/*
+						 * Windows 把「目标目录已存在」报成 EPERM（而非 POSIX 的 ENOTEMPTY/EEXIST）。
+						 * 目标在且按内容摘要寻址——同一版已被别的进程 staged 完成，容忍之。
+						 */
+					} else if (error?.code === 'EPERM' || error?.code === 'EACCES' || error?.code === 'EBUSY') {
+						/* 目标不存在的锁/权限错误是真失败：明确错误码，别让它冒泡成 download-failed。 */
+						throw Object.assign(new Error(`Narwal runtime release could not be stored: ${error.message}`), { code: 'release-unwritable', cause: error })
+					} else throw error
 				}
 			} finally {
 				rmSync(stage, { recursive: true, force: true })
@@ -391,7 +421,10 @@ export function createRuntimeUpdates(directory, bundledVersion, fetcher = fetch,
 			const temp = join(directory, `.active-${randomUUID()}.json`)
 			try {
 				writeFileSync(temp, JSON.stringify({ releases, rejected }), { mode: 0o600, flag: 'wx' })
-				renameSync(temp, marker)
+				renameWithRetry(temp, marker)
+			} catch (error) {
+				/* 写不进去必须明确抛错：静默返回会让下次启动按旧标记加载到错误发行版。 */
+				throw Object.assign(new Error(`cannot remember the active Narwal runtime: ${error?.message ?? error}`), { code: 'runtime-marker-unwritable', cause: error })
 			} finally {
 				rmSync(temp, { force: true })
 			}

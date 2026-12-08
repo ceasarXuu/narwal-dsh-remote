@@ -48,6 +48,11 @@ export function installedVersion(fallback, readManifest) {
  * 都会 throw，控制器不能把这种失败留在 `available`，更不能让 Promise 逃出 HTTP 层。
  */
 export function stagingErrorCode(error) {
+	/*
+	 * 本地写不进去（发行版目录或运行标记落不了盘）与 `update.json` 写失败是同一类：
+	 * 交给已有的 `state-unwritable` 文案，绝不能落进 `download-failed` 误导排障。
+	 */
+	if (error?.code === 'release-unwritable' || error?.code === 'runtime-marker-unwritable') return 'state-unwritable'
 	const message = String(error?.message ?? '')
 	if (/integrity/i.test(message)) return 'integrity'
 	if (/metadata|Unexpected|version mismatch|Incomplete|Invalid/i.test(message)) return 'untrusted-archive'

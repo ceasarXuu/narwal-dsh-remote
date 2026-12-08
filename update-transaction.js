@@ -7,6 +7,7 @@
  *
  * 这里**没有**整包安装路径：判为 bundle 的候选不会走到这里。
  */
+import { setTimeout as delay } from 'node:timers/promises'
 
 /**
  * 闸门在运行之前就放弃了（202 没能写到 wire 上）。
@@ -16,6 +17,28 @@
  * 从没真正跑过的版本。
  */
 export const RESPONSE_NOT_SENT = 'response-not-sent'
+
+/**
+ * 终态落盘的异步重试预算（毫秒），仅 Windows 生效。
+ *
+ * Windows 上 `rename` 覆盖一个正被读取的文件会 EPERM。`update-state.js` 的同步重试对
+ * **另一个进程**的读者有效；但同进程的异步读者要等事件循环推进才会释放句柄，同步阻塞
+ * 主线程反而永远等不到它释放。这里在事务层让出事件循环再试，总预算与同步重试一致。
+ * POSIX 上 `rename` 覆盖已打开文件必然成功，这里不引入额外延迟，也不重复落盘。
+ */
+const FINAL_STATE_RETRY_DELAYS_MS = [5, 20, 60, 100]
+
+/** 落盘终态；失败时在 Windows 上让出事件循环重试几次，`publish` 幂等，重复调用安全。 */
+async function publishFinalState(publish, patch) {
+	let result = publish(patch)
+	if (process.platform !== 'win32') return result
+	for (const wait of FINAL_STATE_RETRY_DELAYS_MS) {
+		if (result.ok) break
+		await delay(wait)
+		result = publish(patch)
+	}
+	return result
+}
 
 /** activate 入口的同步复核：放行标志不成立时抛出这个码，事务据此放弃而不是回退。 */
 export const notSentError = () => Object.assign(new Error('the 202 response was not delivered'), { code: RESPONSE_NOT_SENT })
@@ -47,10 +70,19 @@ export async function applyOverlay(staged, options) {
 		publish({ stagedVersion: staged.version })
 		await activate(staged, { responseSent })
 		onApplied(staged.version)
-		publish({
+		const finished = await publishFinalState(publish, {
 			status: 'updated', stagedVersion: staged.version, candidateVersion: undefined,
 			pendingVersion: undefined, rejectedVersion: undefined, errorCode: undefined,
 		})
+		/*
+		 * 运行时已经换好：终态没落盘也不能回退，但绝不能宣称 applied——磁盘上的
+		 * update.json 还停在 updating，下次启动对账会把它收敛成 failed/interrupted。
+		 * 如实报 state-unwritable（与回退的 rollback 区分开）。
+		 */
+		if (!finished.ok) {
+			log(`Narwal runtime ${staged.version} was applied but its final state could not be saved: ${finished.error ?? 'state-unwritable'}`)
+			return { mode: 'overlay', version: staged.version, application: 'failed', error: 'state-unwritable' }
+		}
 		return { mode: 'overlay', version: staged.version, application: 'applied' }
 	} catch (error) {
 		/*

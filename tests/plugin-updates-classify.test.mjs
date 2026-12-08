@@ -132,7 +132,11 @@ test('the state file is atomic, 0600, and tolerant of corruption', async t => {
 	assert.equal(store.read().status, 'idle')
 
 	store.write({ autoUpdate: false, status: 'available', candidateVersion: '0.6.5' })
-	assert.equal((await stat(store.file)).mode & 0o077, 0, 'state must be 0600')
+	if (process.platform !== 'win32') {
+		assert.equal((await stat(store.file)).mode & 0o077, 0, 'state must be 0600')
+	} else {
+		assert.ok((await stat(store.file)).isFile())
+	}
 	const saved = JSON.parse(await readFile(store.file, 'utf8'))
 	assert.equal(saved.autoUpdate, false)
 	assert.equal(saved.candidateVersion, '0.6.5')

@@ -29,6 +29,26 @@ const NPM_TIMEOUT = 10_000
 const VERSION = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/
 
+/*
+ * 与 update-state.js 的 persist() 同一处理：Windows 上目标被任何未带
+ * FILE_SHARE_DELETE 的句柄打开时 rename 抛 EPERM（POSIX 不会）。只对这组瞬时
+ * 锁错误在 win32 上同步有限重试（5/20/60/100ms，共 185ms），最后一次失败按原样抛出。
+ */
+const RENAME_RETRY_DELAYS = [5, 20, 60, 100]
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const sleepTarget = new Int32Array(new SharedArrayBuffer(4))
+function renameWithRetry(from, to) {
+	for (let attempt = 0; ; attempt += 1) {
+		try {
+			renameSync(from, to)
+			return
+		} catch (error) {
+			if (process.platform !== 'win32' || attempt >= RENAME_RETRY_DELAYS.length || !RENAME_RETRY_CODES.has(error?.code)) throw error
+			Atomics.wait(sleepTarget, 0, 0, RENAME_RETRY_DELAYS[attempt])
+		}
+	}
+}
+
 export function canonicalVersion(value) {
 	return typeof value === 'string' && VERSION.test(value) ? value : null
 }
@@ -125,14 +145,20 @@ export function createCompatClient(options = {}) {
 		return null
 	}
 
+	/*
+	 * 返回是否真的落盘：失败时 log 并返回 false，本轮已验证的表仍在内存里可用，
+	 * 只是下次没有缓存——缓存写失败不作废一次成功的验证，但也不能静默装成功。
+	 */
 	const writeCache = (entries, etag) => {
 		const temp = `${file}.${randomUUID()}`
 		try {
 			mkdirSync(directory, { recursive: true, mode: 0o700 })
 			writeFileSync(temp, JSON.stringify({ version: CACHE_VERSION, fetchedAt: now(), etag, plugins: plain(entries) }), { mode: 0o600, flag: 'wx' })
-			renameSync(temp, file)
+			renameWithRetry(temp, file)
+			return true
 		} catch (error) {
 			log(`cannot cache the Narwal compatibility table: ${error?.message ?? error}`)
+			return false
 		} finally {
 			/* 目录本身不可写时临时文件根本没建出来：清理失败不能盖住上面的判定。 */
 			try { rmSync(temp, { force: true }) } catch { /* nothing to clean */ }

@@ -11,7 +11,7 @@ import { acquireFileLockSync, FileLockTimeoutError, withStateLock } from '../rel
 import { RelayAccessStore } from '../relay-access-store.js'
 import { preparePairingUpgrade } from '../relay-pairing-migration.js'
 import {
-	ORIGIN, PAIR_ID, PENDING_ID, PHONE_KEY, PHONE_RESUME, PHONE_TOKEN, accessFile, bridgeFor, crashAtLockPoint,
+	ORIGIN, PAIR_ID, PENDING_ID, PHONE_KEY, PHONE_RESUME, PHONE_TOKEN, accessFile, assertCrashed, bridgeFor, crashAtLockPoint,
 	fixture, pairingsFile,
 	readJson, readText, rejectsCode, repoRoot, stateDir, stubNoise, tempProfile, upgraded, watermarkFile,
 } from './helpers/relay-state-fixtures.mjs'
@@ -49,7 +49,7 @@ const hooks = { ${point}: () => process.kill(process.pid, 'SIGKILL') }
 acquireFileLockSync(${JSON.stringify(lockFile)}, { waitMs: 500, hooks })`
 		crashAtLockPoint(publish, 'crash-lock.mjs', script)
 		const result = spawnSync(process.execPath, [join(publish, 'crash-lock.mjs')], { encoding: 'utf8' })
-		assert.deepEqual([result.signal, result.status], ['SIGKILL', null], `必须在 ${point} 真的被杀掉`)
+		assertCrashed(result, `必须在 ${point} 真的被杀掉`)
 		assert.deepEqual([existsSync(lockFile), leavesLock ? readText(lockFile) : null],
 			[leavesLock, leavesLock ? `${result.pid}\n` : null], `${point} 之后锁名必须是一致状态`)
 		// 残留临时文件/已退出持有者的锁都不得阻塞后续取锁，取锁时顺带清掉暂存残留。
@@ -161,8 +161,10 @@ test('锁互斥：接管后必须重新发布，持锁期间锁文件存在，�
 	const counter = join(dir, 'entered.log')
 	writeFileSync(counter, '', { mode: 0o600 })
 	const worker = join(dir, 'contend.mjs')
-	writeFileSync(worker, `const M = ${JSON.stringify({ repoRoot, lockPath, counter })}
-const load = p => import(M.repoRoot + p)
+	writeFileSync(worker, `import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const M = ${JSON.stringify({ repoRoot, lockPath, counter })}
+const load = p => import(pathToFileURL(join(M.repoRoot, p)).href)
 const { appendFileSync, readFileSync } = await import('node:fs')
 const { withStateLock } = await load('relay-lock.js')
 await withStateLock(M.lockPath, async () => {
@@ -193,14 +195,16 @@ test('锁接手：SIGKILL 命中真实接管窗口（删旧锁前/后）都不�
 		// 死锁：一个确认不存在的 PID，触发真正的接管路径。
 		writeFileSync(lockPath, '999999\n', { mode: 0o600 })
 		const worker = join(dir, 'takeover-crash.mjs')
-		writeFileSync(worker, `const M = ${JSON.stringify({ repoRoot, lockPath, point })}
-const load = p => import(M.repoRoot + p)
+		writeFileSync(worker, `import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const M = ${JSON.stringify({ repoRoot, lockPath, point })}
+const load = p => import(pathToFileURL(join(M.repoRoot, p)).href)
 const { acquireFileLockSync } = await load('relay-lock.js')
 // 打点只在接管流程里触发：删旧锁前 / 删旧锁后（还没 link 自己的记录）。
 acquireFileLockSync(M.lockPath, { waitMs: 500, hooks: { [M.point]: () => process.kill(process.pid, 'SIGKILL') } })
 `)
 		const crashed = spawnSync(process.execPath, [worker], { encoding: 'utf8' })
-		assert.deepEqual([crashed.signal, crashed.status], ['SIGKILL', null], `${point} must really kill the takeover process`)
+		assertCrashed(crashed, `${point} must really kill the takeover process`)
 		// 崩溃后锁名必须是一致状态：要么还是那条死锁，要么已被删掉（绝不出现半条记录）。
 		const leftover = existsSync(lockPath) ? readText(lockPath) : null
 		assert.ok(leftover === null || leftover === '999999\n', `${point} left an inconsistent lock: ${JSON.stringify(leftover)}`)
@@ -220,13 +224,15 @@ test('锁争用：4 个子进程同时抢一把 SIGKILL 死锁，零双持且互
 	// 先让一个进程在**删旧锁之前**被 SIGKILL（afterLockLinked 是它刚发布自己记录的瞬间），
 	// 这样磁盘上留下的是一把真正被遗弃的死锁，而不是「已经删掉了」。
 	const crasher = join(dir, 'crasher.mjs')
-	writeFileSync(crasher, `const M = ${JSON.stringify({ repoRoot, lockPath })}
-const load = p => import(M.repoRoot + p)
+	writeFileSync(crasher, `import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const M = ${JSON.stringify({ repoRoot, lockPath })}
+const load = p => import(pathToFileURL(join(M.repoRoot, p)).href)
 const { acquireFileLockSync } = await load('relay-lock.js')
 acquireFileLockSync(M.lockPath, { waitMs: 500, hooks: { afterLockLinked: () => process.kill(process.pid, 'SIGKILL') } })
 `)
 	const crashed = spawnSync(process.execPath, [crasher], { encoding: 'utf8' })
-	assert.deepEqual([crashed.signal, crashed.status], ['SIGKILL', null], 'the holder must really be killed')
+	assertCrashed(crashed, 'the holder must really be killed')
 	// 显式断言死锁仍在：4 个争用进程抢的就是这一把。
 	assert.equal(existsSync(lockPath), true, 'a dead lock must still exist on disk')
 	assert.equal(readText(lockPath), `${crashed.pid}\n`, 'the dead lock must be the killed holder record')
@@ -238,8 +244,10 @@ acquireFileLockSync(M.lockPath, { waitMs: 500, hooks: { afterLockLinked: () => p
 	// 写 go，然后才同时去取锁；并在取锁前记录自己**实际看到**的残留记录。
 	const worker = join(dir, 'contend.mjs')
 	// 用 String.fromCharCode(10) 构造换行：模板字符串会吃掉反斜杠转义。
-	writeFileSync(worker, `const M = ${JSON.stringify({ repoRoot, lockPath, counter, dir, deadRecord: `${crashed.pid}\n` })}
-const load = p => import(M.repoRoot + p)
+	writeFileSync(worker, `import { join as joinPath } from 'node:path'
+import { pathToFileURL } from 'node:url'
+const M = ${JSON.stringify({ repoRoot, lockPath, counter, dir, deadRecord: `${crashed.pid}\n` })}
+const load = p => import(pathToFileURL(joinPath(M.repoRoot, p)).href)
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = await import('node:fs')
 const { join } = await import('node:path')
 const { withStateLock } = await load('relay-lock.js')

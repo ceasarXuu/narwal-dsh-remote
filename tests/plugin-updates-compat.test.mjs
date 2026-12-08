@@ -57,7 +57,11 @@ test('a fresh table yields its latest compatible version and is cached as 0600',
 	assert.equal(calls[0].options.redirect, 'error')
 	const cache = JSON.parse(await readFile(client.file, 'utf8'))
 	assert.equal(cache.plugins['narwal-dsh-remote'].latest, '0.6.5')
-	assert.equal((await stat(client.file)).mode & 0o077, 0, 'cache must be 0600')
+	if (process.platform !== 'win32') {
+		assert.equal((await stat(client.file)).mode & 0o077, 0, 'cache must be 0600')
+	} else {
+		assert.ok((await stat(client.file)).isFile())
+	}
 })
 
 test('a valid table without this plugin never falls back to npm', async t => {

@@ -254,10 +254,10 @@ test('the vendored relay access protocol matches its golden metadata', async () 
 	assert.equal(metadata.generator, 'scripts/sync-relay-access.mjs')
 	assert.equal(metadata.outputSha256, createHash('sha256').update(vendor).digest('hex'))
 	for (const [name, digest] of Object.entries(metadata.sources)) assert.match(digest, /^[0-9a-f]{64}$/, name)
-	/* 源码目录存在时重跑生成器；不存在则只依赖已提交的金样摘要（不 skip）。 */
-	const { sourceDirectory, check } = await import('../scripts/sync-relay-access.mjs')
+	/* P0 源文件全部齐备时才重跑生成器；任一缺失（兄弟仓库已演进）则只依赖已提交的金样摘要（不 skip）。 */
+	const { sourceDirectory, check, SOURCE_FILES } = await import('../scripts/sync-relay-access.mjs')
 	const directory = sourceDirectory()
-	if (existsSync(join(directory, 'relay-access.ts'))) await check({ directory })
+	if (SOURCE_FILES.every(name => existsSync(join(directory, name)))) await check({ directory })
 })
 
 /**

@@ -9,6 +9,7 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { createPluginUpdates } from '../plugin-updates.js'
 import { bootstrapFingerprint, createRuntimeUpdates } from '../runtime-updates.js'
@@ -16,7 +17,7 @@ import { jsonResponse, repoFile, sha512Integrity, tarGz, tempDir } from './helpe
 
 const VERSION = '0.6.8'
 const HASH = 'aa'.repeat(64)
-const rootFile = name => new URL(name, new URL('../', import.meta.url)).pathname
+const rootFile = name => fileURLToPath(new URL(name, new URL('../', import.meta.url)))
 
 /** 打包后的 client.js 形态：版本字面量 + 保留标记。overlay 只存在于这种已发布安装里。 */
 const packedClient = version => `const W=${JSON.stringify(version)}/*!@narwal-client-version*/\nexport const inject = []\n`

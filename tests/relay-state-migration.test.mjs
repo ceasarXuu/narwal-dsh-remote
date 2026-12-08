@@ -18,6 +18,10 @@ import {
 	relayBranch, repoRoot, sha256, stateDir, stubNoise, tempProfile, throwsCode, upgraded, watermarkFile,
 } from './helpers/relay-state-fixtures.mjs'
 
+// Windows 的 stat.mode 恒为 0o666（文件）/0o777（目录）、chmodSync 不改变 mode：
+// POSIX 权限位断言在 win32 跳过，其余语义断言（内容、软链接拒绝、锁接管等）全部保留。
+const isWindows = process.platform === 'win32'
+
 test('配对存储：迁移默认关闭时 format 2 逐字不变，format 3 只写白名单且拒绝旧 writer 覆回', async t => {
 	const { profile, file, bytes } = await fixture(t)
 	const store = new RelayPairingStore(profile, stubNoise)
@@ -72,7 +76,9 @@ test('access-v1：0700/0600、format 1、水位同事务、revision 串行与防
 	const profile = await tempProfile(t)
 	const store = new RelayAccessStore(profile)
 	await store.update(() => store.load(), () => emptyAccessState())
-	assert.deepEqual([statSync(stateDir(profile)).mode & 0o777, statSync(accessFile(profile)).mode & 0o777, statSync(watermarkFile(profile)).mode & 0o777], [0o700, 0o600, 0o600])
+	if (!isWindows) {
+		assert.deepEqual([statSync(stateDir(profile)).mode & 0o777, statSync(accessFile(profile)).mode & 0o777, statSync(watermarkFile(profile)).mode & 0o777], [0o700, 0o600, 0o600])
+	}
 	const saved = readJson(accessFile(profile))
 	assert.deepEqual([Object.keys(saved).sort(), saved.format, saved.migration, saved.policy, saved.targetOrigin],
 	[['accessRoutes', 'accountsByOrigin', 'devices', 'format', 'migration', 'pendingOps', 'policy', 'receipts', 'revocations', 'targetOrigin'], 1, null, { enabled: false, defaultAllowRelay: false }, null])
@@ -228,11 +234,18 @@ test('落盘边界：逐写点崩溃不丢内容，软链接/越权路径被拒�
 	assert.equal(readText(file), '{"old":true}', 'rename 前崩溃必须保留旧内容')
 	for (const point of ['afterRename', 'beforeDirSync', 'afterDirSync']) assert.throws(() => writeFileDurableSync(file, `{"${point}":true}`, { hooks: boom(point) }), new RegExp(`crash-${point}`))
 	writeFileDurableSync(file, '{"new":true}', { hooks: {} })
-	assert.deepEqual([readText(file), statSync(file).mode & 0o777, readdirSync(temp).filter(name => name.endsWith('.tmp')).length], ['{"new":true}', 0o600, 0])
-	const loose = await tempProfile(t)
-	mkdirSync(stateDir(loose), { mode: 0o755 })
-	chmodSync(stateDir(loose), 0o755)
-	assert.throws(() => new RelayPairingStore(loose, stubNoise), /Unsafe state directory/)
+	if (isWindows) {
+		assert.deepEqual([readText(file), readdirSync(temp).filter(name => name.endsWith('.tmp')).length], ['{"new":true}', 0])
+	} else {
+		assert.deepEqual([readText(file), statSync(file).mode & 0o777, readdirSync(temp).filter(name => name.endsWith('.tmp')).length], ['{"new":true}', 0o600, 0])
+	}
+	// 越权目录必须被拒在 win32 无意义（chmodSync 不改变 mode），整段跳过；软链接拒绝仍保留在下一段。
+	if (!isWindows) {
+		const loose = await tempProfile(t)
+		mkdirSync(stateDir(loose), { mode: 0o755 })
+		chmodSync(stateDir(loose), 0o755)
+		assert.throws(() => new RelayPairingStore(loose, stubNoise), /Unsafe state directory/)
+	}
 	const linkedDir = await tempProfile(t)
 	symlinkSync(await tempProfile(t), stateDir(linkedDir))
 	assert.throws(() => new RelayPairingStore(linkedDir, stubNoise), /Unsafe state directory|not safe/)
@@ -273,7 +286,11 @@ test('prepare：备份独占创建并校验 SHA-256，journal=prepared，旧文�
 	const { profile, file, bytes } = await fixture(t)
 	const { access, result } = await prepared(profile)
 	assert.deepEqual([result.phase, result.sourceSha256, readText(file)], ['prepared', sha256(bytes), bytes.toString('utf8')], 'prepare 不得改写配对文件')
-	assert.deepEqual([readFileSync(backupFile(profile)), statSync(backupFile(profile)).mode & 0o777], [bytes, 0o600])
+	if (isWindows) {
+		assert.deepEqual(readFileSync(backupFile(profile)), bytes)
+	} else {
+		assert.deepEqual([readFileSync(backupFile(profile)), statSync(backupFile(profile)).mode & 0o777], [bytes, 0o600])
+	}
 	const state = access.load()
 	assert.deepEqual([/^[0-9a-f]{32}$/.test(state.migration.transactionId), state.migration.sourceSha256, state.migration.phase], [true, sha256(bytes), 'prepared'])
 	assert.deepEqual([state.devices[PAIR_ID].legacy.origin, state.devices[PAIR_ID].legacy.hostToken, state.devices[PAIR_ID].allowRelay, state.devices[PENDING_ID].allowRelay], [ORIGIN, HOST_TOKEN, true, false])
@@ -393,7 +410,11 @@ test('备份与授权：坏/缺 access 只直连，源变化与换代崩溃都�
 	assert.deepEqual([reprepared.phase, reprepared.reentrant], ['prepared', false])
 	assert.ok(readdirSync(second.dir).some(name => /^pairings\.format2\.backup-[0-9a-f]{12}\.json$/.test(name)))
 	assert.equal((await commitPairingUpgrade(second.profile, { accessStore: access })).phase, 'committed')
-	assert.deepEqual([readJson(pairingsFile(second.profile)).records.some(record => record.id === added.id), lstatSync(backupFile(second.profile)).mode & 0o777, readJson(backupFile(second.profile)).format], [true, 0o600, 2])
+	if (isWindows) {
+		assert.deepEqual([readJson(pairingsFile(second.profile)).records.some(record => record.id === added.id), readJson(backupFile(second.profile)).format], [true, 2])
+	} else {
+		assert.deepEqual([readJson(pairingsFile(second.profile)).records.some(record => record.id === added.id), lstatSync(backupFile(second.profile)).mode & 0o777, readJson(backupFile(second.profile)).format], [true, 0o600, 2])
+	}
 })
 test('旧 format 2 分支：坏 core 拒绝且不备份，坏/异源 relay 分支只隔离，pending 凭据按 phoneKey 交付', async t => {
 	for (const broken of ['{"format":2,"identity":{"privateKey":"short"},"records":[]}', 'not json']) {
@@ -456,11 +477,14 @@ test('水位留置与锁：删设备不回退水位、FIFO/越权锁不阻塞、
 	assert.throws(() => acquireFileLockSync(lockPath, { waitMs: 50 }), FileLockTimeoutError)
 	assert.ok(Date.now() - started < 1_000, '活锁必须快速超时而不是阻塞')
 	rmSync(lockPath)
-	const pipe = join(dir, 'pipe.lock')
-	assert.equal(spawnSync('mkfifo', [pipe]).status, 0)
-	const fifoStarted = Date.now()
-	assert.throws(() => acquireFileLockSync(pipe, { waitMs: 50 }), FileLockTimeoutError)
-	assert.ok(Date.now() - fifoStarted < 1_000, 'FIFO 锁记录不得阻塞打开')
+	// Windows 没有 mkfifo/FIFO 文件：整段跳过（其后的软链接锁记录断言在 win32 仍保留）。
+	if (!isWindows) {
+		const pipe = join(dir, 'pipe.lock')
+		assert.equal(spawnSync('mkfifo', [pipe]).status, 0)
+		const fifoStarted = Date.now()
+		assert.throws(() => acquireFileLockSync(pipe, { waitMs: 50 }), FileLockTimeoutError)
+		assert.ok(Date.now() - fifoStarted < 1_000, 'FIFO 锁记录不得阻塞打开')
+	}
 	symlinkSync(join(dir, 'missing-target'), lockPath)
 	assert.throws(() => acquireFileLockSync(lockPath, { waitMs: 50 }), FileLockTimeoutError)
 	// (3) 首建并发：败方的 save 抛 PAIRING_WRITER_STALE，必须接管胜方文件而不是启动失败。

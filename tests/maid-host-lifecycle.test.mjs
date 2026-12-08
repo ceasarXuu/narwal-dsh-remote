@@ -14,6 +14,11 @@ import { RelayPairingStore } from '../relay-pairing-store.js'
 
 const options = { timeout: 10_000 }
 const sessionId = 'session-maid-lifecycle-test'
+/* 下一个补丁版本：候选发行版必须严格新于随包版本，升版本时不必再改断言。 */
+const nextPatch = version => {
+	const [major, minor, patch] = version.split('.').map(Number)
+	return `${major}.${minor}.${patch + 1}`
+}
 
 async function setup(t, { failRoute = false } = {}) {
 	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-host-'))
@@ -328,7 +333,9 @@ async function installUpdateFixture(t, env, configuredPort = env.port) {
 	}
 	await writeFile(join(packageDir, 'package.json'), JSON.stringify(manifest))
 	await symlink(fileURLToPath(new URL('../node_modules', import.meta.url)), join(packageDir, 'node_modules'), 'dir')
-	const version = '0.6.6'
+	/* 候选版本必须严格新于随包版本：从仓库 manifest 推导，升版本时不必再改这些断言。 */
+	const bundled = manifest.version
+	const version = nextPatch(bundled)
 	const release = await buildRepoRelease({ version, impl: Buffer.concat([await repoFile('impl.js'), Buffer.from('\n// release B\n')]) })
 	const archive = tarGz(release.files.map(([name, bytes]) => [name, name === 'package.json' ? JSON.stringify({ ...manifest, version }) : bytes]))
 	const tarball = `https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-${version}.tgz`
@@ -352,6 +359,8 @@ async function installUpdateFixture(t, env, configuredPort = env.port) {
 	await owner.await()
 	const endpoint = `http://127.0.0.1:${env.port}/plugin-update`
 	return {
+		bundled,
+		candidate: version,
 		async requestUpdate() {
 			const response = await fetch(endpoint, {
 				method: 'POST', headers: { 'content-type': 'application/json', connection: 'close' },
@@ -381,14 +390,14 @@ for (const failure of ['route registration', 'port binding']) {
 		const update = await installUpdateFixture(t, env, configPort)
 		const path = '/plugin/maid/attention'
 		const version = () => requestRoute(env.routes.get('/plugin/maid'), path).then(r => r.headers['X-DSH-Maid-Version'])
-		assert.equal(await version(), '0.6.5')
+		assert.equal(await version(), update.bundled)
 		fail = true
 		await update.requestUpdate()
 		const state = await update.settled('rolled-back')
-		assert.equal(state.activeVersion, '0.6.5')
+		assert.equal(state.activeVersion, update.bundled)
 		const persisted = JSON.parse(await readFile(join(env.dir, 'narwal-server', 'runtime', 'update.json')))
-		assert.equal(persisted.rejectedVersion, '0.6.6')
-		assert.equal(await version(), '0.6.5')
+		assert.equal(persisted.rejectedVersion, update.candidate)
+		assert.equal(await version(), update.bundled)
 		assert.equal((await fetch(`http://127.0.0.1:${env.port}/stats`)).status, 200)
 		assert.equal(env.routes.size, 1, 'no leaked candidate route')
 	})
@@ -460,9 +469,9 @@ test('A to B overlay waits for authenticated getMaid and updateMaidMemory side e
 	assert.deepEqual(order, ['Maid route', 'unarchived', 'resolved session'], 'B must still wait for the memory write')
 	assert.match(await readFile(memoryFile, 'utf8'), /before/)
 	write.resolve()
-	assert.equal((await update.settled('updated')).activeVersion, '0.6.6')
+	assert.equal((await update.settled('updated')).activeVersion, update.candidate)
 	assert.deepEqual(order, ['Maid route', 'unarchived', 'resolved session', 'memory written', 'Maid route'])
-	assert.equal((await requestRoute(env.routes.get('/plugin/maid'), '/plugin/maid/attention')).headers['X-DSH-Maid-Version'], '0.6.6')
+	assert.equal((await requestRoute(env.routes.get('/plugin/maid'), '/plugin/maid/attention')).headers['X-DSH-Maid-Version'], update.candidate)
 	assert.notEqual(env.context.get('maidConversation'), a)
 	assert.match(await readFile(memoryFile, 'utf8'), /after/)
 })

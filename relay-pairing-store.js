@@ -124,6 +124,16 @@ function unsafe(kind, path, cause) {
 
 /** no-follow 非阻塞打开并核对 fd：拒软链接、非目标类型（FIFO/设备/套接字）、组或其他可读写、他人所有。 */
 export function openPrivateSync(path, { kind = 'state file', directory = false } = {}) {
+	/*
+	 * 软链接预检（在 open 之前）：Windows 没有 `O_NOFOLLOW` 的原子等价物（Node 的
+	 * `constants.O_NOFOLLOW` 在 Windows 上为 0，打开会跟随软链接，写域可能逃出锚定根），
+	 * 因此这里用 `lstatSync` best-effort 拒绝软链接。须注意：预检与随后的 `open` 之间
+	 * 存在 TOCTOU 窗口——攻击者可在二者之间把目标替换成软链接，这不是等价保证。
+	 * POSIX 分支仍由 `O_NOFOLLOW` 在打开瞬间原子拒绝软链接，本预检只是冗余加强，不得
+	 * 改变 POSIX 行为（软链接在 POSIX 上同样会被拒，只是多一道检查）。
+	 * `lstatSync` 对不存在路径的 ENOENT 等错误原样上抛，与 `openSync` 的既有行为一致。
+	 */
+	if (lstatSync(path).isSymbolicLink()) throw unsafe(kind, path)
 	let fd
 	try {
 		fd = openSync(path, constants.O_RDONLY | NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0))
@@ -134,7 +144,8 @@ export function openPrivateSync(path, { kind = 'state file', directory = false }
 	try {
 		const entry = fstatSync(fd)
 		if (directory ? !entry.isDirectory() : !entry.isFile()) throw unsafe(kind, path)
-		if ((entry.mode & 0o077) !== 0) throw unsafe(`${kind} permissions`, path)
+		// Windows 不支持 POSIX 权限位（mode 恒为 0o666/0o777），私有性由 ACL 保证，跳过位检查。
+		if (process.platform !== 'win32' && (entry.mode & 0o077) !== 0) throw unsafe(`${kind} permissions`, path)
 		if (UID !== undefined && entry.uid !== UID) throw unsafe(`${kind} owner`, path)
 		return { fd, entry }
 	} catch (error) {
@@ -179,8 +190,9 @@ export function readdirNames(dir) {
 	return readdirSync(dir)
 }
 
-/** 目录 fsync；错误原样上抛，调用方必须视为写入未完成。 */
+/** 目录 fsync；错误原样上抛，调用方必须视为写入未完成。Windows 不支持对目录 fsync（EPERM），NTFS 元数据由日志保证，直接跳过。 */
 export function syncDirectory(dir) {
+	if (process.platform === 'win32') return
 	const fd = openSync(dir, constants.O_RDONLY | O_DIRECTORY)
 	try {
 		fsyncSync(fd)

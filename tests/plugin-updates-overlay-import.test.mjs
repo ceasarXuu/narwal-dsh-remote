@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, posix } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { createRuntimeUpdates } from '../runtime-updates.js'
@@ -61,7 +61,7 @@ async function installedCopy(t, pkg) {
 	const tree = await tempDir(t, 'narwal-installed-')
 	const { mkdir } = await import('node:fs/promises')
 	const { copyFile } = await import('node:fs/promises')
-	const rootFile = name => new URL(name, new URL('../', import.meta.url)).pathname
+	const rootFile = name => fileURLToPath(new URL(name, new URL('../', import.meta.url)))
 	for (const name of pkg.narwalRuntime.files) {
 		await mkdir(join(tree, name, '..'), { recursive: true })
 		await copyFile(rootFile(name), join(tree, name))

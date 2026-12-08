@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process'
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { transform } from 'esbuild'
 import { BOOTSTRAP_FILES } from '../runtime-updates.js'
@@ -90,10 +90,27 @@ try {
   delete pkg.devDependencies
   writeFileSync(join(staging, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
   mkdirSync(dest, { recursive: true })
-  execFileSync('npm', ['pack', '--pack-destination', dest], {
-    cwd: staging,
-    stdio: 'inherit',
-  })
+  // Windows 上经 node.exe 直调 npm-cli.js、argv 数组传参，完全不经过 cmd.exe：
+  // Node 24 无 shell spawn npm.cmd 会 EINVAL，shell:true 又不转义参数（空格会拆参）；
+  // 字符串插值则让 dest 里的空格/&/% 被 shell 解释。找不到 CLI 时直接失败，不回退到 shell。
+  if (process.platform === 'win32') {
+    const dirs = [dirname(process.execPath), ...(process.env.PATH ?? '').split(delimiter).filter(Boolean)]
+    const candidates = dirs.flatMap(dir => [
+      join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ])
+    const npmCli = candidates.find(path => existsSync(path))
+    if (!npmCli) throw new Error('npm CLI (npm-cli.js) not found next to the Node executable; refusing to fall back to a shell on Windows')
+    execFileSync(process.execPath, [npmCli, 'pack', '--pack-destination', dest], {
+      cwd: staging,
+      stdio: 'inherit',
+    })
+  } else {
+    execFileSync('npm', ['pack', '--pack-destination', dest], {
+      cwd: staging,
+      stdio: 'inherit',
+    })
+  }
 } finally {
   rmSync(staging, { recursive: true, force: true })
 }

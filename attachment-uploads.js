@@ -75,7 +75,8 @@ function position(upload) {
 
 async function verifyPrivateDirectory(path) {
 	const info = await lstat(path)
-	if (!info.isDirectory() || (info.mode & 0o077) !== 0 || (process.getuid && info.uid !== process.getuid())) throw unavailable()
+	// Windows 无 POSIX 权限位与 uid，私有性由 ACL 保证，只校验类型。
+	if (!info.isDirectory() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0) || (process.getuid && info.uid !== process.getuid())) throw unavailable()
 }
 
 async function removeAbandonedRuns(root) {
