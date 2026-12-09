@@ -19,14 +19,15 @@ export const isRelayTransport = device => device?.transport === 'relay'
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
 /** 未装配计费（例如纯直连 profile / 旧运行时）时不改变既有行为。 */
-export function billingOf(bridge) {
+export function billingOf(bridge, device) {
 	const billing = bridge?.billing
-	return billing && typeof billing.reserve === 'function' && typeof billing.assertBusiness === 'function'
-		? billing : null
+	if (!billing || typeof billing.reserve !== 'function' || typeof billing.assertBusiness !== 'function') return null
+	if (device?.tokenId && billing.isLegacy?.(device.tokenId) === true) return null
+	return billing
 }
 
 export function assertBusinessAccess(bridge, device) {
-	const billing = billingOf(bridge)
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device)) return null
 	billing.assertBusiness(device.tokenId)
 	return billing
@@ -34,7 +35,7 @@ export function assertBusinessAccess(bridge, device) {
 
 /** 必须在创建 grant、解析上游 URL 或访问端口之前调用。 */
 export function assertLocalWebAccess(bridge, device) {
-	const billing = billingOf(bridge)
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device)) return null
 	billing.assertLocalWeb(device.tokenId)
 	return billing
@@ -74,7 +75,11 @@ class UploadMeter {
 
 /** 上传按当前路径声明剩余大小；实际扣量随后按该预约内的累计水位推进。 */
 export async function beginUploadReservation(bridge, device, { size, offset = 0 }) {
-	const billing = billingOf(bridge)
+	const raw = bridge?.billing
+	if (raw && isRelayTransport(device) && !raw.snapshot?.(device.tokenId) && !raw.isLegacy?.(device.tokenId)) {
+		await raw.waitSync?.(device.tokenId)
+	}
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device) || !Number.isSafeInteger(size) || size <= offset) return null
 	const remaining = size - offset
 	const reservation = await billing.reserve({
@@ -90,13 +95,15 @@ export async function beginUploadReservation(bridge, device, { size, offset = 0 
 /** 原件读取只在拿到真实分段长度后预约；缩略图与缓存命中不经过这里。 */
 export function artifactReadMeter(bridge, device, method, args) {
 	if (method !== 'readArtifact' || args?.variant === 'thumbnail') return null
-	const billing = billingOf(bridge)
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device)) return null
 	const pairId = device.tokenId
 	let reservation = null
 	return {
 		pairId, billing,
 		async reserve(bytes) {
+			if (!billing.snapshot?.(pairId) && !billing.isLegacy?.(pairId)) await billing.waitSync?.(pairId)
+			if (billing.isLegacy?.(pairId) === true) return null
 			reservation = await billing.reserve({ pairId, direction: 'down', bytes, kind: 'artifactOriginal' })
 			if (reservation.limitBytes < bytes) {
 				const id = reservation.operationId
@@ -162,7 +169,7 @@ export function localWebWriteBytes(args) {
 }
 
 export async function chargeLocalWeb(bridge, device, direction, bytes) {
-	const billing = billingOf(bridge)
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device) || !Number.isSafeInteger(bytes) || bytes <= 0) return null
 	return billing.charge({ pairId: device.tokenId, direction, bytes, kind: 'localWeb' })
 }
@@ -172,7 +179,7 @@ export async function chargeLocalWeb(bridge, device, direction, bytes) {
  * 恰好耗尽额度时，撤销事件必须排在已获准块交付之后，不能先销毁 socket。
  */
 export async function beginLocalWebWrite(bridge, device, bytes) {
-	const billing = billingOf(bridge)
+	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device) || !Number.isSafeInteger(bytes) || bytes <= 0) {
 		return { commit: async () => null, cancel: async () => {} }
 	}
@@ -273,7 +280,7 @@ export function promptHasInlineAttachment(args) {
  * 返回结构化错误对象；不返回时交给正常 RPC 路径（文字聊天完全不受影响）。
  */
 export function relayBusinessBypass(bridge, device, ns, method, args) {
-	if (!isRelayTransport(device) || !billingOf(bridge)) return null
+	if (!isRelayTransport(device) || !billingOf(bridge, device)) return null
 	if (UPLOAD_NAMESPACES.has(ns) && /^upload/i.test(method)) return bypassError('metered-upload-required')
 	if (!PROMPT_NAMESPACES.has(ns) || !PROMPT_METHOD.test(method)) return null
 	return promptHasInlineAttachment(args) ? bypassError('inline-file-data') : null

@@ -16,37 +16,21 @@ const RETRY_MS = 2_000
 
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
-/**
- * 按 pairId 保存该设备当前路由及其历史连接代际。
- *
- * `credentials(pairId)` 由 relay-access 提供桌面 Bearer 与 routeId；本模块不读 access 文件。
- * 结算以「操作 ID + 累计水位」幂等：重试同一水位不会再扣一次，服务端未确认时保留
- * 本地水位，下一次同操作调用继续补报；终结时显式发送 `final: true` 归还余量。
- */
+/** 按 pairId 保存当前路由与历史连接代际；以「操作 ID + 累计水位」幂等结算。 */
 export class RelayBilling {
 	constructor({ http, credentials, now = Date.now, onChange, refreshMs = REFRESH_MS } = {}) {
-		this.http = http
-		this.credentials = typeof credentials === 'function' ? credentials : () => null
-		this.now = now
-		this.refreshMs = refreshMs
-		this.listeners = new Set()
-		if (typeof onChange === 'function') this.listeners.add(onChange)
-		this.records = new Map()
-		this.settled = new Map()
-		this.refreshTimers = new Map()
+		this.http = http; this.credentials = typeof credentials === 'function' ? credentials : () => null
+		this.now = now; this.refreshMs = refreshMs
+		this.listeners = new Set(); if (typeof onChange === 'function') this.listeners.add(onChange)
+		this.records = new Map(); this.settled = new Map(); this.refreshTimers = new Map(); this.syncing = new Map()
 	}
 
 	subscribe(listener) {
 		if (typeof listener !== 'function') return () => {}
-		this.listeners.add(listener)
-		return () => this.listeners.delete(listener)
+		this.listeners.add(listener); return () => this.listeners.delete(listener)
 	}
 
-	#emit(event) {
-		for (const listener of this.listeners) {
-			try { listener(event) } catch { /* observers must not break transfers */ }
-		}
-	}
+	#emit(event) { for (const listener of this.listeners) { try { listener(event) } catch { /* ignore */ } } }
 
 	#credential(pairId) {
 		let value
@@ -175,6 +159,7 @@ export class RelayBilling {
 			previous.canRelayLocalWeb !== snapshot.canRelayLocalWeb || previous.usage.threshold !== snapshot.usage.threshold ||
 			previous.usage.windowId !== snapshot.usage.windowId || (snapshot.usage.threshold >= 80 && previous.usage.usedBytes !== snapshot.usage.usedBytes)))
 		context.snapshot = snapshot
+		context.legacy = false
 		if (routeId) context.routeId = routeId
 		if (!previous || previous.entitlementRevision !== snapshot.entitlementRevision || routeChanged || capabilityChanged) {
 			this.#emit({ type: 'entitlement', pairId, routeId: context.routeId, connectionGen: context.connectionGen,
@@ -209,8 +194,13 @@ export class RelayBilling {
 		}
 	}
 
-	/** 归属证明 + 权益快照；attach 每个 routeId 只做一次，失败不标记已证明。 */
 	async sync(pairId, { attach = false, connectionGen } = {}) {
+		const task = this.#sync(pairId, { attach, connectionGen })
+		this.syncing.set(pairId, task)
+		try { return await task } finally { if (this.syncing.get(pairId) === task) this.syncing.delete(pairId) }
+	}
+	async waitSync(pairId) { const t = this.syncing.get(pairId); if (t) { try { await t } catch { /* ignore */ } } }
+	async #sync(pairId, { attach = false, connectionGen } = {}) {
 		const credential = this.#credential(pairId)
 		const existing = this.records.get(pairId)
 		const generation = Number.isSafeInteger(connectionGen) && connectionGen > 0
@@ -219,19 +209,30 @@ export class RelayBilling {
 		if (!existing) this.beginConnection(pairId, { routeId: credential.routeId, connectionGen: generation })
 		const record = this.records.get(pairId)
 		if (attach && !record.attached.has(credential.routeId)) {
-			const attached = await this.#call(pairId, () => this.http.billingAttach({
-				origin: credential.origin, desktopToken: credential.desktopToken, routeId: credential.routeId,
-			}), { refresh: false })
-			record.attached.add(credential.routeId)
-			const direct = attached?.entitlement ?? (attached?.plan && attached?.usage ? attached : null)
-			if (direct) {
-				try { return this.bind(pairId, direct, { routeId: credential.routeId, connectionGen: generation }) }
-				catch (error) { if (error?.code !== BILLING_CODES.STALE) throw error }
-			}
+			try {
+				const attached = await this.#call(pairId, () => this.http.billingAttach({
+					origin: credential.origin, desktopToken: credential.desktopToken, routeId: credential.routeId,
+				}), { refresh: false })
+				record.attached.add(credential.routeId)
+				const direct = attached?.entitlement ?? (attached?.plan && attached?.usage ? attached : null)
+				if (direct) {
+					try { return this.bind(pairId, direct, { routeId: credential.routeId, connectionGen: generation }) }
+					catch (error) { if (error?.code !== BILLING_CODES.STALE) throw error }
+				}
+			} catch (error) { if (error?.status !== 401 && error?.code !== BILLING_CODES.UNAVAILABLE) throw error }
 		}
-		const payload = await this.#call(pairId, () => this.http.billingEntitlement({
-			origin: credential.origin, desktopToken: credential.desktopToken, routeId: credential.routeId,
-		}), { refresh: false })
+		let payload
+		try {
+			payload = await this.http.billingEntitlement({
+				origin: credential.origin, desktopToken: credential.desktopToken, routeId: credential.routeId,
+			})
+		} catch (error) {
+			const current = this.#current(pairId)
+			const unattached = error?.status === 404 && (error?.code === 'billing_route_unattached' || error?.payload?.error === 'billing_route_unattached')
+			if (current && current.routeId === credential.routeId) current.legacy = unattached
+			if (unattached) return null
+			throw translateBillingError(error, current?.snapshot)
+		}
 		try {
 			return this.bind(pairId, payload, { routeId: credential.routeId, connectionGen: generation })
 		} catch (error) {
@@ -286,9 +287,8 @@ export class RelayBilling {
 		return context ? { routeId: context.routeId, connectionGen: context.connectionGen } : null
 	}
 
-	snapshot(pairId) {
-		return this.#current(pairId)?.snapshot ?? null
-	}
+	isLegacy(pairId) { const c = this.#current(pairId); return Boolean(c?.legacy && !c?.snapshot) }
+	snapshot(pairId) { return this.#current(pairId)?.snapshot ?? null }
 
 	usage(pairId) {
 		const context = this.#current(pairId)
@@ -489,8 +489,6 @@ export class RelayBilling {
 
 	close() {
 		for (const pairId of this.refreshTimers.keys()) this.#disarm(pairId)
-		this.listeners.clear()
-		this.records.clear()
-		this.settled.clear()
+		this.listeners.clear(); this.records.clear(); this.settled.clear(); this.syncing.clear()
 	}
 }
