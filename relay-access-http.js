@@ -12,15 +12,24 @@ const OPERATION_ID = /^[0-9a-f]{32}$/
 const DIGEST = /^[0-9a-f]{64}$/
 const ROUTE_ID = /^[0-9a-f]{32}$/
 const TOKEN = /^[0-9a-f]{64}$/
+// Relay 发放的 Claim 是 `UUID.64hex`；旧服务端的纯 64hex 仍兼容。
+const CLAIM_TOKEN = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.)?[0-9a-f]{64}$/i
+// 手机侧的稳定主标识是 `desktop:<desktopId>`；裸 hostId 继续兼容。
+const HOST_ID = /^(?=.{1,128}$)(?:desktop:)?[A-Za-z0-9._~-]+$/
 
 export class RelayHttpError extends Error {
-	constructor(message, { status = 0, code = null, ambiguous = false, operationId = null } = {}) {
+	constructor(message, { status = 0, code = null, ambiguous = false, operationId = null,
+		details = null, retryable = false, entitlement = null, payload = null } = {}) {
 		super(message)
 		this.name = 'RelayHttpError'
 		this.status = status
 		this.code = code
 		this.ambiguous = ambiguous
 		this.operationId = operationId
+		this.details = details
+		this.retryable = retryable
+		this.entitlement = entitlement
+		this.payload = payload
 	}
 }
 
@@ -37,9 +46,9 @@ export class RelayAccessHttp {
 		this.originOptions = { allowLoopbackPlaintext }
 	}
 
-	async #call({ origin, path, method = 'POST', token, body, operationId = null }) {
+	async #call({ origin, path, method = 'POST', token, body, operationId = null, authenticate = true, headers = {} }) {
 		const base = canonicalOrigin(origin, this.originOptions)
-		need(token, TOKEN, 'credential')
+		if (authenticate) need(token, TOKEN, 'credential')
 		const controller = typeof AbortController === 'function' ? new AbortController() : null
 		const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null
 		timer?.unref?.()
@@ -48,7 +57,10 @@ export class RelayAccessHttp {
 			try {
 				response = await this.fetch(`${base}${path}`, {
 					method,
-					headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json' },
+					headers: {
+						...(authenticate ? { authorization: `Bearer ${token}` } : {}),
+						'content-type': 'application/json', accept: 'application/json', ...headers,
+					},
 					...(body === undefined ? {} : { body: JSON.stringify(body) }),
 					redirect: 'error',
 					...(controller ? { signal: controller.signal } : {}),
@@ -66,9 +78,12 @@ export class RelayAccessHttp {
 				throw new RelayHttpError('relay response is not JSON', { status: response.status, ambiguous: true, operationId, code: 'invalid-response' })
 			}
 			if (!response.ok) {
-				const code = typeof payload?.error === 'string' ? payload.error : null
+				const code = typeof payload?.code === 'string' ? payload.code
+					: typeof payload?.error === 'string' ? payload.error : null
 				throw new RelayHttpError(`relay rejected the request (${response.status})`, {
 					status: response.status, code, operationId: payload?.operationId ?? operationId,
+					details: payload?.details ?? null, retryable: payload?.retryable === true,
+					entitlement: payload?.entitlement ?? null, payload: payload && typeof payload === 'object' ? payload : null,
 				})
 			}
 			if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -137,5 +152,66 @@ export class RelayAccessHttp {
 	async desktopStatus({ origin, desktopToken }) {
 		return this.#call({ origin, path: '/v3/desktop/status', method: 'GET',
 			token: need(desktopToken, TOKEN, 'desktopToken') })
+	}
+
+	/* ---------------- #10 D：匿名商业计量（只发路由/方向/窗口/操作/字节） ---------------- */
+
+	/**
+	 * 归属证明：已有路由用桌面 Bearer + routeId 幂等重挂；首次 Free 路由凭一次性
+	 * `claimToken` 完成登记（此时没有既有桌面凭据，不带 Authorization）。
+	 */
+	async billingAttach({ origin, desktopToken, claimToken, hostId, routeId }) {
+		if (claimToken === undefined) need(routeId, ROUTE_ID, 'routeId')
+		if (claimToken !== undefined) need(claimToken, CLAIM_TOKEN, 'claimToken')
+		if (hostId !== undefined) need(hostId, HOST_ID, 'hostId')
+		return this.#call({
+			origin, path: '/v3/billing/routes/attach', method: 'POST',
+			token: desktopToken, authenticate: Boolean(desktopToken) || claimToken === undefined,
+			body: {
+				...(claimToken === undefined ? {} : { claimToken }),
+				...(hostId === undefined ? {} : { hostId }),
+				...(routeId === undefined ? {} : { routeId }),
+			},
+		})
+	}
+
+	/** 该路由的权益快照；查询串与兼容请求头都只带匿名 routeId。 */
+	async billingEntitlement({ origin, desktopToken, routeId }) {
+		const route = need(routeId, ROUTE_ID, 'routeId')
+		return this.#call({
+			origin, path: `/v3/billing/entitlement?routeId=${route}`, method: 'GET',
+			token: need(desktopToken, TOKEN, 'desktopToken'),
+			headers: { 'x-narwal-route-id': route },
+		})
+	}
+
+	async billingReserve({ origin, desktopToken, routeId, opId, kind, direction, windowId, entitlementRevision, bytes }) {
+		need(opId, OPERATION_ID, 'opId')
+		if (direction !== 'up' && direction !== 'down') throw new RelayHttpError('direction is invalid', { code: 'invalid-argument' })
+		if (typeof kind !== 'string' || !kind || kind.length > 64) throw new RelayHttpError('kind is invalid', { code: 'invalid-argument' })
+		if (windowId !== undefined && (typeof windowId !== 'string' || !windowId || windowId.length > 128)) {
+			throw new RelayHttpError('windowId is invalid', { code: 'invalid-argument' })
+		}
+		if (!Number.isSafeInteger(bytes) || bytes <= 0) throw new RelayHttpError('bytes are invalid', { code: 'invalid-argument' })
+		if (!Number.isSafeInteger(entitlementRevision) || entitlementRevision < 0) {
+			throw new RelayHttpError('entitlementRevision is invalid', { code: 'invalid-argument' })
+		}
+		return this.#call({ origin, path: '/v3/billing/usage/reserve', token: need(desktopToken, TOKEN, 'desktopToken'), operationId: opId,
+			body: { routeId: need(routeId, ROUTE_ID, 'routeId'), opId, kind, direction, bytes,
+				...(windowId === undefined ? {} : { windowId }), entitlementRevision } })
+	}
+
+	/** `watermark` 是同一操作 ID 的累计确认字节；`final` 终结并归还剩余预约。 */
+	async billingSettle({ origin, desktopToken, routeId, opId, reservationId, watermark, final, windowId }) {
+		need(opId, OPERATION_ID, 'opId')
+		need(reservationId, ROUTE_ID, 'reservationId')
+		if (typeof final !== 'boolean') throw new RelayHttpError('final is invalid', { code: 'invalid-argument' })
+		if (windowId !== undefined && (typeof windowId !== 'string' || !windowId || windowId.length > 128)) {
+			throw new RelayHttpError('windowId is invalid', { code: 'invalid-argument' })
+		}
+		if (!Number.isSafeInteger(watermark) || watermark < 0) throw new RelayHttpError('watermark is invalid', { code: 'invalid-argument' })
+		return this.#call({ origin, path: '/v3/billing/usage/settle', token: need(desktopToken, TOKEN, 'desktopToken'), operationId: opId,
+			body: { routeId: need(routeId, ROUTE_ID, 'routeId'), opId, reservationId, watermark, final,
+				...(windowId === undefined ? {} : { windowId }) } })
 	}
 }

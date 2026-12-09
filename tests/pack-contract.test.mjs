@@ -301,6 +301,30 @@ test('#11 D2 local-web wire/gzip and summary-gap modules ship in both manifests'
 })
 
 /**
+ * #10 D：桌面商业计量模块必须同时随整包和 overlay 发布。它们被 bridge-rpc /
+ * relay-v2 / 传输入口静态 import，漏任一份清单都会让 Relay 上的计量在 import 阶段失败。
+ */
+test('#10 D relay billing modules ship in both manifests and stay reviewable', async () => {
+	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
+	const modules = ['relay-billing.js', 'relay-billing-snapshot.js', 'relay-billing-http.js',
+		'relay-billing-route.js', 'relay-billing-transfer.js', 'relay-billing-sync.js']
+	const missing = modules.flatMap(name => [
+		...(pkg.files.includes(name) ? [] : [`files: ${name}`]),
+		...(pkg.narwalRuntime.files.includes(name) ? [] : [`narwalRuntime.files: ${name}`]),
+	])
+	assert.deepEqual(missing, [])
+	for (const name of modules) {
+		const text = (await repoFile(name)).toString('utf8')
+		assert.ok(text.length > 0, `missing packaged file: ${name}`)
+		assert.ok(text.replace(/\n$/, '').split('\n').length <= 500, `${name} exceeds 500 lines`)
+	}
+	// 入口真的接线：只改清单没有代码调用时，这里会失败。
+	assert.match((await repoFile('bridge-rpc.js')).toString('utf8'), /relay-billing-transfer\.js/)
+	assert.match((await repoFile('relay-v2.js')).toString('utf8'), /relay-billing-sync\.js/)
+	assert.match((await repoFile('local-web.js')).toString('utf8'), /assertLocalWebAccess/)
+})
+
+/**
  * 结果导向：不靠源码正则猜接线，也不只调用辅助函数。解压 `scripts/pack.mjs`
  * 的 tar 包后，从产物里的真实 `bridge-rpc.js` 入口发起 RPC，验证 localWeb wire
  * 与 summary gap 的响应；只要入口接线被移除，这些断言就会失败。

@@ -2,6 +2,9 @@ import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
 import { readGitHubProjects } from './github-projects.js'
 import { LIVE_ACTIVITY_METHODS } from './live-activities.js'
+import { isBillingCode } from './relay-billing.js'
+import { artifactReadMeter, contentBytes, legacyAttachmentMeter, relayBusinessBypass } from './relay-billing-transfer.js'
+import { prepareBillingRoute } from './relay-billing-route.js'
 import { invokeLocalWeb, LOCAL_WEB_METHODS } from './local-web.js?websocket-preview'
 import { MAID_COMPANION_METHODS, invokeMaidCompanion, readMaidReadiness } from './maid-companion.js?profile'
 import { readSessionSummaries } from './session-summaries.js'
@@ -126,8 +129,29 @@ export function handleDeviceFrame(bridge, device, text) {
 		return
 	}
 	const revision = device.activityRevision
+	const blocked = relayBusinessBypass(bridge, device, ns, method, args)
+	if (blocked) {
+		bridge.send(device, { id, ok: false, error: blocked }, { unary: true })
+		return
+	}
 	const sendResult = frame => {
 		if (device.activityRevision === revision) bridge.send(device, frame, { unary: true })
+	}
+	if ((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
+		|| (ns === 'narwal.billing' && method === 'prepareRoute')) {
+		// 一次性 Claim 只接受已认证的 LAN/Tailscale 直连；Relay 上的转发不能替手机登记路由。
+		if (!device.transport || device.transport === 'relay') {
+			sendResult({ id, ok: false, error: { code: 'narwal/billing-update-required', message: '请在桌面直连通道完成 Relay 开通。' } })
+			return
+		}
+		void prepareBillingRoute(bridge.relayV2, device.tokenId, args).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/')
+			sendResult({ id, ok: false, error: { code: known ? error.code : 'narwal/billing-unavailable',
+				message: error?.message ?? 'Relay 路由准备失败。', details: error?.details ?? {} } })
+		})
+		return
 	}
 	if (request?.stream === true) {
 		void runStream(bridge, device, id, ns, method, args, revision)
@@ -147,8 +171,8 @@ export function handleDeviceFrame(bridge, device, text) {
 				if (device.activityRevision === revision) bridge.send(device, { id, wire: value.wire }, { unary: true })
 			} else sendResult({ id, ok: true, value })
 		}).catch(error => {
-			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/local-web-')
-			sendResult({ id, ok: false, error: known ? { code: error.code, message: error.message }
+			const known = typeof error?.code === 'string' && (error.code.startsWith('narwal/local-web-') || isBillingCode(error.code))
+			sendResult({ id, ok: false, error: known ? { code: error.code, message: error.message, details: error.details ?? {} }
 				: { code: 'narwal/local-web-unavailable', message: '桌面本机网页暂时无法访问。' } })
 		})
 		return
@@ -159,20 +183,52 @@ export function handleDeviceFrame(bridge, device, text) {
 			return
 		}
 		const request = artifactRequest(device)
-		void invokeArtifactDownload(bridge.ctx, method, args, bridge.artifacts?.thumbnails, request).then(value => {
-			sendResult({ id, ok: true, value })
-		}).catch(error => {
-			sendResult({ id, ok: false, error: { code: error.code, message: error.message } })
-		}).finally(() => request.done())
+		const meter = artifactReadMeter(bridge, device, method, args)
+		void (async () => {
+			try {
+				const value = await invokeArtifactDownload(bridge.ctx, method, args, bridge.artifacts?.thumbnails, request,
+					meter ? { beforeRead: bytes => meter.reserve(bytes) } : undefined)
+				await meter?.settle(contentBytes(value))
+				sendResult({ id, ok: true, value })
+			} catch (error) {
+				// 读取失败也必须归还未使用的预约，否则额度会被一个坏引用永久占住。
+				await meter?.release().catch(() => {})
+				throw error
+			} finally {
+				request.done()
+			}
+		})().catch(error => {
+			sendResult({ id, ok: false, error: { code: error.code, message: error.message, details: error.details } })
+		})
 		return
+	}
+
+	/* 旧 `session.attachment` 原图入口走通用 RPC：Relay 上必须补上满额门禁与正文计量。 */
+	if (ns === 'session' && method === 'attachment') {
+		let meter
+		try { meter = legacyAttachmentMeter(bridge, device) } catch (error) {
+			sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/artifact-unavailable',
+				message: error?.message ?? String(error), details: error?.details ?? {} } })
+			return
+		}
+		if (meter) {
+			void bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer }).then(async value => {
+				await meter.charge(value)
+				sendResult({ id, ok: true, value })
+			}).catch(error => {
+				sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/artifact-unavailable',
+					message: error?.message ?? String(error), details: error?.details ?? {} } })
+			})
+			return
+		}
 	}
 	if (ns === 'narwal' && method === 'attachmentUpload') {
 		void bridge.attachmentUploads.invoke(device, args).then(value => {
 			sendResult({ id, ok: true, value })
 		}).catch(error => {
 			const code = error?.code
-			const known = typeof code === 'string' && code.startsWith('narwal/upload-')
-			sendResult({ id, ok: false, error: known ? { code, message: error.message }
+			const known = typeof code === 'string' && (code.startsWith('narwal/upload-') || isBillingCode(code))
+			sendResult({ id, ok: false, error: known ? { code, message: error.message, details: error.details ?? {} }
 				: { code: 'narwal/upload-unavailable', message: '桌面暂时无法上传此附件。' } })
 		})
 		return

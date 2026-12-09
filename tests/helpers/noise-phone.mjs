@@ -9,6 +9,7 @@ export function phoneClient(noise, pair, id, url, pattern = 'session') {
 	const socket = new WebSocket(url, { perMessageDeflate: false, maxPayload: 65535 })
 	socket.binaryType = 'arraybuffer'
 	const controls = []
+	const frames = []
 	let waiter
 	let finished = false
 	const deliver = value => (waiter ? (waiter(value), waiter = undefined) : controls.push(value))
@@ -26,8 +27,11 @@ export function phoneClient(noise, pair, id, url, pattern = 'session') {
 		}
 		const plaintext = Buffer.from(noise.decrypt(session, bytes), 'base64')
 		// 业务帧带 1 字节 flag 前缀（RelaySecureSocket.receive），控制记录是裸 JSON。
-		const body = plaintext[0] === 0 || plaintext[0] === 1 || plaintext[0] === 3 ? plaintext.subarray(1) : plaintext
-		deliver(JSON.parse(body.toString('utf8')))
+		const framed = plaintext[0] === 0 || plaintext[0] === 1 || plaintext[0] === 3
+		const body = framed ? plaintext.subarray(1) : plaintext
+		const value = JSON.parse(body.toString('utf8'))
+		frames.push({ value, framed })
+		deliver(value)
 	})
 	const opened = new Promise((resolveOpen, rejectOpen) => {
 		socket.once('open', resolveOpen)
@@ -44,6 +48,6 @@ export function phoneClient(noise, pair, id, url, pattern = 'session') {
 	const next = () => controls.length ? Promise.resolve(controls.shift())
 		: new Promise(resolveNext => { waiter = resolveNext })
 	const closed = new Promise(resolveClosed => socket.once('close', resolveClosed))
-	return { socket, handshake, send, sendFrame, next, closed, controls }
+	return { socket, handshake, send, sendFrame, next, closed, controls, frames }
 }
 

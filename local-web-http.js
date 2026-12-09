@@ -102,7 +102,9 @@ export function prepareHttpRequest(grant, args) {
 	if (!METHODS.has(method)) throw invalid()
 	const body = requestBody(method, args.body)
 	const headers = requestHeaders(grant, args.headers, body)
-	return { path, method, body, headers }
+	// 上行按手机实际经 RPC 发送的正文计：base64/JSON 文本长度绝不低于解码后的字节。
+	const wireBytes = typeof args.body === 'string' ? Buffer.byteLength(args.body, 'utf8') : body?.length ?? 0
+	return { path, method, body, headers, wireBytes }
 }
 
 function redirectPath(grant, path, location) {

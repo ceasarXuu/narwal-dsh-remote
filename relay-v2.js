@@ -23,7 +23,8 @@ import {
 import { RelayDialer } from './relay-dialer.js'
 import { RelayAccessController } from './relay-access-controller.js'
 import { RelayAccessHttp } from './relay-access-http.js'
-import { echoedRelayAccess, offerCapabilities, relayAccessActivation } from './relay-access-session.js'
+import { echoedRelayAccess, echoedRelayBilling, offerCapabilities, relayAccessActivation } from './relay-access-session.js'
+import { createRelayBilling, pushBillingActivation } from './relay-billing-sync.js'
 import { preflightAccess, readPairingFormat, safeAccessPhase } from './relay-access-upgrade.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
 import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refreshTimeout } from './refresh-read.js'
@@ -102,8 +103,11 @@ export class RelayV2 {
 			bridge, pairings: () => this.pairings, readAccess: () => this.access.verify(),
 			accept: (socket, mode, record, transport, onReady) => this.accept(socket, mode, record, transport, onReady),
 			canDial: () => this.converged,
+			canRelay: pairId => this.billing?.snapshot?.(pairId)?.canRelay === true,
 		})
 		this.http = options.http ?? new RelayAccessHttp(options.httpOptions)
+		this.billing = options.billing ?? createRelayBilling(this)
+		if (this.bridge) this.bridge.billing = this.billing
 		this.controller = options.controller ?? new RelayAccessController({
 			store: this.access, http: this.http, pairings: () => this.pairings, dialer: () => this.dialer,
 			defaultOrigin: () => configuredRelayUrl(bridge), bridge, now: options.now,
@@ -374,9 +378,11 @@ export class RelayV2 {
 				const candidateKey = noise.remotePublicKey(session)
 				if (!latest || latest.phoneKey !== record.phoneKey || candidateKey !== record.phoneKey) throw new Error('Pairing changed during activation')
 				const relayAccess = echoedRelayAccess(activation) ? this.authorization(id, candidateKey) : null
+				if (transport === 'relay') this.billing?.beginConnection(id, { connectionGen: offered })
+				const relayBilling = transport === 'relay' && echoedRelayBilling(activation) ? this.billing?.activation(id) : null
 				sendControl(noise, session, socket, { type: 'activated', ...(compactReplies ? { compactReplies: true } : {}),
-					...(relayAccess ? { relayAccess } : {}) })
-				// Wi-Fi 直连激活不代表中继可达；只有 relay transport 的激活才更新内存观测。
+					...(relayAccess ? { relayAccess } : {}), ...(relayBilling ? { billing: relayBilling } : {}) })
+				pushBillingActivation(this.billing, id, adapter, echoedRelayBilling(activation), transport, offered)
 				if (transport === 'relay') this.controller?.markReachable(id)
 				onReady?.()
 				void this.bridge.attach(adapter, {
@@ -440,14 +446,12 @@ export class RelayV2 {
 	}
 
 	/**
-	 * 何时允许拨号：迁移已收敛，且确实存在可用路线。
-	 *
-	 * 全新/纯直连 profile 也标记为 `converged`（允许配对写入），但 `everPublished === false`
-	 * 表示从未发布过中继授权，拨号必须为零——`selectDialTarget` 拿不到 access 路线时会返回
-	 * null，这里再加一道显式闸门，避免将来放宽 access 校验时意外开始拨号。
+	 * 何时允许拨号：迁移已收敛；全新 profile 只有 billing 已落盘商业路由时才放行。
 	 */
 	startDialer(record) {
-		if (this.closed || !this.converged || this.everPublished === false) return
+		if (this.closed || !this.converged || !record?.id) return
+		// Free 首次 Claim 形成的商业路由也要能起链：是否真的解锁由 billing.canRelay 决定。
+		if (this.everPublished === false && !this.billing?.connection?.(record.id)?.routeId) return
 		this.dialer.start(record)
 	}
 
@@ -457,7 +461,11 @@ export class RelayV2 {
 
 	/** 启动时逐个恢复已配对设备的中继连接（access 不可用即静默只直连）。 */
 	resumeDialers() {
-		for (const record of this.pairings.list()) if (record.phoneKey) this.startDialer(record)
+		for (const record of this.pairings.list()) if (record.phoneKey) {
+			this.startDialer(record)
+			// 重启后先刷新一次权益，购买解锁的 paused 商业路由才能重新起拨。
+			void Promise.resolve(this.billing?.sync?.(record.id, { attach: true })).catch(() => {})
+		}
 	}
 
 	async revoke(id) {
@@ -484,6 +492,7 @@ export class RelayV2 {
 
 	stop() {
 		this.closed = true
+		this.billing?.close?.()
 		this.dialer.stopAll()
 		for (const socket of this.candidates) socket.terminate()
 		for (const socket of this.active.values()) socket.terminate()

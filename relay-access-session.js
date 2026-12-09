@@ -11,17 +11,24 @@
 import { refreshCapability } from './refresh-read.js'
 
 export const RELAY_ACCESS_CAPABILITY = 'relayAccessV1'
+export const RELAY_BILLING_CAPABILITY = 'relayBillingV1'
 
-/** 已认证 session 的能力合并：relayAccessV1 恒开，refreshRead 仍按原规则。 */
+/** 已认证 session 的能力合并：relayAccessV1/relayBillingV1 恒开，refreshRead 仍按原规则。 */
 export function offerCapabilities(mode, transport) {
 	if (mode !== 'session') return undefined
-	return { [RELAY_ACCESS_CAPABILITY]: true, ...(refreshCapability(mode, transport) ? { refreshRead: true } : {}) }
+	return { [RELAY_ACCESS_CAPABILITY]: true, [RELAY_BILLING_CAPABILITY]: true,
+		...(refreshCapability(mode, transport) ? { refreshRead: true } : {}) }
 }
 
 /** 规范能力位优先；无 capabilities 时才兼容旧过渡字段 relayAccess。 */
 export const echoedRelayAccess = control => control?.capabilities !== undefined && control.capabilities !== null
 	? control.capabilities?.relayAccessV1 === true
 	: control?.relayAccess === true
+
+/** 旧手机不识别 billing 时不下发快照；识别后每个 activated 都带该路由权益。 */
+export const echoedRelayBilling = control => control?.capabilities !== undefined && control.capabilities !== null
+	? control.capabilities?.relayBillingV1 === true
+	: control?.relayBilling === true
 
 const KEY = /^[0-9a-f]{64}$/
 const ROUTE = /^[0-9a-f]{32}$/

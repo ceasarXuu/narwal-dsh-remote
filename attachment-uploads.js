@@ -9,6 +9,7 @@ import {
 	mediaTypeMatchesImage,
 	normalizeImageFileName,
 } from './image-file-types.js'
+import { beginUploadReservation } from './relay-billing-transfer.js'
 
 const ID = /^[A-Za-z0-9._:-]{1,128}$/
 const CHUNK_BYTES = 11_250
@@ -124,6 +125,7 @@ export class AttachmentUploads {
 		const pairId = device.tokenId
 		const key = JSON.stringify([pairId, sessionId, uploadId])
 		let upload = this.entries.get(key)
+		let created = false
 		if (action === 'cancel') {
 			if (upload) await this.discard(upload)
 			return { offset: 0 }
@@ -135,7 +137,10 @@ export class AttachmentUploads {
 		}
 		if (action === 'open') {
 			const meta = details(args)
-			if (!upload) upload = this.reserve(key, pairId, sessionId, meta)
+			if (!upload) {
+				upload = this.reserve(key, pairId, sessionId, meta)
+				created = true
+			}
 			if (upload.requestName !== meta.name || upload.size !== meta.size || upload.mediaType !== meta.mediaType ||
 				upload.preserveOriginal !== meta.preserveOriginal) throw conflict()
 		}
@@ -144,6 +149,8 @@ export class AttachmentUploads {
 		upload.queued++
 		const result = upload.pending.then(async () => {
 			if (upload.controller.signal.aborted) throw missing()
+			/* 每次 open/恢复续传都按当前传输路径重新确认预约；并发 append 也先过这道门禁。 */
+			await this.ensureMeter(upload, device)
 			let value
 			if (action === 'open') value = position(upload)
 			else if (action === 'append') value = await this.append(upload, args, decodeChunk(args))
@@ -151,8 +158,45 @@ export class AttachmentUploads {
 			upload.expiresAt = Date.now() + TTL_MS
 			return value
 		}).finally(() => { upload.queued-- })
+		void result.catch(async () => {
+			// 首次预约失败（满额/账本不可用）不留下无计量器的新暂存；已有进度必须保留可续传。
+			if (created && !upload.receiptId) await this.discard(upload).catch(() => {})
+		})
 		upload.pending = result.catch(() => {})
 		return result
+	}
+
+	/**
+	 * 计量器跟随当前传输路径：直连转 Relay 补建，Relay 转直连停用，换路/换代后
+	 * 先 final 归还旧预约再按剩余字节建立新预约。调用点已在 upload.pending 串行链内。
+	 */
+	async ensureMeter(upload, device) {
+		const relay = device?.transport === 'relay'
+		const connection = relay ? this.bridge.billing?.connection?.(upload.pairId) : null
+		if (!relay) {
+			const old = upload.meter
+			upload.meter = undefined
+			await old?.release()
+			return
+		}
+		const remaining = upload.size - upload.offset
+		const reusable = upload.meter && upload.meter.routeId === connection?.routeId &&
+			upload.meter.connectionGen === connection?.connectionGen &&
+			upload.meter.offset <= upload.offset && upload.meter.limit - (upload.offset - upload.meter.offset) >= remaining
+		if (reusable || remaining <= 0) return
+		const old = upload.meter
+		upload.meter = undefined
+		await old?.release()
+		const meter = await beginUploadReservation(this.bridge, device, { size: upload.size, offset: upload.offset })
+		if (upload.controller.signal.aborted) {
+			upload.meter = meter
+			let released = false
+			try { released = (await meter?.release()) !== false } catch { released = false }
+			if (released) upload.meter = undefined
+			else this.entries.set(upload.key, upload)
+			throw missing()
+		}
+		upload.meter = meter
 	}
 
 	reserve(key, pairId, sessionId, meta) {
@@ -199,6 +243,8 @@ export class AttachmentUploads {
 	async append(upload, { offset }, bytes) {
 		const end = offset + bytes.length
 		if (upload.receiptId || offset > upload.offset || end > upload.size) throw conflict()
+		/* 只对真正新增的字节推进水位；续传重放同一区间不重复扣量。 */
+		if (offset === upload.offset && end > offset) await upload.meter?.advance(end)
 		const handle = await this.stage(upload)
 		if (offset < upload.offset) {
 			if (end > upload.offset) throw conflict()
@@ -270,6 +316,10 @@ export class AttachmentUploads {
 			if (typeof result?.receiptId !== 'string' || !result.receiptId) throw unavailable()
 			upload.receiptId = result.receiptId
 		} finally { data.destroy() }
+		// 文件已经交付给宿主：确认完整水位后归还预约余量；结算失败不能吞掉已完成的附件。
+		try { await upload.meter?.advance(upload.offset) } catch { /* retried by the next settle */ }
+		await upload.meter?.release()
+		upload.meter = undefined
 		await this.releaseFile(upload).catch(() => this.reportCleanupFailure())
 		return position(upload)
 	}
@@ -289,6 +339,14 @@ export class AttachmentUploads {
 		upload.controller.abort()
 		upload.discarding ??= upload.pending.then(async () => {
 			await this.releaseFile(upload)
+			const released = upload.meter ? await upload.meter.release() : true
+			if (!released) {
+				// 归还预约失败时保留清理记录，后续 cancel/sweep 还能再次发出 final:true。
+				upload.discarding = undefined
+				this.reportCleanupFailure()
+				return
+			}
+			upload.meter = undefined
 			this.entries.delete(upload.key)
 		}).catch(() => {
 			upload.discarding = undefined

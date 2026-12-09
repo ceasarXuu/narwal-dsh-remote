@@ -6,6 +6,11 @@ import {
 } from './local-web-http.js'
 import { LocalWebSocket } from './local-web-socket.js'
 import { encodeLocalWebRecord, HTTP_DATA_BYTES, RPC_ID, WIRE_DOWN_FLAG } from './local-web-wire.js'
+import { isBillingError } from './relay-billing.js'
+import {
+	assertBusinessAccess, assertLocalWebAccess, beginLocalWebWrite, chargeLocalWeb, encodedBodyBytes,
+	localWebWriteBytes,
+} from './relay-billing-transfer.js'
 
 const TTL_MS = 30 * 60_000
 export const IDLE_MS = 20_000
@@ -140,9 +145,41 @@ function closeExchanges(grant, device) {
 	}
 }
 
-export function revokeLocalWeb(bridge, pairId) {
+/** 撤销只命中受影响的 Relay `(routeId, connectionGen)`；直连预览与别的连接不受影响。 */
+function matchesRevocation(grant, target) {
+	if (!target || target.routeId === undefined) return true
+	if (!grant.routeId || grant.routeId !== target.routeId) return false
+	return target.connectionGen === undefined || grant.connectionGen === target.connectionGen
+}
+
+function abortOpenings(bridge, pairId, target) {
+	for (const device of bridge.devices?.values?.() ?? []) {
+		const opening = device?.tokenId === pairId && device.transport === 'relay' ? device.localWebOpening : null
+		if (!opening) continue
+		const matches = !target || target.routeId === undefined ? true
+			: opening.routeId !== undefined
+				? opening.routeId === target.routeId &&
+					(target.connectionGen === undefined || opening.connectionGen === target.connectionGen)
+				// 手工构造/旧路径的 opening 没有代际：只有明确的当前代际撤销才取消它。
+				: target.current === true
+		if (matches) { opening.abort(); delete device.localWebOpening }
+	}
+}
+
+function relayConnectionPresent(bridge, pairId) {
+	for (const device of bridge.devices?.values?.() ?? []) {
+		if (device?.tokenId === pairId && device.transport === 'relay') return true
+	}
+	return false
+}
+
+export function revokeLocalWeb(bridge, pairId, target) {
 	const grant = bridge.localWeb?.get(pairId)
-	if (!grant) return
+	const matched = Boolean(grant && matchesRevocation(grant, target))
+	// 已切到 LAN/Tailscale 的连接没有 Relay 预览可撤销；别把直连预览一起关掉。
+	if (target?.routeId !== undefined && !matched && !relayConnectionPresent(bridge, pairId)) return
+	abortOpenings(bridge, pairId, target)
+	if (!matched) return
 	bridge.localWeb.delete(pairId)
 	clearTimeout(grant.expiry)
 	closeExchanges(grant)
@@ -200,6 +237,19 @@ export function grantLocalWeb(bridge, pairId, port) {
 	return { port, expiresAt }
 }
 
+/** 预览 grant 记录打开时的传输路径与连接代际，供撤销精确命中。 */
+function bindGrantRoute(bridge, grant, device) {
+	grant.transport = device.transport
+	if (device.transport === 'relay') {
+		const connection = bridge.billing?.connection?.(device.tokenId)
+		grant.routeId = connection?.routeId
+		grant.connectionGen = connection?.connectionGen
+	} else {
+		grant.routeId = undefined
+		grant.connectionGen = undefined
+	}
+}
+
 function setIdle(grant, record) {
 	clearTimeout(record.idle)
 	record.idle = setTimeout(() => finish(grant, record), IDLE_MS).unref()
@@ -229,20 +279,46 @@ function wireReply(record, rid, header, bytes) {
 	return { wire: encodeLocalWebRecord(WIRE_DOWN_FLAG, { rid, ...header }, bytes) }
 }
 
+/** 预约等待期间预览可能被撤销/换路；写入上游前必须按原 grant 与当前连接再次复核。 */
+function grantAlive(bridge, grant, record, device) {
+	if (device.disposed || !device.active || bridge.localWeb?.get(device.tokenId) !== grant ||
+		!grant.responses.has(record.id)) return false
+	if (device.transport !== 'relay' || grant.routeId === undefined) return true
+	const connection = bridge.billing?.connection?.(device.tokenId)
+	return Boolean(connection && connection.routeId === grant.routeId && connection.connectionGen === grant.connectionGen)
+}
+
 function readReply(record, rid, chunk) {
 	return wireReply(record, rid, { kind: 'localWebRead', offset: chunk.offset, eof: chunk.eof }, chunk.bytes)
 		?? { offset: chunk.offset, body: chunk.bytes.toString('base64'), eof: chunk.eof }
+}
+
+/** 同一 offset 的缓存重放是协议幂等重报，不重复扣量；只有新块才计费。 */
+async function billChunk(bridge, device, record, chunk) {
+	if (!chunk?.bytes?.length || record.billedOffset === chunk.offset) return
+	await chargeLocalWeb(bridge, device, 'down', encodedBodyBytes(record.wire, chunk.bytes))
+	record.billedOffset = chunk.offset
 }
 
 async function start(bridge, grant, device, args, rid) {
 	const prepared = prepareHttpRequest(grant, args)
 	const total = [...bridge.localWeb.values()].reduce((count, sharing) => count + sharing.responses.size, 0)
 	if (grant.responses.size >= MAX_INFLIGHT || total >= MAX_DESKTOP_INFLIGHT) throw error('busy', '当前网页请求太多，请稍后重试。')
-	const record = { device, id: randomUUID(), offset: 0, busy: true, wire: wireEnabled(grant, device, rid) ? 1 : 0 }
+	const record = { device, id: randomUUID(), offset: 0, busy: true, billedOffset: -1, wire: wireEnabled(grant, device, rid) ? 1 : 0 }
 	grant.responses.set(record.id, record)
 	try {
 		setIdle(grant, record)
-		const response = await upstream(grant, record, prepared)
+		/* HTTP 上行正文按手机实际发送的 base64/JSON 线上长度预约，再写入上游端口。 */
+		const upload = prepared.wireBytes ? await beginLocalWebWrite(bridge, device, prepared.wireBytes) : null
+		let response
+		try {
+			if (!grantAlive(bridge, grant, record, device)) throw notShared()
+			response = await upstream(grant, record, prepared)
+			await upload?.commit()
+		} catch (cause) {
+			await upload?.cancel().catch(() => {})
+			throw cause
+		}
 		if (!grant.responses.has(record.id)) throw notShared()
 		const metadata = responseMetadata(grant, prepared.path, response)
 		if (prepared.method !== 'HEAD' && /^\d+$/.test(response.headers['content-length'] ?? '')
@@ -259,6 +335,7 @@ async function start(bridge, grant, device, args, rid) {
 		}
 		record.iterator = iterator
 		const chunk = await readChunk(grant, record)
+		await billChunk(bridge, device, record, chunk)
 		const header = {
 			kind: 'localWebRequest', status: metadata.status, headers: metadata.headers, offset: 0, eof: chunk.eof,
 			...(metadata.cookies?.length ? { cookies: metadata.cookies } : {}),
@@ -314,17 +391,26 @@ async function invokeWebSocket(bridge, grant, device, method, args, rid) {
 	}
 	if (!socket || socket.device !== device) throw unavailable()
 	if (method === 'localWebSocketWrite') {
+		let bytes
 		if (args.wire === 1) {
 			if (!socket.wire || !Buffer.isBuffer(args.data)) throw invalid()
-			await socket.write(args.data)
-		} else {
-			await socket.write(decodeBlock(args.body))
+			bytes = args.data
+		} else bytes = decodeBlock(args.body)
+		const meter = await beginLocalWebWrite(bridge, device, localWebWriteBytes(args))
+		try {
+			// 先完成已获准块的写入，再 final 结算：额度恰好耗尽时撤销不会抢在交付之前。
+			await socket.write(bytes)
+			await meter.commit()
+		} catch (cause) {
+			await meter.cancel().catch(() => {})
+			throw cause
 		}
 		return { ok: true }
 	}
 	const block = await socket.read()
 	if (!grant.sockets.has(socket.id)) throw notShared()
 	if (block.eof) finishSocket(grant, socket)
+	await chargeLocalWeb(bridge, device, 'down', encodedBodyBytes(socket.wire ? 1 : 0, block.bytes))
 	return wireReply({ wire: socket.wire ? 1 : 0 }, rid, { kind: 'localWebSocketRead', eof: block.eof }, block.bytes)
 		?? { body: block.bytes.toString('base64'), eof: block.eof }
 }
@@ -334,6 +420,9 @@ async function openLocalWeb(bridge, device, args, grant) {
 	ensureUserPort(bridge, target.port)
 	device.localWebOpening?.abort()
 	const opening = new AbortController()
+	const connection = device.transport === 'relay' ? bridge.billing?.connection?.(device.tokenId) : null
+	opening.routeId = connection?.routeId
+	opening.connectionGen = connection?.connectionGen
 	device.localWebOpening = opening
 	try {
 		if (grant?.port !== target.port || grant.fromLink) {
@@ -343,6 +432,8 @@ async function openLocalWeb(bridge, device, args, grant) {
 			if (!published) throw error('link-required', '只能直接预览桌面会话提供的本地网页。')
 			grant = sharePort(bridge, device.tokenId, target.port, true)
 		}
+		/* 记录本次打开的实际路径：Relay 撤销不会误关已切到 LAN/Tailscale 的预览。 */
+		bindGrantRoute(bridge, grant, device)
 		closeExchanges(grant)
 		grant.origin = target.origin
 		grant.id = randomUUID()
@@ -358,9 +449,19 @@ async function openLocalWeb(bridge, device, args, grant) {
 export async function invokeLocalWeb(bridge, device, method, args, rid) {
 	if (device.disposed || !device.active || !device.transport || !device.peer ||
 		!bridge.relayV2?.pairings.paired(device.tokenId)) throw unavailable()
+	/* Pro 门禁先于 grant/上游端口：Plus/Free 经 Relay 连端口都不碰，清理入口除外。 */
+	if (method !== 'localWebClose') assertLocalWebAccess(bridge, device)
 	const grant = currentGrant(bridge, device.tokenId)
+	if (method === 'localWebClose') {
+		if (!grant) return { ok: true }
+	} else {
+		assertBusinessAccess(bridge, device)
+	}
 	if (method === 'openLocalWeb') return openLocalWeb(bridge, device, args, grant)
-	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) throw notShared()
+	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) {
+		if (method === 'localWebClose') { closeLocalWebDevice(bridge, device); return { ok: true } }
+		throw notShared()
+	}
 	ensureUserPort(bridge, grant.port)
 	try {
 		if (WEBSOCKET_METHODS.has(method)) return await invokeWebSocket(bridge, grant, device, method, args, rid)
@@ -372,11 +473,27 @@ export async function invokeLocalWeb(bridge, device, method, args, rid) {
 		}
 		const record = grant.responses.get(args.responseId)
 		if (!record || record.device !== device || record.busy) throw unavailable()
-		if (record.last && args.offset === record.last.offset) return readReply(record, rid, record.last)
+		if (record.last && args.offset === record.last.offset) {
+			await billChunk(bridge, device, record, record.last)
+			return readReply(record, rid, record.last)
+		}
 		if (args.offset !== record.offset) throw invalid()
-		try { return readReply(record, rid, await readChunk(grant, record)) }
+		try {
+			const chunk = await readChunk(grant, record)
+			await billChunk(bridge, device, record, chunk)
+			return readReply(record, rid, chunk)
+		}
 		catch (cause) { finish(grant, record); throw cause }
 	} catch (cause) {
+		if (isBillingError(cause)) {
+			// 迟到额度错误只撤销发起该请求的 Relay 代际；绝不按 pairId 误关已切到直连的预览。
+			if (cause.code === 'narwal/business-quota-exhausted' && grant.routeId !== undefined) {
+				revokeLocalWeb(bridge, device.tokenId, {
+					routeId: grant.routeId, connectionGen: grant.connectionGen,
+				})
+			}
+			throw cause
+		}
 		if (typeof cause?.code === 'string' && cause.code.startsWith('narwal/local-web-')) throw cause
 		throw unavailable()
 	}

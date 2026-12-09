@@ -5,6 +5,7 @@ import { isAbsolute, posix, win32 } from 'node:path'
 
 import { createArtifactThumbnails, isThumbnailUnavailable, THUMBNAIL_MAX_EDGE } from './artifact-thumbnails.js'
 import { imageExtension, isImageMediaType } from './image-file-types.js'
+import { isBillingError } from './relay-billing.js'
 
 const CHUNK_BYTES = 256 * 1024
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
@@ -265,7 +266,7 @@ function requestContext(options) {
 	return { signal: external ? AbortSignal.any([external, timeout]) : timeout, deadline }
 }
 
-export async function invokeArtifactDownload(ctx, method, args, thumbnails, options) {
+export async function invokeArtifactDownload(ctx, method, args, thumbnails, options, hooks) {
 	const { sessionId, ref } = requestReference(args)
 	const { offset, version, length = CHUNK_BYTES, variantVersion } = args
 	const variant = args.variant
@@ -295,6 +296,8 @@ export async function invokeArtifactDownload(ctx, method, args, thumbnails, opti
 			if (offset > meta.size) throw artifactError('bad-request', '文件分段超出了文件末尾。')
 			const bytesToRead = Math.min(length, meta.size - offset)
 			if (!bytesToRead) return { data: '' }
+			// 只在文件存在且确认真实分段长度后预约：尾块不会按请求上限误拒。
+			await hooks?.beforeRead?.(bytesToRead)
 			const bytes = await source.readSource(offset, bytesToRead, signal)
 			if (bytes?.byteLength !== bytesToRead) throw changed()
 			const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -316,6 +319,8 @@ export async function invokeArtifactDownload(ctx, method, args, thumbnails, opti
 		const data = thumb.bytes.subarray(offset, offset + bytesToRead)
 		return { data: args.encoding === 'binary' ? data : data.toString('base64') }
 	} catch (error) {
+		// 原件预约的满额错误（含 details.resetsAt）必须原样交给手机，不能改写成不可用。
+		if (isBillingError(error)) throw error
 		if (typeof error?.code === 'string' && error.code.startsWith('narwal/artifact-')) throw error
 		if (isThumbnailUnavailable(error)) throw artifactError('unavailable', '缩略图不可用，请读取原件。')
 		throw unavailable()

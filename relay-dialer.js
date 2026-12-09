@@ -22,20 +22,22 @@ export function relaySocketUrl(origin, path = '/v2/ws/host') {
 }
 
 /** 账户桌面凭据 + 路由归属齐全才允许 v3 拨号（任一项不满足都只直连）。 */
-function accessTarget(access, record, device, now) {
+function accessTarget(access, record, device, now, canRelay) {
 	if (access?.policy?.enabled !== true || device.allowRelay !== true) return null
 	const selected = device.selectedRoute
 	if (selected?.kind !== 'access') return null
 	const route = access.accessRoutes?.[selected.routeId]
 	if (!route || route.routeId !== selected.routeId || route.origin !== selected.origin) return null
-	if (route.remoteState !== 'active') return null
+	// Free 首次 Claim 落盘是 paused；购买解锁后（canRelay）同一路由必须可起拨。
+	const pendingUnlock = route.remoteState === 'paused' && canRelay === true
+	if (route.remoteState !== 'active' && !pendingUnlock) return null
 	if (!Number.isSafeInteger(route.expiresAt) || route.expiresAt <= now) return null
 	const account = access.accountsByOrigin?.[route.origin]
 	if (!account || account.ownerId !== route.ownerId || account.relayDesktopId !== route.relayDesktopId) return null
 	if (account.verificationState !== 'verified' || !TOKEN.test(account.desktopToken ?? '')) return null
 	return {
 		kind: 'access', origin: route.origin, url: relaySocketUrl(route.origin, '/v3/ws/host'),
-		token: account.desktopToken, routeId: route.routeId, expiresAt: route.expiresAt,
+		token: account.desktopToken, routeId: route.routeId, expiresAt: route.expiresAt, pendingUnlock,
 	}
 }
 
@@ -57,14 +59,14 @@ function legacyTarget(access, device, now) {
  * 返回 null 表示「没有可用路线」：access 缺失/损坏、设备未绑定同一 phoneKey、
  * 总开关或设备开关关闭、凭据不完整或已过期。
  */
-export function selectDialTarget(access, record, now = Date.now()) {
+export function selectDialTarget(access, record, now = Date.now(), { canRelay = false } = {}) {
 	if (!access || !record || !PAIR_ID.test(record.id ?? '') || !TOKEN.test(record.phoneKey ?? '')) return null
 	const device = access.devices?.[record.id]
 	// 设备身份必须以持久绑定为准：领取流程先写 access 再交付历史凭据。
 	if (!device || device.phoneKey !== record.phoneKey) return null
 	const selected = device.selectedRoute
 	// 选中 v3 后即使路线 revoked/过期也绝不回退旧 v2；只有显式选中 legacy 才拨 v2。
-	if (selected?.kind === 'access') return accessTarget(access, record, device, now)
+	if (selected?.kind === 'access') return accessTarget(access, record, device, now, canRelay)
 	if (selected?.kind === 'legacy') return legacyTarget(access, device, now)
 	return null
 }
@@ -83,7 +85,7 @@ export function describeDialTarget(target) {
 export class RelayDialer {
 	/** `readAccess()` 返回已校验的 access 状态或 null（缺失/损坏一律视为中继暂停）。 */
 	constructor({ bridge, pairings, readAccess, accept, now = Date.now, schedule = setTimeout, cancel = clearTimeout,
-		canDial = () => true }) {
+		canDial = () => true, canRelay = () => false }) {
 		this.bridge = bridge
 		this.pairings = pairings
 		this.readAccess = readAccess
@@ -93,6 +95,7 @@ export class RelayDialer {
 		this.schedule = schedule
 		this.cancel = cancel
 		this.canDial = canDial
+		this.canRelay = canRelay
 		this.entries = new Map()
 		this.closed = false
 	}
@@ -107,7 +110,9 @@ export class RelayDialer {
 		// 每次重试/实际拨号都复查收敛闸门；冻结后不再建立新连接。
 		if (!this.#allowed()) return null
 		try {
-			return selectDialTarget(this.readAccess(), record, this.now())
+			let canRelay = false
+			try { canRelay = this.canRelay(record.id) === true } catch { canRelay = false }
+			return selectDialTarget(this.readAccess(), record, this.now(), { canRelay })
 		} catch {
 			// access 损坏 = 中继暂停，不是进程错误：只让这条重连链停在这里。
 			return null
@@ -159,7 +164,8 @@ export class RelayDialer {
 			let retryAfterMs = 0
 			socket.on('error', () => { /* close schedules retry */ })
 			socket.on('unexpected-response', (_request, response) => {
-				if (response.statusCode === 401 || response.statusCode === 403) entry.terminal = true
+				// 已准备但尚未解锁的商业路由：403/401 只表示 Relay 还没解锁，不能永久停链。
+				if ((response.statusCode === 401 || response.statusCode === 403) && !target.pendingUnlock) entry.terminal = true
 				const retryAfter = response.headers['retry-after']
 				if (response.statusCode === 429 && typeof retryAfter === 'string' && /^[0-9]{1,5}$/.test(retryAfter)) {
 					retryAfterMs = Number(retryAfter) * 1_000
@@ -181,7 +187,7 @@ export class RelayDialer {
 			socket.once('close', (code, reason) => {
 				if (entry.healthy) this.cancel(entry.healthy)
 				entry.socket = null
-				if (code === 4003 || code === 4005) entry.terminal = true
+				if ((code === 4003 || code === 4005) && !target.pendingUnlock) entry.terminal = true
 				retry({ quick: activated || code === 1000 || (code === 4000 && reason?.toString() === 'peer_left'), retryAfterMs })
 			})
 		}
