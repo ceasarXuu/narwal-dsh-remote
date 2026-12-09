@@ -63,8 +63,11 @@ export async function apply(ctx, config) {
 	const updates = development ? null : createRuntimeUpdates(UPDATE_DIR, bundled.version)
 	const maid = maidDependencies()
 	const bundledNoiseDirectory = fileURLToPath(new URL('./vendor/relay-crypto', import.meta.url))
-	// The packer lists the addon only in the private native archive (not in development).
-	const requireNative = manifest.files?.includes('vendor/relay-crypto/narwal_noise.node') === true
+	// 支持多平台 prebuilds/<platform>-<arch>/narwal_noise.node（公开 npm 包）以及旧单文件布局；
+	// 只在当前平台的二进制确实随包提供时才置为必需，避免不支持的冷门平台启动崩溃。
+	const currentPrebuild = `vendor/relay-crypto/prebuilds/${process.platform}-${process.arch}/narwal_noise.node`
+	const requireNative = manifest.files?.includes(currentPrebuild) === true
+		|| manifest.files?.includes('vendor/relay-crypto/narwal_noise.node') === true
 	let updateStatus = 'idle'
 	let stopped = false
 	let current

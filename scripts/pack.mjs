@@ -19,28 +19,68 @@ function stageNoiseRuntime(directory) {
   if (!directory.trim()) throw new Error('NARWAL_NOISE_DIR must point to a built Narwal Noise Node runtime')
   const vendorPath = 'vendor/relay-crypto'
   mkdirSync(join(staging, vendorPath), { recursive: true })
-  for (const file of ['index.mjs', 'node.mjs', 'narwal_noise.node']) {
-    const input = resolve(directory, file)
-    const asset = lstatSync(input, { throwIfNoEntry: false })
+  const stageFile = (source, relative) => {
+    const asset = lstatSync(source, { throwIfNoEntry: false })
     if (!asset?.isFile() || !asset.size) {
-      throw new Error(`Missing or invalid Narwal Noise runtime file: ${input}`)
+      throw new Error(`Missing or invalid Narwal Noise runtime file: ${source}`)
     }
-    const relative = `${vendorPath}/${file}`
-    cpSync(input, join(staging, relative))
-    pkg.files.push(relative)
+    mkdirSync(dirname(join(staging, relative)), { recursive: true })
+    cpSync(source, join(staging, relative))
+    if (!pkg.files.includes(relative)) pkg.files.push(relative)
   }
-  execFileSync(process.execPath, ['--input-type=module', '-e', `
-    import { pathToFileURL } from 'node:url'
-    const { loadNodeNoise } = await import(pathToFileURL(process.argv[1]).href)
-    const { privateKey, publicKey } = loadNodeNoise().generateKeypair()
-    if (![privateKey, publicKey].every(key => /^[0-9a-f]{64}$/.test(key))) {
-      throw new Error('Invalid keypair from staged Narwal Noise runtime')
+
+  for (const file of ['index.mjs', 'node.mjs']) {
+    stageFile(resolve(directory, file), `${vendorPath}/${file}`)
+  }
+
+  const prebuildsRoot = resolve(directory, 'prebuilds')
+  const hasPrebuilds = lstatSync(prebuildsRoot, { throwIfNoEntry: false })?.isDirectory() === true
+  let stagedCurrentPlatform = false
+
+  if (hasPrebuilds) {
+    const targets = readdirSync(prebuildsRoot, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort()
+    if (!targets.length) throw new Error(`No platform directories found under ${prebuildsRoot}`)
+    for (const target of targets) {
+      const relative = `${vendorPath}/prebuilds/${target}/narwal_noise.node`
+      stageFile(join(prebuildsRoot, target, 'narwal_noise.node'), relative)
+      if (target === `${process.platform}-${process.arch}`) stagedCurrentPlatform = true
     }
-  `, join(staging, vendorPath, 'node.mjs')], { stdio: 'inherit' })
-  pkg.private = true
-  delete pkg.publishConfig
-  pkg.os = [process.platform]
-  pkg.cpu = [process.arch]
+    // 多平台预构建同步进入 narwalRuntime.files，确保热更新 overlay 也能携带加密运行时。
+    for (const file of ['index.mjs', 'node.mjs']) {
+      const rel = `${vendorPath}/${file}`
+      if (!pkg.narwalRuntime.files.includes(rel)) pkg.narwalRuntime.files.push(rel)
+    }
+    for (const target of targets) {
+      const rel = `${vendorPath}/prebuilds/${target}/narwal_noise.node`
+      if (!pkg.narwalRuntime.files.includes(rel)) pkg.narwalRuntime.files.push(rel)
+    }
+  } else {
+    stageFile(resolve(directory, 'narwal_noise.node'), `${vendorPath}/narwal_noise.node`)
+    stagedCurrentPlatform = true
+  }
+
+  if (stagedCurrentPlatform) {
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import { pathToFileURL } from 'node:url'
+      const { loadNodeNoise } = await import(pathToFileURL(process.argv[1]).href)
+      const { privateKey, publicKey } = loadNodeNoise().generateKeypair()
+      if (![privateKey, publicKey].every(key => /^[0-9a-f]{64}$/.test(key))) {
+        throw new Error('Invalid keypair from staged Narwal Noise runtime')
+      }
+    `, join(staging, vendorPath, 'node.mjs')], { stdio: 'inherit' })
+  }
+
+  // 多平台 prebuilds 面向公开 npm/GitHub 分发；仅旧单平台单文件布局保留私有包标记。
+  if (!hasPrebuilds) {
+    pkg.private = true
+    delete pkg.publishConfig
+    pkg.os = [process.platform]
+    pkg.cpu = [process.arch]
+  }
+  return { hasPrebuilds }
 }
 
 try {
@@ -64,14 +104,14 @@ try {
   const releaseClient = await buildClient({ minify: true })
   writeFileSync(clientPath, releaseClient.source)
   await checkArtifact({ ...releaseClient, source: readFileSync(clientPath, 'utf8') })
-  if (noiseDirectory !== undefined) stageNoiseRuntime(noiseDirectory)
+  const stagedNoise = noiseDirectory !== undefined ? stageNoiseRuntime(noiseDirectory) : undefined
 
   // Preserve module paths used by DSH and the host hot reloader.
   // 引导文件（入口、更新器、兼容表客户端、状态、客户端与 patch）不参与 overlay，
   // 必须随整包一起分发；这里的列表与 runtime-updates.js 的 BOOTSTRAP_FILES 保持一致。
   const runtimeFiles = [
     ...BOOTSTRAP_FILES.filter(file => !['client.js', 'cordis.patch.yml', 'package.json'].includes(file)),
-    ...pkg.narwalRuntime.files,
+    ...pkg.narwalRuntime.files.filter(file => file.endsWith('.js') || file.endsWith('.mjs')),
   ]
   await Promise.all(runtimeFiles.map(async file => {
     const output = join(staging, file)
@@ -85,7 +125,7 @@ try {
     writeFileSync(output, code)
   }))
 
-  if (noiseDirectory === undefined) delete pkg.private
+  if (noiseDirectory === undefined || stagedNoise?.hasPrebuilds) delete pkg.private
   delete pkg.scripts
   delete pkg.devDependencies
   writeFileSync(join(staging, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
