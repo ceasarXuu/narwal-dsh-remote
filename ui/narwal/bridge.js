@@ -1,4 +1,9 @@
 
+import { useCallback, useSyncExternalStore } from 'react'
+import { en, zh } from './locale.js'
+
+export const NARWAL_LOCALE_NS = 'settings.narwal'
+
 export const bridgeHost = (() => {
 	try {
 		const h = globalThis.location?.hostname ?? ''
@@ -16,6 +21,22 @@ export function readBridgePort(form) {
 	const value = snapshot?.value?.port ?? snapshot?.port
 	const port = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0
 	return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 48317
+}
+
+export function useBridgePort(form) {
+	const subscribe = useCallback(listener => form?.subscribe?.(listener) ?? (() => {}), [form])
+	const getPort = useCallback(() => readBridgePort(form), [form])
+	return useSyncExternalStore(subscribe, getPort, getPort)
+}
+
+export function createNarwalTranslator(locale) {
+	const bound = typeof locale?.bind === 'function' ? locale.bind(NARWAL_LOCALE_NS) : null
+	const lang = String(globalThis.navigator?.language ?? '').toLowerCase()
+	const fallback = lang.startsWith('en') ? en : zh
+	return key => {
+		const translated = bound?.(key)
+		return translated && translated !== key ? translated : (fallback[key] ?? en[key] ?? key)
+	}
 }
 
 export function mirrorWorkspaceExpansion(slots, form) {
@@ -52,7 +73,7 @@ export function mirrorWorkspaceExpansion(slots, form) {
 		}
 	}
 	function bind() {
-		const next = slots.entries(slot).find(entry => entry.store?.spec?.persist === 'dsh.workspace.view.v5')?.store
+		const next = slots.entries(slot).find(entry => /^dsh\.workspace\.view\.v\d+$/.test(entry.store?.spec?.persist ?? ''))?.store
 		if (next === handle) return
 		unsubscribeView?.()
 		handle = next

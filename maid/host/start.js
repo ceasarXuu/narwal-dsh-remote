@@ -14,7 +14,7 @@ import { attachTools } from './tools.js'
 
 /** Internal body of a release-owned Cordis fiber, never a standalone bundle entry. */
 export async function startMaid(ctx, dependencies, activeVersion, readUpdate) {
-  const warn = message => ctx.logger.warn('Maid：' + message)
+  const warn = message => ctx.logger.warn('Narwal：' + message)
   const root = join(ctx.profileContext.dir, 'maid')
   const store = await openStore(root)
   const mainSessionId = store.read().sessionId

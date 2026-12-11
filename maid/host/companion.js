@@ -17,6 +17,15 @@ export function createCompanion(runtime) {
       await avatar.save(image.body, image.type)
       return profile.read()
     },
+    async saveAvatarBytes(body, type) {
+      const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body)
+      await avatar.save(bytes, type)
+      return profile.read()
+    },
+    async clearAvatar() {
+      await avatar.clear()
+      return profile.read()
+    },
     async notebook() {
       const { notes, tasks, notices, schedules, scheduleAvailable } = await runtime.notebook()
       return {

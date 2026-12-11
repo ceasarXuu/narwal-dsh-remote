@@ -12,7 +12,7 @@ const maxText = 600
 const OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/
 const writeTools = new Set(['write', 'edit', 'apply_patch', 'file_write', 'file_edit'])
 const changeLanguage = /(?:已(?:经)?(?:完成|修复|通过|提交|合并|部署|发布|交付|更新|决定|确认|选定|延期|回滚|恢复)|(?:完成|修复|提交|部署|发布|交付|更新|确认)了|验证通过|阻塞|受阻|卡在|失败|决定采用|决定使用|确认采用|结论是|截至|负责人为|\b(?:completed|fixed|verified|committed|merged|deployed|released|delivered|implemented|updated|blocked|failed|decided|confirmed|approved|deadline|rollback|restored)\b)/iu
-const routinePrompt = /^(?:你好|哈喽|嗨|谢谢|多谢|收到|再见|hello|hi|hey|thanks|thank you|bye)(?:[,，]?\s*maid)?[\s\p{P}]*$/iu
+const routinePrompt = /^(?:你好|哈喽|嗨|谢谢|多谢|收到|再见|hello|hi|hey|thanks|thank you|bye)(?:[,，]?\s*(?:narwal|maid))?[\s\p{P}]*$/iu
 
 function compact(value, limit = maxText) {
   return typeof value === 'string'
@@ -200,14 +200,14 @@ export function createProjectEvidence(ctx, store) {
       const sources = tasks.filter(task => task.workspaceId === workspace.id).map(taskSource)
       const version = await gitSource(workspace, signal).catch(error => {
         signal?.throwIfAborted()
-        ctx.logger?.warn('Maid 无法读取项目版本：' + error.message)
+        ctx.logger?.warn('Narwal 无法读取项目版本：' + error.message)
       })
       if (version) sources.push(version)
       for (const sessionId of workspace.sessionIds) {
         if (representedSessions.has(sessionId) || owners.get(sessionId) !== workspace.id) continue
         const source = await sessionSource(sessionId, signal).catch(error => {
           signal?.throwIfAborted()
-          ctx.logger?.warn('Maid 无法检查项目会话：' + error.message)
+          ctx.logger?.warn('Narwal 无法检查项目会话：' + error.message)
         })
         if (source) sources.push(source)
       }

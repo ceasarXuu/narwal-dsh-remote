@@ -2,28 +2,16 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { bridgeHost } from './bridge.js'
 import { border, sub, title, btn, btnDanger, card } from './styles.js'
 import { UpdateSection } from './update.js'
-import { RelaySection } from './relay.js'
-
-const wifiColor = '#5785df'
-const relayColor = '#3a9e80'
-const trafficNumber = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
-
-function formatMegabytes(bytes) {
-	const megabytes = bytes / 1_000_000
-	return megabytes > 0 && megabytes < 0.01
-		? `<${trafficNumber.format(0.01)} MB`
-		: `${trafficNumber.format(megabytes)} MB`
-}
 
 function QrBlock(props) {
 	const { token, port, t } = props
-	return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: '8px 0 20px' } },
+	return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: '8px 16px 20px', textAlign: 'center' } },
 		React.createElement('img', {
 			src: token.protocol === 2
 				? `http://${bridgeHost}:${port}/v2/qr.svg?id=${encodeURIComponent(token.id)}`
 				: `http://${bridgeHost}:${port}/qr.svg?token=${encodeURIComponent(token.secret)}`,
 			alt: 'Narwal pairing QR', width: 176, height: 176,
-			style: { imageRendering: 'pixelated', background: '#fff', padding: 8, borderRadius: 10 }
+			style: { width: 176, maxWidth: '100%', height: 'auto', aspectRatio: '1 / 1', boxSizing: 'border-box', imageRendering: 'pixelated', background: '#fff', padding: 8, borderRadius: 10 }
 		}),
 		React.createElement('div', { style: sub }, t('scanHint')),
 		token.expiresAt ? React.createElement('div', { style: sub }, t('codeExpiry')) : null)
@@ -47,8 +35,9 @@ function DeviceName(props) {
 			onKeyDown: (e) => { if (e.key === 'Enter') commit(); else if (e.key === 'Escape') setDraft(null) }
 		})
 	}
-	return React.createElement('div', { style: { ...title, cursor: 'text', display: 'inline-flex', alignItems: 'center', gap: 6 }, title: t('rename'), onClick: () => setDraft(name) },
-		name, React.createElement('span', { style: { ...sub, fontWeight: 400 } }, '\u270E'))
+	return React.createElement('div', { style: { ...title, cursor: 'text', display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }, title: t('rename'), onClick: () => setDraft(name) },
+		React.createElement('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
+		React.createElement('span', { style: { ...sub, fontWeight: 400, flex: 'none' } }, '\u270E'))
 }
 
 function LocalWebSharing({ token, onUpdate, t }) {
@@ -78,77 +67,170 @@ function LocalWebSharing({ token, onUpdate, t }) {
 function DeviceRow(props) {
 	const { token, online, open, first, port, t, onToggle, onRemove, onRename, onWebUpdate } = props
 	return React.createElement('div', { style: first ? null : { borderTop: border } },
-		React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px' } },
+		React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', flexWrap: 'wrap' } },
 			React.createElement('span', { style: { width: 8, height: 8, borderRadius: 4, flex: 'none', background: online ? '#2f9e5e' : '#c4c4c4' } }),
-			React.createElement('div', { style: { flex: 1, minWidth: 0 } },
+			React.createElement('div', { style: { flex: '1 1 120px', minWidth: 0 } },
 				React.createElement(DeviceName, { token, t, onRename }),
 				React.createElement('div', { style: sub },
-					(online ? t('online') : token.expiresAt ? t('waitingForScan') : t('offline')) +
-					(token.relayEnabled === true ? ` · ${t('relayEnabled')}` : ''))),
-			(token.protocol !== 2 || token.expiresAt) ? React.createElement('button', { style: btn, onClick: onToggle }, open ? t('hideQr') : t('showQr')) : null,
-			React.createElement('button', { style: btnDanger, onClick: onRemove }, t('remove'))),
+					online ? t('online') : token.expiresAt ? t('waitingForScan') : t('offline'))),
+			React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 'none', marginInlineStart: 'auto' } },
+				(token.protocol !== 2 || token.expiresAt) ? React.createElement('button', { style: btn, onClick: onToggle }, open ? t('hideQr') : t('showQr')) : null,
+				React.createElement('button', { style: btnDanger, onClick: onRemove }, t('remove')))),
 		open && (token.protocol !== 2 || token.expiresAt) ? React.createElement(QrBlock, { token, port, t }) : null,
 		Object.hasOwn(token, 'localWeb') ? React.createElement(LocalWebSharing, { token, onUpdate: onWebUpdate, t }) : null)
 }
 
-function TrafficSummary({ label, color, bytes }) {
-	return React.createElement('div', { style: { minWidth: 0 } },
-		React.createElement('div', { style: { ...sub, display: 'flex', alignItems: 'center', gap: 6 } },
-			React.createElement('span', { 'aria-hidden': true, style: { width: 7, height: 7, borderRadius: 4, background: color } }), label),
-		React.createElement('div', { style: { fontSize: 20, marginTop: 3, fontWeight: 600, fontVariantNumeric: 'tabular-nums' } }, formatMegabytes(bytes)))
+function formatTemplate(template, vars) {
+	return String(template ?? '').replace(/\{(\w+)\}/g, (_, key) => vars[key] ?? '')
 }
 
-function TrafficChart({ days, wifiLabel, relayLabel }) {
-	const max = Math.max(1, ...days.map(day => day.wifiBytes + day.relayBytes))
-	return React.createElement('div', { 'aria-hidden': true, style: { marginTop: 16 } },
-		React.createElement('div', { style: { display: 'flex', height: 50, gap: 3, borderBottom: border } },
-			days.map(day => React.createElement('div', {
-				key: day.date, title: `${day.date}\n${wifiLabel} ${formatMegabytes(day.wifiBytes)}\n${relayLabel} ${formatMegabytes(day.relayBytes)}`,
-				style: { display: 'flex', flexDirection: 'column-reverse', flex: 1, borderRadius: '2px 2px 0 0', overflow: 'hidden', alignSelf: 'end', height: (day.wifiBytes + day.relayBytes) / max * 100 + '%' },
+function CompatNotice({ compat, t }) {
+	if (!compat) return null
+	const degraded = Array.isArray(compat.degradedFeatures) ? compat.degradedFeatures : []
+	if (!compat.hostIncompatible && degraded.length === 0) return null
+	const current = compat.dshVersion ? `v${compat.dshVersion}` : t('compatVersionUnknown')
+	const min = compat.minDshVersion || '0.2.1-rc.1'
+	const featureList = degraded.map(name => t(`compatFeature_${name}`) || name).join('、')
+	const isCore = compat.hostIncompatible === true
+	return React.createElement('div', {
+		role: 'status',
+		style: {
+			...card,
+			marginBottom: 16,
+			padding: '12px 14px',
+			borderColor: isCore ? 'rgba(229, 72, 77, 0.45)' : 'rgba(217, 119, 6, 0.4)',
+			background: isCore ? 'rgba(229, 72, 77, 0.08)' : 'rgba(217, 119, 6, 0.08)',
+		},
+	},
+	React.createElement('div', { style: { ...title, color: isCore ? '#e5484d' : 'inherit', marginBottom: 4 } },
+		t(isCore ? 'compatCoreTitle' : 'compatDegradedTitle')),
+	React.createElement('div', { style: sub },
+		formatTemplate(t(isCore ? 'compatCoreDesc' : 'compatDegradedDesc'), { current, min, features: featureList })))
+}
+
+function DeviceNameSection({ info, t, onSave }) {
+	const [draft, setDraft] = useState(null)
+	const [busy, setBusy] = useState(false)
+	const [feedback, setFeedback] = useState(null)
+	const timerRef = useRef(null)
+
+	useEffect(() => () => { clearTimeout(timerRef.current) }, [])
+
+	if (!info) return null
+	const current = info.customDeviceName ?? info.deviceName ?? ''
+	const defaultName = info.defaultDeviceName || info.deviceName || ''
+	const value = draft ?? current
+	const trimmed = value.trim()
+	const isCustom = Boolean(info.customDeviceName)
+	const effectiveNext = trimmed === '' || trimmed === defaultName ? null : trimmed
+	const effectiveCurrent = info.customDeviceName ?? null
+	const dirty = draft !== null && effectiveNext !== effectiveCurrent
+
+	const flash = (kind) => {
+		clearTimeout(timerRef.current)
+		setFeedback(kind)
+		if (kind === 'saved' || kind === 'reset') {
+			timerRef.current = setTimeout(() => setFeedback(null), 2600)
+		}
+	}
+
+	const submit = async (nextName, mode) => {
+		if (busy) return
+		setBusy(true)
+		setFeedback(null)
+		try {
+			const result = await onSave(nextName)
+			if (result?.ok) {
+				setDraft(null)
+				flash(mode)
+			} else if (result?.error === 'device-name-too-long') {
+				flash('tooLong')
+			} else if (result?.error === 'invalid-device-name') {
+				flash('invalid')
+			} else {
+				flash('failed')
+			}
+		} finally {
+			setBusy(false)
+		}
+	}
+
+	const feedbackText = feedback === 'saved'
+		? t('deviceNameSaved')
+		: feedback === 'reset'
+			? t('deviceNameResetDone')
+			: feedback === 'tooLong'
+				? t('deviceNameTooLong')
+				: feedback === 'invalid'
+					? t('deviceNameInvalid')
+					: feedback === 'failed'
+						? t('failed')
+						: null
+	const feedbackError = feedback === 'tooLong' || feedback === 'invalid' || feedback === 'failed'
+
+	return React.createElement('section', { style: { marginBottom: 20 }, 'aria-label': t('deviceNameTitle') },
+		React.createElement('div', { style: { ...title, marginBottom: 10 } }, t('deviceNameTitle')),
+		React.createElement('form', {
+			style: { ...card, padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8 },
+			onSubmit: event => {
+				event.preventDefault()
+				if (dirty) void submit(effectiveNext, effectiveNext === null ? 'reset' : 'saved')
 			},
-			React.createElement('span', { style: { flex: day.wifiBytes, backgroundColor: wifiColor } }),
-			React.createElement('span', { style: { flex: day.relayBytes, backgroundColor: relayColor } })))),
-		React.createElement('div', { style: { ...sub, display: 'flex', justifyContent: 'space-between', marginTop: 4 } },
-			days[0].date.slice(5), days.at(-1).date.slice(5)))
-}
-
-function TrafficSection({ traffic, t }) {
-	const days = traffic?.days
-	const wifiLabel = t('trafficWifi')
-	const relayLabel = t('trafficRelay')
-	const heading = React.createElement('div', { style: title }, t('trafficTitle'))
-	const range = React.createElement('div', { style: { ...sub, margin: '3px 0 10px' } }, t('trafficRange'))
-	const content = Array.isArray(days) && days.length
-		? React.createElement('div', { style: { ...card, padding: 16 } },
-			React.createElement('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 16 } },
-				React.createElement(TrafficSummary, { label: wifiLabel, color: wifiColor, bytes: days.reduce((sum, day) => sum + day.wifiBytes, 0) }),
-				React.createElement(TrafficSummary, { label: relayLabel, color: relayColor, bytes: days.reduce((sum, day) => sum + day.relayBytes, 0) })),
-			React.createElement(TrafficChart, { days, wifiLabel, relayLabel }),
-			React.createElement(TrafficDetails, { days, columnLabels: [t('trafficDate'), wifiLabel, relayLabel], label: t('trafficDetails') }))
-		: React.createElement('div', { style: { ...card, ...sub, padding: 16 } }, t('trafficUnavailable'))
-	return React.createElement('section', { style: { marginTop: 24 }, 'aria-label': t('trafficTitle') }, heading, range, content)
-}
-
-function TrafficDetails({ days, columnLabels, label }) {
-	const cell = { textAlign: 'start', padding: '6px 4px', borderBottom: border, fontWeight: 'inherit' }
-	const columns = columnLabels.map(text => React.createElement('th', { key: text, scope: 'col', style: cell }, text))
-	const rows = [...days].reverse().map(day => React.createElement('tr', { key: day.date },
-		React.createElement('th', { scope: 'row', style: cell }, day.date),
-		React.createElement('td', { style: cell }, formatMegabytes(day.wifiBytes)),
-		React.createElement('td', { style: cell }, formatMegabytes(day.relayBytes))))
-	return React.createElement('details', { style: { ...sub, marginTop: 12 } },
-		React.createElement('summary', { style: { cursor: 'pointer' } }, label),
-		React.createElement('div', { style: { maxHeight: 256, overflowY: 'auto', marginTop: 8 } },
-			React.createElement('table', { style: { borderCollapse: 'collapse', width: '100%', fontVariantNumeric: 'tabular-nums' } },
-				React.createElement('thead', null, React.createElement('tr', null, columns)),
-				React.createElement('tbody', null, rows))))
+		},
+		React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+			React.createElement('input', {
+				type: 'text',
+				value,
+				maxLength: 64,
+				disabled: busy,
+				placeholder: defaultName || t('deviceNamePlaceholder'),
+				'aria-label': t('deviceNameTitle'),
+				style: {
+					flex: '1 1 180px',
+					minWidth: 0,
+					boxSizing: 'border-box',
+					padding: '6px 10px',
+					fontSize: 13,
+					lineHeight: '18px',
+					borderRadius: 6,
+					border: '1px solid var(--dsw-alias-border-l2, #ccc)',
+					background: 'transparent',
+					color: 'inherit',
+					outline: 'none',
+				},
+				onChange: event => {
+					setDraft(event.target.value)
+					if (feedback) setFeedback(null)
+				},
+				onKeyDown: event => {
+					if (event.key === 'Escape') {
+						setDraft(null)
+						setFeedback(null)
+					}
+				},
+			}),
+			React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flex: 'none' } },
+				React.createElement('button', {
+					type: 'submit',
+					disabled: busy || !dirty,
+					style: busy || !dirty ? { ...btn, opacity: 0.5, cursor: 'default' } : btn,
+				}, t('deviceNameSave')),
+				isCustom ? React.createElement('button', {
+					type: 'button',
+					disabled: busy,
+					style: busy ? { ...btn, opacity: 0.5, cursor: 'default' } : btn,
+					onClick: () => { void submit(null, 'reset') },
+				}, t('deviceNameReset')) : null)),
+		React.createElement('div', { style: { ...sub, color: feedbackError ? '#e5484d' : feedback ? '#2f9e5e' : sub.color } },
+			feedbackText ?? formatTemplate(t('deviceNameHint'), { name: defaultName }))))
 }
 
 export function NarwalPairings({ t, port }) {
 	const [tokens, setTokens] = useState(null)
 	const [maxPairings, setMaxPairings] = useState(null)
 	const [online, setOnline] = useState([])
-	const [traffic, setTraffic] = useState(null)
+	const [compat, setCompat] = useState(null)
+	const [deviceNameInfo, setDeviceNameInfo] = useState(null)
 	const [openId, setOpenId] = useState(null)
 	const [failed, setFailed] = useState(null)
 	const stopRef = useRef(false)
@@ -173,7 +255,14 @@ export function NarwalPairings({ t, port }) {
 			const info = stats.ok ? await stats.json() : null
 			if (!stopRef.current) {
 				setOnline(Array.isArray(info?.devices) ? info.devices.map((d) => d.tokenId) : [])
-				setTraffic(info?.traffic ?? null)
+				setCompat(info?.compat ?? null)
+				if (info && typeof (info.deviceName ?? info.advertiseName) === 'string') {
+					setDeviceNameInfo({
+						deviceName: info.deviceName ?? info.advertiseName,
+						defaultDeviceName: info.defaultDeviceName ?? info.deviceName ?? info.advertiseName,
+						customDeviceName: info.customDeviceName ?? null,
+					})
+				}
 			}
 		} catch {
 			if (!stopRef.current) setTokens(null)
@@ -239,9 +328,31 @@ export function NarwalPairings({ t, port }) {
 		if (result) await refresh()
 		return result
 	}
+	const saveDeviceName = async (name) => {
+		const qs = secretRef.current ? `?token=${encodeURIComponent(secretRef.current)}` : ''
+		try {
+			const res = await fetch(`${base}/device-name${qs}`, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify({ name }),
+			})
+			const result = await res.json().catch(() => null)
+			if (!res.ok || !result?.ok) return { ok: false, error: result?.error ?? 'failed' }
+			setDeviceNameInfo({
+				deviceName: result.deviceName,
+				defaultDeviceName: result.defaultDeviceName,
+				customDeviceName: result.customDeviceName ?? null,
+			})
+			return { ok: true }
+		} catch {
+			return { ok: false, error: 'failed' }
+		}
+	}
 	const full = maxPairings !== null && (tokens?.length ?? 0) >= maxPairings
 
 	return React.createElement(React.Fragment, null,
+		React.createElement(CompatNotice, { compat, t }),
+		React.createElement(DeviceNameSection, { info: deviceNameInfo, t, onSave: saveDeviceName }),
 		tokens === null
 			? React.createElement('div', { style: sub }, t('unavailable'))
 			: tokens.length === 0
@@ -250,7 +361,7 @@ export function NarwalPairings({ t, port }) {
 					React.createElement('div', { style: sub }, t('emptyDesc')),
 					React.createElement('button', { style: { ...btn, marginTop: 8 }, onClick: () => { void addDevice() } }, t('emptyAction')))
 				: React.createElement('div', null,
-					React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 } },
+					React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
 						React.createElement('div', { style: title }, maxPairings === null ? t('devices') : `${t('devices')} ${tokens.length}/${maxPairings}`),
 						React.createElement('button', {
 							style: full ? { ...btn, opacity: 0.5, cursor: 'default' } : btn,
@@ -267,8 +378,6 @@ export function NarwalPairings({ t, port }) {
 							onRename: (id, label) => { void rename(id, label) }, onWebUpdate: updateWeb,
 						})))),
 		failed && !(full && failed === 'pairingLimit') ? React.createElement('div', { style: { ...sub, color: '#e5484d', marginTop: 10 } }, t(failed)) : null,
-		React.createElement(RelaySection, { port, t }),
-		React.createElement(TrafficSection, { traffic, t }),
 		React.createElement(UpdateSection, { port, t })
 	)
 }

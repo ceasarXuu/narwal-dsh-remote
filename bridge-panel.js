@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import {
 	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingRequest,
 } from './bridge-pairing.js'
+import { buildCompatSnapshot } from './dsh-compat.js'
 import { grantLocalWeb, revokeLocalWeb } from './local-web.js?websocket-preview'
 import { handleRelayAccess, handleTokens, readBody } from './pairing-panel.js'
 import { PAIR_ID } from './relay-pairing-store.js'
@@ -47,7 +48,15 @@ function isTrustedLocal(req) {
 
 function isLocalWebPanel(bridge, origin) {
 	if (!origin || origin === 'dsh-app://app') return true
-	const port = bridge.ctx.get('webServer')?.port
+	const web = bridge.ctx?.get?.('webServer')
+	let port = web?.port
+	if (!port && typeof web?.getOrigin === 'function') {
+		try {
+			const u = new URL(web.getOrigin())
+			port = Number(u.port || (u.protocol === 'https:' ? 443 : 80))
+		} catch { /* ignore */ }
+	}
+	if (!port) return false
 	return ['127.0.0.1', '[::1]', 'localhost'].some(host => origin === `http://${host}:${port}`)
 }
 
@@ -172,24 +181,6 @@ export async function handlePanelRequest(bridge, req, res) {
 		res.writeHead(503).end()
 		return
 	}
-	/* CORS:面板跨端口号取路由;只接受同机 loopback 源 */
-	const origin = req.headers.origin
-	const corsHeaders = {}
-	const originAllowed = typeof origin === 'string' && (
-		/^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):(\d{1,5})$/.test(origin) ||
-		/^dsh-app:\/\/[^/]*$/.test(origin)
-	)
-	if (originAllowed) {
-		corsHeaders['access-control-allow-origin'] = origin
-		corsHeaders['access-control-allow-methods'] = 'GET,POST,OPTIONS'
-		corsHeaders['access-control-allow-headers'] = 'content-type'
-		corsHeaders['vary'] = 'origin'
-	}
-	if (req.method === 'OPTIONS') {
-		res.writeHead(204, corsHeaders)
-		res.end()
-		return
-	}
 	let url
 	try {
 		url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
@@ -198,7 +189,30 @@ export async function handlePanelRequest(bridge, req, res) {
 		return
 	}
 	const localPanel = isTrustedLocal(req) && /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers?.host ?? '')
+	const origin = req.headers.origin
 	const localWebPanel = localPanel && isLocalWebPanel(bridge, origin)
+	/* CORS: 面板跨端口号取路由；/device-name 与 /local-web 仅对同源 DSH 面板（含 OPTIONS 预检）放行 CORS。 */
+	const strictPanelRoute = url.pathname === '/device-name' || url.pathname === '/local-web'
+	const corsHeaders = {}
+	const originAllowed = typeof origin === 'string' && (strictPanelRoute
+		? localWebPanel
+		: (/^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):(\d{1,5})$/.test(origin) || /^dsh-app:\/\/[^/]*$/.test(origin)))
+	if (originAllowed) {
+		corsHeaders['access-control-allow-origin'] = origin
+		corsHeaders['access-control-allow-methods'] = 'GET,POST,OPTIONS'
+		corsHeaders['access-control-allow-headers'] = 'content-type'
+		corsHeaders['vary'] = 'origin'
+	}
+	if (req.method === 'OPTIONS') {
+		if (strictPanelRoute && !localWebPanel) {
+			res.writeHead(403, { 'cache-control': 'no-store' })
+			res.end()
+			return
+		}
+		res.writeHead(204, corsHeaders)
+		res.end()
+		return
+	}
 	if (url.pathname === '/relay-access') {
 		if (!localPanel) return res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end()
 		try { await handleRelayAccess(bridge, req, res, { corsHeaders }) }
@@ -211,6 +225,28 @@ export async function handlePanelRequest(bridge, req, res) {
 	if (req.method === 'POST' && url.pathname === '/local-web') {
 		if (!localWebPanel) return res.writeHead(403, corsHeaders).end()
 		return updateLocalWeb(bridge, req, res, corsHeaders)
+	}
+	if (req.method === 'POST' && url.pathname === '/device-name') {
+		if (!localWebPanel) return res.writeHead(403, corsHeaders).end()
+		if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return res.writeHead(415, corsHeaders).end()
+		let body
+		try {
+			body = JSON.parse(await readBody(req, 512))
+		} catch (error) {
+			return replyJson(res, corsHeaders, { ok: false, error: 'invalid-device-name' }, error instanceof RangeError ? 413 : 400)
+		}
+		if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'name')) {
+			return replyJson(res, corsHeaders, { ok: false, error: 'invalid-device-name' }, 400)
+		}
+		if (bridge.stopping || res.destroyed) return
+		try {
+			const result = bridge.setDeviceName(body.name)
+			if (!result.ok) return replyJson(res, corsHeaders, { ok: false, error: result.error }, 400)
+			return replyJson(res, corsHeaders, { ok: true, ...result.snapshot })
+		} catch (error) {
+			bridge.log.warn('Could not save device name: %s', error?.message ?? String(error))
+			return replyJson(res, corsHeaders, { ok: false, error: 'device-name-save-failed' }, 503)
+		}
 	}
 	if (req.method === 'POST' && url.pathname === '/workspace-expansion') {
 		if (!localPanel) return res.writeHead(403, corsHeaders).end()
@@ -295,13 +331,19 @@ export async function handlePanelRequest(bridge, req, res) {
 			return
 		}
 		if (url.pathname === '/stats') {
+			const nameSnap = typeof bridge.deviceNameSnapshot === 'function'
+				? bridge.deviceNameSnapshot()
+				: { deviceName: bridge.hostLabel(), defaultDeviceName: bridge.hostLabel(), customDeviceName: null }
 			replyJson(res, corsHeaders, {
 				version: VERSION,
 				pairHost: pairHosts(bridge)[0],
 				port: Number(bridge.config?.port) || 48317,
-				advertiseName: bridge.hostLabel(),
+				advertiseName: nameSnap.deviceName,
+				deviceName: nameSnap.deviceName,
+				defaultDeviceName: nameSnap.defaultDeviceName,
+				customDeviceName: nameSnap.customDeviceName,
 				tokens: bridge.store.list().length + (v2?.pairings.list().length ?? 0),
-				...(localPanel ? { encryptedPairing: Boolean(v2) } : {}),
+				...(localPanel ? { encryptedPairing: Boolean(v2), compat: buildCompatSnapshot(bridge) } : {}),
 				traffic: bridge.traffic.snapshot(),
 				devices: [...bridge.devices.values()].filter(d => !d.transport || localPanel).map((d) => ({
 					sessionId: d.sessionId,

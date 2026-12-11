@@ -1,5 +1,7 @@
 import React, { useState } from 'react'
-import { Button, IconChevronDownOutlineRegular, Input, InlineEditor, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
+
+const { Button, IconChevronDownOutlineRegular, Input, InlineEditor, Menu } = Primitives
 
 export function TextField({ label, ...input }) {
   return <label className="maid-native-field"><span>{label}</span><Input {...input} /></label>
@@ -8,7 +10,14 @@ export function TextField({ label, ...input }) {
 export function EditorField({ label, value, onChange, onSubmit, onCancel }) {
   return <div className="maid-native-field">
     <span>{label}</span>
-    <InlineEditor label={label} value={value} onChange={onChange} onSave={onSubmit} onCancel={onCancel} />
+    {InlineEditor
+      ? <InlineEditor label={label} value={value} onChange={onChange} onSave={onSubmit} onCancel={onCancel} />
+      : <textarea aria-label={label} value={value} rows={4}
+          onChange={event => onChange(event.target.value)}
+          onKeyDown={event => {
+            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); onSubmit?.() }
+            else if (event.key === 'Escape') onCancel?.()
+          }} />}
   </div>
 }
 

@@ -24,11 +24,12 @@ export function registerMaidConversationHeader(ctx, useAttention, profile, regis
       // DSH's native view roster is shared within the window.
       if (headers === 0) {
         disposeViews = ctx.slots.inject('conversation.view', () => {
+          const form = ctx.configForms?.get?.('narwal-server')
           const disposers = views.map(({ id, order, title, Panel }) => ctx.slots.register({
             name: 'conversation.view', id, order, label: () => title,
           }, ({ sessionId }) => {
             if (sessionId !== useAttention().sessionId) return null
-            return <div className="maid-conversation-panel"><Panel {...profile} /></div>
+            return <div className="maid-conversation-panel"><Panel {...profile} form={form} locale={ctx.locale} /></div>
           }))
           return () => disposers.forEach(dispose => dispose())
         })

@@ -38,7 +38,7 @@ export function createSessionMessages({ ctx, store, settings, signal }) {
   return async function messageSession(target, text, callerId) {
     const id = required(target, '会话 ID', 120)
     const body = required(text, '消息', 8000)
-    if (settings().sessionMessages === false) throw new InputError('跨会话消息已在 Maid 设置里关闭。')
+    if (settings().sessionMessages === false) throw new InputError('跨会话消息已在 Narwal 设置里关闭。')
     if (id === callerId) throw new InputError('不能给当前会话自己发消息。')
     if (ctx.workspaceRegistry.archivedSessionIds.includes(id)) throw new InputError('目标会话已归档，请先取消归档。')
     if (ctx.sessions.get(id)?.header?.parentSession) throw new InputError('不能给子会话发消息。')

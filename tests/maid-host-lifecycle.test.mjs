@@ -125,7 +125,7 @@ test('merged releases register scoped Maid routes and tools once per generation 
 		assert.equal(JSON.parse(await readFile(join(dir, 'maid', 'work.json'))).sessionId, sessionId)
 		const tool = tools.get('maid_projects')
 		assert.deepEqual(await tool.execute({}, { agent }), [])
-		await assert.rejects(tool.execute({}, { agent: { id: 'not-maid' } }), /对应的 Maid 会话/)
+		await assert.rejects(tool.execute({}, { agent: { id: 'not-maid' } }), /对应的 Narwal 会话/)
 		assert.equal((await fetch(`http://127.0.0.1:${port}/stats`)).status, 200)
 		assert.ok(intervals.some(({ delay, timer }) => delay === 2000 && !timer._destroyed), 'Maid started its wake timer')
 		assert.equal(updateTimers.length, 0, 'a Maid generation never schedules its own version checks')
@@ -391,6 +391,7 @@ for (const failure of ['route registration', 'port binding']) {
 		const path = '/plugin/maid/attention'
 		const version = () => requestRoute(env.routes.get('/plugin/maid'), path).then(r => r.headers['X-DSH-Maid-Version'])
 		assert.equal(await version(), update.bundled)
+		const beforeRoutes = new Set(env.routes.keys())
 		fail = true
 		await update.requestUpdate()
 		const state = await update.settled('rolled-back')
@@ -399,7 +400,7 @@ for (const failure of ['route registration', 'port binding']) {
 		assert.equal(persisted.rejectedVersion, update.candidate)
 		assert.equal(await version(), update.bundled)
 		assert.equal((await fetch(`http://127.0.0.1:${env.port}/stats`)).status, 200)
-		assert.equal(env.routes.size, 1, 'no leaked candidate route')
+		assert.deepEqual([...env.routes.keys()].sort(), [...beforeRoutes].sort(), 'no leaked candidate route')
 	})
 }
 

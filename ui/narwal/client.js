@@ -1,7 +1,7 @@
-import React, { useCallback, useSyncExternalStore } from 'react'
+import React from 'react'
 import { en, zh } from './locale.js'
 import { sub } from './styles.js'
-import { readBridgePort, mirrorWorkspaceExpansion } from './bridge.js'
+import { NARWAL_LOCALE_NS, useBridgePort, mirrorWorkspaceExpansion } from './bridge.js'
 import { NarwalPairings } from './pairings.js'
 
 class SectionBoundary extends React.Component {
@@ -24,9 +24,7 @@ class SectionBoundary extends React.Component {
 
 function NarwalSection(props) {
 	const { t, form } = props
-	const subscribe = useCallback(listener => form?.subscribe?.(listener) ?? (() => {}), [form])
-	const getPort = useCallback(() => readBridgePort(form), [form])
-	const port = useSyncExternalStore(subscribe, getPort, getPort)
+	const port = useBridgePort(form)
 
 	return React.createElement('div', { style: { maxWidth: 560 } },
 		React.createElement('p', { style: { ...sub, marginTop: 0, marginBottom: 16 } }, t('sectionDesc')),
@@ -50,7 +48,7 @@ function NarwalIcon(props) {
 }
 
 export const inject = ['slots', 'locale', 'configForms']
-const NS = 'settings.narwal'
+const NS = NARWAL_LOCALE_NS
 
 export function apply(ctx) {
 	ctx.effect(() => ctx.locale.register(NS, { en, zh }))

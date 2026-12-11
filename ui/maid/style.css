@@ -59,10 +59,23 @@
   place-items: center;
   overflow: hidden;
   border-radius: 50%;
-  background: var(--dsw-alias-bg-layer-2);
+  background: transparent;
   color: var(--dsw-alias-label-secondary);
 }
 .maid-avatar > img { inline-size: 100%; block-size: 100%; object-fit: cover; }
+@keyframes maid-avatar-live {
+  0%, 100% { transform: translateY(0.8px) rotate(-3deg) scale(1, 1); }
+  25% { transform: translateY(-1px) rotate(3deg) scale(0.985, 1.035); }
+  50% { transform: translateY(0.6px) rotate(2deg) scale(1, 1); }
+  75% { transform: translateY(-1px) rotate(-3deg) scale(0.985, 1.035); }
+}
+.maid-avatar-default > img {
+  animation: maid-avatar-live 6.8s ease-in-out infinite;
+  will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .maid-avatar-default > img { animation: none; }
+}
 [data-chat-flow-kind]:has(> .maid-turn-avatar) {
   position: relative;
   /* The native chat scrollport contributes 16px plus the composer clearance. */

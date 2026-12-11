@@ -1,8 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  Button, DisclosureRow, IconChecklistOutlineRegular, IconClockOutlineRegular, IconEditOutlineRegular,
+import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
+
+const {
+  Button, IconChecklistOutlineRegular, IconClockOutlineRegular, IconEditOutlineRegular,
   IconPlusOutlineRegular, IconSlidersTwoOutlineRegular, Menu, Modal, StateDot, Tag,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} = Primitives
+const DisclosureRow = Primitives.DisclosureRow ?? function FallbackDisclosureRow({ title, open, onToggle, collapsedContent, children }) {
+  return <details open={open} onToggle={event => { if (event.currentTarget.open !== open) onToggle?.() }}>
+    <summary>{title}{!open && collapsedContent}</summary>
+    {children}
+  </details>
+}
 import { api, dateTime, statusLabel } from './api.js'
 import { ChoiceField, EditorField, StateMessage, TextField } from './fields.jsx'
 
@@ -97,8 +105,8 @@ export function MaidDock({ openNotebook }) {
     finally { setBusy(null) }
   }
 
-  return <section className="maid-native-dock" aria-label="Maid 动态">
-    <DisclosureRow title="Maid 动态" icon={<IconChecklistOutlineRegular size={16} />}
+  return <section className="maid-native-dock" aria-label="Narwal 动态">
+    <DisclosureRow title="Narwal 动态" icon={<IconChecklistOutlineRegular size={16} />}
       open={open} expandable expandOnRowClick onToggle={() => setExpanded(!open)}
       collapsedContent={decision && <Tag tone="warning">待你处理</Tag>}>
       <div className="maid-native-dock-body">

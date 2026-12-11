@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict'
 import { runInNewContext } from 'node:vm'
 
-const services = [
-  'configForms', 'locale', 'sessions', 'sidebarRight', 'sidebarRightTabs',
-  'slots', 'uiConversation', 'uiWorkspace', 'workspaces',
-]
+const services = ['configForms', 'locale', 'slots']
 const viewIds = ['profile', 'memory', 'settings'].map(view => `@ceasarxuu/dsh-maid/${view}`)
 
 /** Run actual factory, apply, and slot callbacks with only browser/service boundaries replaced. */
@@ -68,6 +65,7 @@ export async function verifyClient(source, { id, externals, maidVersion }) {
   try {
     exports.apply({
       effect(register) { const dispose = register(); if (dispose) effects.push(dispose) },
+      inject(_deps, register) { const dispose = register(this); if (dispose) effects.push(dispose); return dispose },
       configForms: { get: () => undefined },
       locale: { register: () => () => {} },
       slots: {

@@ -24,11 +24,25 @@ export async function storedText(path, options) {
   }
 }
 
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+
+async function renameWithRetry(from, to) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      if (!TRANSIENT_RENAME_CODES.has(error?.code) || attempt === 4) throw error
+      await new Promise(resolve => setTimeout(resolve, 15 * 2 ** attempt))
+    }
+  }
+}
+
 export async function replaceFile(path, content) {
   const temp = join(dirname(path), '.maid-' + randomUUID())
   try {
     await writeFile(temp, content, { flag: 'wx', mode: 0o600, flush: true })
-    await rename(temp, path)
+    await renameWithRetry(temp, path)
   } finally {
     await unlink(temp).catch(error => {
       if (error.code !== 'ENOENT') throw error
@@ -45,7 +59,7 @@ export async function openStore(root) {
     : JSON.parse(previous)
   if (state.version !== 1 || typeof state.sessionId !== 'string'
     || !['inputs', 'notes', 'tasks'].every(key => Array.isArray(state[key]))) {
-    throw new Error('Maid 无法读取此版本的工作记录。')
+    throw new Error('Narwal 无法读取此版本的工作记录。')
   }
   // Records written before the settings block existed gain the defaults in memory;
   // the next mutate persists them without a separate migration step.

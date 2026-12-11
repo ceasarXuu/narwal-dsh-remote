@@ -71,12 +71,12 @@ export function createRoute(ctx, runtime, authorize, activeVersion, readUpdate) 
         const admission = connection.admit(req)
         if (admission.rejection !== undefined) return reply(res, admission.rejection, { error: 'DSH 未授权当前浏览器访问。' })
         if (admission.peer !== connection.browserPeer) {
-          return reply(res, 403, { error: 'Maid 仅向本机的 DSH 浏览器界面开放。' })
+          return reply(res, 403, { error: 'Narwal 仅向本机的 DSH 浏览器界面开放。' })
         }
       }
       const address = req.socket.remoteAddress || ''
       if (address !== '::1' && !/^(?:::ffff:)?127\./i.test(address)) {
-        return reply(res, 403, { error: 'Maid 仅向本机的 DSH 浏览器界面开放。' })
+        return reply(res, 403, { error: 'Narwal 仅向本机的 DSH 浏览器界面开放。' })
       }
       const url = new URL(req.url, 'http://localhost')
       const path = url.pathname.slice(BASE.length + 1)
@@ -101,7 +101,7 @@ export function createRoute(ctx, runtime, authorize, activeVersion, readUpdate) 
         if (path === 'avatar/meta') return reply(res, 200, { version: avatar.read()?.version ?? null })
         if (path === 'avatar') {
           const image = avatar.read()
-          if (!image) return reply(res, 404, { error: '尚未设置 Maid 头像。' })
+          if (!image) return reply(res, 404, { error: '尚未设置 Narwal 头像。' })
           res.writeHead(200, { ...responseHeaders, 'Content-Type': image.type, 'Content-Length': image.body.length })
           return res.end(image.body)
         }
@@ -115,16 +115,19 @@ export function createRoute(ctx, runtime, authorize, activeVersion, readUpdate) 
         const type = req.headers['content-type']?.split(';')[0].trim().toLowerCase()
         return reply(res, 200, await avatar.save(await readBody(req, MAX_AVATAR_SIZE, AVATAR_SIZE_ERROR), type))
       }
+      if ((req.method === 'DELETE' && path === 'avatar') || (req.method === 'POST' && path === 'avatar/reset')) {
+        return reply(res, 200, await avatar.clear())
+      }
       if (path === 'plugin-update') {
         return reply(res, 405, { error: '此接口仅供读取，请在 Narwal 设置管理版本检查。' }, { Allow: 'GET' })
       }
       const operation = req.method === 'POST' ? writes.get(path) : undefined
       if (operation) return reply(res, 200, await operation(await json(req)) ?? { ok: true })
-      reply(res, 404, { error: '找不到这个 Maid 接口。' })
+      reply(res, 404, { error: '找不到这个 Narwal 接口。' })
     } catch (error) {
       if (error instanceof InputError) return reply(res, 400, { error: error.message })
-      ctx.logger?.warn('Maid 请求失败：' + error.message)
-      reply(res, 500, { error: 'Maid 暂时无法完成操作。请检查 DSH 宿主日志。' })
+      ctx.logger?.warn('Narwal 请求失败：' + error.message)
+      reply(res, 500, { error: 'Narwal 暂时无法完成操作。请检查 DSH 宿主日志。' })
     }
   }
 }

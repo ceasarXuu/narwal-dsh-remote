@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { AVATAR_SIZE_ERROR, MAX_AVATAR_SIZE, avatarType } from './avatar.js'
 import { InputError, replaceFile, required, storedText } from './store.js'
 
-const defaultName = 'Maid'
+const defaultName = 'Narwal'
 
 function displayName(value) {
   const name = required(value, '名字', 80)

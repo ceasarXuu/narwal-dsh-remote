@@ -30,7 +30,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
 
   function background(operation, label) {
     if (closing.signal.aborted) return
-    const pending = Promise.resolve().then(operation).catch(error => ctx.logger?.warn('Maid ' + label + ': ' + error.message))
+    const pending = Promise.resolve().then(operation).catch(error => ctx.logger?.warn('Narwal ' + label + ': ' + error.message))
     callbacks.add(pending)
     void pending.finally(() => callbacks.delete(pending))
   }
@@ -89,7 +89,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
     })
     if (result.sessionId !== id) throw new Error('DSH 返回了不同的会话 ID。')
     const session = ctx.sessions.get(id)
-    if (session && id === main) ctx.get?.('sessionTitle')?.rename(session, 'Maid')
+    if (session && id === main) ctx.get?.('sessionTitle')?.rename(session, 'Narwal')
     if (session && !await ctx.sessions.flush(session)) throw new Error('DSH 会话尚未写入磁盘。')
   }
 
@@ -106,7 +106,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
         if (error?.code !== 'agent-preset/locked') throw error
         return { sessionId: main }
       }
-      if (!await ctx.sessions.flush(result.agent.session)) throw new Error('Maid 模式尚未写入磁盘。')
+      if (!await ctx.sessions.flush(result.agent.session)) throw new Error('Narwal 模式尚未写入磁盘。')
     }
     return { sessionId: main }
   }
@@ -180,7 +180,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
               if (!status) return
             }
             await deliver(input)
-          }).catch(error => ctx.logger?.warn('Maid 投递失败：' + error.message)).finally(() => {
+          }).catch(error => ctx.logger?.warn('Narwal 投递失败：' + error.message)).finally(() => {
             active.delete(input.target)
             wake()
           })
@@ -404,7 +404,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
     return {
       ...await notebook(state), messages: sorted.slice(Math.max(0, index - 60), index), earlier: index > 60,
       running: live?.status === 'running', chatError: latestTurn?.data.reason?.kind === 'error'
-        ? 'Maid 的会话执行失败：' + (latestTurn.data.reason.error?.message || '') : '',
+        ? 'Narwal 的会话执行失败：' + (latestTurn.data.reason.error?.message || '') : '',
       pending: state.inputs.filter(item => item.target === main && !item.delivered && !item.error).length,
     }
   }
@@ -433,7 +433,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
     const watched = new Set(store.read().tasks.filter(task => task.kind === 'watch' && task.status === 'waiting').map(task => task.watched))
     for (const id of watched) {
       try { await confirmWatch(id, await events(id)) }
-      catch (error) { ctx.logger?.warn('Maid 关注事项待恢复：' + error.message) }
+      catch (error) { ctx.logger?.warn('Narwal 关注事项待恢复：' + error.message) }
     }
   }
 

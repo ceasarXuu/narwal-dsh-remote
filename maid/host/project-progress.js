@@ -35,7 +35,7 @@ export async function openProjectProgress({
   const path = join(root, 'project-progress.json')
   const saved = await storedText(path, 'utf8')
   let state = saved === undefined ? { version: 1, projects: [] } : JSON.parse(saved)
-  if (state.version !== 1 || !Array.isArray(state.projects)) throw new Error('Maid 无法读取项目进度。')
+  if (state.version !== 1 || !Array.isArray(state.projects)) throw new Error('Narwal 无法读取项目进度。')
 
   const closing = new AbortController()
   const { signal } = closing

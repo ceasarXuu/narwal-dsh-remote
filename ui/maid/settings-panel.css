@@ -40,8 +40,20 @@
 }
 
 .maid-settings-copy p,
-.maid-settings-hint {
+.maid-settings-hint,
+.maid-settings-desc {
   color: var(--dsw-alias-label-secondary);
   font-size: 13px;
   line-height: 18px;
+}
+
+.maid-settings-desc {
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.maid-settings-narwal {
+  border-top: 0.5px solid var(--dsw-alias-border-l2, #ddd);
+  max-inline-size: 560px;
+  padding-top: 16px;
 }

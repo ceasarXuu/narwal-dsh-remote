@@ -25,7 +25,7 @@ export function attachTools(agent, runtime, dependencies) {
       output: { schema: { type: 'json' }, render: (_, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       isConcurrencySafe: () => readOnly,
       async execute(args, exec) {
-        if (exec.agent?.id !== agent.id) throw new InputError('只能在对应的 Maid 会话使用这个工具。')
+        if (exec.agent?.id !== agent.id) throw new InputError('只能在对应的 Narwal 会话使用这个工具。')
         const signal = exec.signal ? AbortSignal.any([exec.signal, lifetime.signal]) : lifetime.signal
         signal.throwIfAborted()
         const pending = Promise.resolve(execute(args, { ...exec, signal }))
@@ -56,8 +56,8 @@ export function attachTools(agent, runtime, dependencies) {
             : '\n用户明确要求把消息转给别的 DSH 会话时，用 maid_message_session；不要拿它代替常规回复。')
           + '回答各项目的进展或查找项目事实时，可以用 maid_project_progress 直接读取已整理的进度。用户要求核对单个项目的最新进展时，传入工作区 ID 并启用 refresh。'
           + '\n用户设置的性格和表达风格\n' + runtime.persona.read()
-        : '你正在 Maid 的后台会话工作。你可以接着已有进度推进，定时消息会开始一次新的运行。'
-          + 'maid_report 把进展（progress）、待用户回应的问题（waiting）和结果（completed）写回 Maid 记事本。'),
+        : '你正在 Narwal 的后台会话工作。你可以接着已有进度推进，定时消息会开始一次新的运行。'
+          + 'maid_report 把进展（progress）、待用户回应的问题（waiting）和结果（completed）写回 Narwal 记事本。'),
     }))
     register('maid_capabilities', 'Look up tools and skills currently available in this DSH session, including newly loaded plugins and MCP servers.', {
       query: field('Optional part of a tool or skill name, for example browse', false),
@@ -81,7 +81,7 @@ export function attachTools(agent, runtime, dependencies) {
     }, true)
     register('maid_projects', 'List the titles and IDs of registered DSH projects.', {},
       () => runtime.workspaces(), true)
-    if (runtime.projectProgress) register('maid_project_progress', 'Read Maid’s saved project progress and facts. Without a workspace ID, returns the saved overview for all projects without running a summary.', {
+    if (runtime.projectProgress) register('maid_project_progress', 'Read Narwal’s saved project progress and facts. Without a workspace ID, returns the saved overview for all projects without running a summary.', {
       workspaceId: field('Exact DSH workspace ID. Omit for the global overview.', false),
       refresh: { type: 'boolean', description: 'When the user asks for the latest progress of one specific workspace, check it for recent changes first.' },
     }, async ({ workspaceId, refresh }) => {
@@ -100,7 +100,7 @@ export function attachTools(agent, runtime, dependencies) {
     if (main) {
       register('maid_profile', 'Read your display name and avatar revision. Pass either name or avatarPath to update that field, or omit both to read.', {
         name: field('New display name, a single line up to 80 characters', false),
-        avatarPath: field('Local PNG, JPEG, or WebP image path, up to 4 MB, resolved by the current DSH filesystem', false),
+        avatarPath: field('Local PNG, JPEG, WebP, or GIF image path, up to 4 MB, resolved by the current DSH filesystem', false),
       }, async ({ name, avatarPath }, exec) => {
         if (name !== undefined && avatarPath !== undefined) throw new InputError('请分别更新名字和头像。')
         if (name !== undefined) return runtime.profile.saveName(name)
@@ -117,7 +117,7 @@ export function attachTools(agent, runtime, dependencies) {
             task.id + ' ' + task.title + ' — ' + (task.history.at(-1)?.text || '').slice(0, 600)).join('\n') : ''
         },
       }))
-      register('search_memory', 'Search Maid’s local facts by keyword, project or subject.',
+      register('search_memory', 'Search Narwal’s local facts by keyword, project or subject.',
         { query: field('Prefer one or a few specific search terms') },
         ({ query }) => runtime.memory.search(query, 12), true)
       register('maid_project_sessions', 'List visible DSH session identifiers and current activity in a named project.',
@@ -131,7 +131,7 @@ export function attachTools(agent, runtime, dependencies) {
       register('maid_watch_session', 'Watch the next successfully ended turn of an existing DSH session and notify once.',
         { title: field('Short title'), workspaceId: field('Workspace ID'), sessionId: field('Exact DSH session ID') },
         args => runtime.watchSession(args, turnSource().origin).then(({ id, title, goal }) => ({ id, title, goal })))
-      register('maid_notebook', 'Read current Maid work and notes. Use task IDs to distinguish similarly named tasks.', {},
+      register('maid_notebook', 'Read current Narwal work and notes. Use task IDs to distinguish similarly named tasks.', {},
         async () => {
           const state = runtime.store.read()
           const current = state.tasks.filter(item => item.status !== 'completed').slice(-20)
@@ -143,7 +143,7 @@ export function attachTools(agent, runtime, dependencies) {
       register('maid_task_continue', 'Resume a waiting task and forward the information needed to continue.', {
         id: field('Exact task ID'), text: field('Additional information or instructions'),
       }, ({ id, text }) => runtime.taskReply(id, text).then(() => ({ id, status: 'queued' })))
-      register('maid_task_cancel', 'Cancel a tracked Maid task.', {
+      register('maid_task_cancel', 'Cancel a tracked Narwal task.', {
         id: field('Exact task ID'),
       }, ({ id }) => runtime.taskCancel(id).then(() => ({ id })))
       register('maid_task_create', 'Track a task and start it in a separate DSH session.', {
@@ -158,15 +158,15 @@ export function attachTools(agent, runtime, dependencies) {
         scope: field('Known scope, or 全局', false), id: field('Stable memory ID when correcting an existing fact', false),
       }, args => {
         const { origin, fromChat } = turnSource()
-        return runtime.memory.save(args, fromChat ? origin : 'Maid 整理')
+        return runtime.memory.save(args, fromChat ? origin : 'Narwal 整理')
       })
       if (runtime.schedules.available()) {
         const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full', timeStyle: 'medium' })
         const { timeZone } = clock.resolvedOptions()
         disposers.push(agent.ctx.systemPrompt.context({ name: 'maid:schedule-clock', order: 76, interpolate: false,
           text: () => '定时安排使用用户指定的时区。未指定时，本机时间为 ' + clock.format() + '（' + timeZone + '）。' }))
-        register('maid_schedule', 'Create a one-time, daily, or weekly schedule in the Maid notebook.', {
-          title: field('Schedule title'), goal: field('What Maid should do at the scheduled time'),
+        register('maid_schedule', 'Create a one-time, daily, or weekly schedule in the Narwal notebook.', {
+          title: field('Schedule title'), goal: field('What Narwal should do at the scheduled time'),
           repeat: { ...field('How often to run'), enum: ['once', 'daily', 'weekly'] },
           date: field('Required for once: local calendar date YYYY-MM-DD', false),
           time: field('Local time HH:mm'), timeZone: field('IANA zone, default to this computer’s zone: ' + timeZone),

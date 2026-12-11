@@ -1,14 +1,14 @@
 import React, { useState, useSyncExternalStore } from 'react'
 import { api } from './api.js'
-import defaultAvatar from './assets/narwal-avatar.png'
+import defaultAvatar from './assets/narwal-default.gif'
 
-const defaultProfile = { name: 'Maid', version: null }
+const defaultProfile = { name: 'Narwal', version: null }
 
 export function MaidAvatar({ name = defaultProfile.name, version, size = 28 }) {
   const [failed, setFailed] = useState(null)
   const custom = version && failed !== version
   const source = custom ? '/plugin/maid/avatar?v=' + encodeURIComponent(version) : defaultAvatar
-  return <span className="maid-avatar" role="img" aria-label={name + ' 头像'} style={{ '--maid-avatar-size': size + 'px' }}>
+  return <span className={custom ? 'maid-avatar' : 'maid-avatar maid-avatar-default'} role="img" aria-label={name + ' 头像'} style={{ '--maid-avatar-size': size + 'px' }}>
     <img alt="" src={source} onError={custom ? () => setFailed(version) : undefined} />
   </span>
 }
@@ -65,6 +65,17 @@ export function observeMaidProfile(ctx) {
       revision++
       publish({ ...current, version: result.version })
       return result.version
+    },
+    async resetAvatar() {
+      const response = await fetch('/plugin/maid/avatar', {
+        method: 'DELETE',
+        credentials: 'same-origin',
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result?.version !== null) throw new Error(result?.error || '默认头像暂时无法恢复，请重试。')
+      revision++
+      publish({ ...current, version: null })
+      return null
     },
   }
 }

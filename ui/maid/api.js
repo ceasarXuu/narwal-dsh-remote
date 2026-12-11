@@ -16,9 +16,9 @@ export async function api(endpoint, options = {}) {
   })
   const payload = await response.json().catch(() => null)
   if (!response.ok) {
-    throw new Error((payload && typeof payload.error === 'string' && payload.error) || 'Maid 暂时无法连接到 DSH。')
+    throw new Error((payload && typeof payload.error === 'string' && payload.error) || 'Narwal 暂时无法连接到 DSH。')
   }
-  if (payload === null) throw new Error('Maid 返回了无法读取的响应。')
+  if (payload === null) throw new Error('Narwal 返回了无法读取的响应。')
   return payload
 }
 

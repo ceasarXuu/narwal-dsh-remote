@@ -123,7 +123,7 @@ export function createSchedules(ctx, runtime) {
       const state = store.read()
       for (const task of state.tasks.filter(item => item.kind === 'schedule' && item.schedulePending)) {
         try { await realize(task) }
-        catch (error) { ctx.logger?.warn('Maid 定时任务待恢复：' + error.message) }
+        catch (error) { ctx.logger?.warn('Narwal 定时任务待恢复：' + error.message) }
       }
     },
   }

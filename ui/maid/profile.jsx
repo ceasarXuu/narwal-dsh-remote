@@ -5,7 +5,7 @@ import { MaidAvatar } from './avatar.jsx'
 import { EditorField, StateMessage, TextField } from './fields.jsx'
 import css from './profile.css'
 
-const avatarTypes = ['image/png', 'image/jpeg', 'image/webp']
+const avatarTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
 const maxAvatarSize = 4 * 1024 * 1024
 const maxNameLength = 80
 const maxPersonaLength = 4000
@@ -187,7 +187,7 @@ function PersonaEditor() {
   </div>
 }
 
-export function Profile({ useProfile, updateName, uploadAvatar }) {
+export function Profile({ useProfile, updateName, uploadAvatar, resetAvatar }) {
   const { name, version } = useProfile()
   const input = useRef(null)
   const [upload, setUpload] = useState({})
@@ -197,7 +197,7 @@ export function Profile({ useProfile, updateName, uploadAvatar }) {
     event.target.value = ''
     if (!file || upload.busy) return
     if (!avatarTypes.includes(file.type)) {
-      setUpload({ error: '请选择 PNG、JPEG 或 WebP 图片。' })
+      setUpload({ error: '请选择 PNG、JPEG、WebP 或 GIF 图片。' })
       return
     }
     if (file.size > maxAvatarSize) {
@@ -217,6 +217,17 @@ export function Profile({ useProfile, updateName, uploadAvatar }) {
     }
   }
 
+  async function handleResetAvatar() {
+    if (!version || upload.busy || typeof resetAvatar !== 'function') return
+    setUpload({ busy: true, message: '正在恢复默认头像…' })
+    try {
+      await resetAvatar()
+      setUpload({ text: '已恢复默认头像' })
+    } catch (error) {
+      setUpload({ error: error.message })
+    }
+  }
+
   return <section className="maid-native-sheet maid-native-settings maid-profile">
     <style>{css}</style>
     <div className="maid-profile-section">
@@ -227,9 +238,13 @@ export function Profile({ useProfile, updateName, uploadAvatar }) {
           onClick={() => input.current?.click()}>
           {version ? '更换头像' : '上传头像'}
         </Button>
+        {version && <Button size="sm" variant="ghost" disabled={upload.busy}
+          onClick={handleResetAvatar}>
+          恢复默认
+        </Button>}
         <input ref={input} type="file" accept={avatarTypes.join(',')} onChange={chooseAvatar} hidden />
       </div>
-      <StateMessage error={upload.error} loading={upload.busy ? '正在上传头像…' : undefined} />
+      <StateMessage error={upload.error} loading={upload.busy ? (upload.message || '正在上传头像…') : undefined} />
       {upload.text && <p className="maid-profile-status" role="status">{upload.text}</p>}
     </div>
     <NameEditor name={name} updateName={updateName} />

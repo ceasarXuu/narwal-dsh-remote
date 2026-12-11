@@ -1,5 +1,7 @@
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
-import { Button, IconChecklistOutlineRegular, IconNewChatOutlineRegular, Tag, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
+
+const { Button, IconChecklistOutlineRegular, IconNewChatOutlineRegular, Tag, TextShimmer } = Primitives
 import { api } from './api.js'
 import { observeMaidProfile } from './avatar.jsx'
 import { ConversationAvatars } from './conversation-avatar.jsx'
@@ -57,7 +59,7 @@ function OpenConversation({ open }) {
   }, [open, attempt])
   return <div className="maid-native-opening">
     {error ? <><p role="alert">{error}</p><Button onClick={() => setAttempt(value => value + 1)}>重试</Button></>
-      : <TextShimmer active>正在打开 Maid…</TextShimmer>}
+      : (TextShimmer ? <TextShimmer active>正在打开 Narwal…</TextShimmer> : <span>正在打开 Narwal…</span>)}
   </div>
 }
 
@@ -80,7 +82,7 @@ export function apply(ctx) {
       await ctx.sessions.refresh()
     }
     signal.throwIfAborted()
-    if (!isKnown()) throw new Error('DSH 尚未载入 Maid 会话，请重试。')
+    if (!isKnown()) throw new Error('DSH 尚未载入 Narwal 会话，请重试。')
     const workspaceState = ctx.workspaces.list.getSnapshot()
     // The Host can finish restoring Maid before the archive update reaches this window.
     if (workspaceState.phase !== 'ready' || workspaceState.archivedSessionIds.includes(sessionId)) {
@@ -118,7 +120,7 @@ export function apply(ctx) {
     isActive: ready => ready === true,
   }), 'maid: conversation activity')
   register('main', { key: 'maid' }, () => <OpenConversation open={open} />)
-  register('sidebar.panellist', { id: 'maid', order: -10, label: () => 'Maid' }, () => {
+  register('sidebar.panellist', { id: 'maid', order: -10, label: () => 'Narwal' }, () => {
     const { count } = useAttention()
     return <span className="maid-native-entry">
       <IconNewChatOutlineRegular size={18} />

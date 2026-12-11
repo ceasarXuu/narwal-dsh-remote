@@ -17,7 +17,7 @@ function options({ minify = false } = {}) {
   return {
     absWorkingDir: fileURLToPath(root), entryPoints: ['ui/client.jsx'],
     bundle: true, write: false, metafile: true, format: 'cjs', platform: 'browser', target: 'es2022', minify,
-    jsx: 'transform', loader: { '.css': 'text', '.png': 'dataurl' },
+    jsx: 'transform', loader: { '.css': 'text', '.png': 'dataurl', '.gif': 'dataurl' },
     define: {
       __NARWAL_CLIENT_VERSION__: 'narwalClientVersion',
       __MAID_VERSION__: JSON.stringify(snapshot.version),

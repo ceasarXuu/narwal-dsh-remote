@@ -3,7 +3,7 @@
 // 只负责「把一次配对变成可扫描的 SVG」：v2（Noise，format 3）邀请里只有直连字段，
 // 绝不含任何 relay 邀请或凭据；v1（旧令牌）保持原契约。
 import { isIPv4 } from 'node:net'
-import { networkInterfaces } from 'node:os'
+import { hostname, networkInterfaces } from 'node:os'
 
 import { PAIR_ID } from './relay-pairing-store.js'
 
@@ -83,7 +83,7 @@ export function pairHosts(bridge, tailnetHost) {
 	const detected = autoLanIps()
 	const addresses = tailnetHost ? detected.filter(address => !isTailnetIp(address)) : detected
 	if (lan) addresses.unshift(lan)
-	if (!addresses.length) addresses.push(bridge.hostLabel())
+	if (!addresses.length) addresses.push(hostname() || 'localhost')
 	return [...new Set(addresses)].slice(0, MAX_PAIRING_HOSTS)
 }
 

@@ -1,5 +1,13 @@
 import React, { useEffect, useState } from 'react'
-import { DisclosureRow, IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
+
+const { IconChevronRightOutlineRegular } = Primitives
+const DisclosureRow = Primitives.DisclosureRow ?? function FallbackDisclosureRow({ className, title, open, onToggle, children }) {
+  return <details className={className} open={open} onToggle={event => { if (event.currentTarget.open !== open) onToggle?.() }}>
+    <summary>{title}</summary>
+    {children}
+  </details>
+}
 import { api, dateTime, statusLabel } from './api.js'
 import { StateMessage } from './fields.jsx'
 
@@ -15,7 +23,7 @@ function provenance(ref) {
   if (event) return 'DSH 会话记录 #' + event[1]
   const commit = /^Git ([a-f0-9]{40,64})$/.exec(ref)
   if (commit) return 'Git ' + commit[1].slice(0, 12)
-  return ref.startsWith('task:') ? 'Maid 任务' : ref
+  return ref.startsWith('task:') ? 'Narwal 任务' : ref
 }
 
 function Record({ record }) {
