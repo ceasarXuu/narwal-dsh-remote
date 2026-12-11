@@ -144,17 +144,30 @@ async function resolveWorkspaceFile(fs, cwd, path, signal) {
 	return { target, pathOnHost, name: paths.basename(pathOnHost), info }
 }
 
-async function workspaceFile(ctx, sessionId, path, signal) {
+function sameHostPath(a, b) {
+	if (a === b) return true
+	if (typeof a !== 'string' || typeof b !== 'string') return false
+	if (process.platform !== 'win32' && !/^[a-z]:[\\/]/i.test(a)) return false
+	return a.replaceAll('\\', '/').toLowerCase() === b.replaceAll('\\', '/').toLowerCase()
+}
+
+async function workspaceFile(ctx, sessionId, path, signal, resolveTerminalCwd) {
 	const fs = ctx.get('fs')
-	const active = ctx.get('sessions')?.get(sessionId)?.header
-	const header = active ?? (await ctx.get('sessionPersistence')?.stat(sessionId, { signal }))?.header
-	if (!fs || typeof header?.cwd !== 'string' || !header.cwd) throw unavailable()
-	const locate = readSignal => resolveWorkspaceFile(fs, header.cwd, path, readSignal)
+	let cwd = null
+	if (typeof sessionId === 'string' && sessionId.startsWith('terminal:') && typeof resolveTerminalCwd === 'function') {
+		cwd = resolveTerminalCwd(sessionId.slice('terminal:'.length))
+	} else {
+		const active = ctx.get('sessions')?.get(sessionId)?.header
+		const header = active ?? (await ctx.get('sessionPersistence')?.stat(sessionId, { signal }))?.header
+		cwd = typeof header?.cwd === 'string' ? header.cwd : null
+	}
+	if (!fs || typeof cwd !== 'string' || !cwd) throw unavailable()
+	const locate = readSignal => resolveWorkspaceFile(fs, cwd, path, readSignal)
 	const { target, pathOnHost, name, info } = await locate(signal)
-	const local = fs.processPathFromHostPath?.(pathOnHost) === pathOnHost
+	const local = sameHostPath(fs.processPathFromHostPath?.(pathOnHost), pathOnHost)
 	if (!local) throw unavailable()
 	const native = await lstat(pathOnHost, { bigint: true })
-	if (!native.isFile() || Number(native.size) !== info.size || await realpath(pathOnHost) !== pathOnHost) throw unavailable()
+	if (!native.isFile() || Number(native.size) !== info.size || !sameHostPath(await realpath(pathOnHost), pathOnHost)) throw unavailable()
 	const identity = fileIdentity(native)
 	const meta = metadata(name, mimeType(name), info.size, sessionId, target.targetKey, info.version, identity)
 	return {
@@ -280,7 +293,7 @@ export async function invokeArtifactDownload(ctx, method, args, thumbnails, opti
 	const { signal, deadline } = requestContext(options)
 	try {
 		const source = ref.kind === 'path'
-			? await workspaceFile(ctx, sessionId, ref.path, signal)
+			? await workspaceFile(ctx, sessionId, ref.path, signal, hooks?.resolveTerminalCwd)
 			: await attachmentFile(ctx, sessionId, ref.attachmentId, signal)
 		const { meta } = source
 		if (!isRead) {

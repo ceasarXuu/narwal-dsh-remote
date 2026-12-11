@@ -1,3 +1,5 @@
+import { createWorkspaceBranchIndex } from './github-projects/branch-index.js'
+
 const PLUGIN_PATH = '/plugin/github-projects'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]'])
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -76,6 +78,43 @@ async function readService(reader, route, query, signal) {
 		throw projectsError(signal.aborted ? 'timeout' : error?.code)
 	} finally {
 		signal.removeEventListener('abort', onAbort)
+	}
+}
+
+const fallbackBranchIndexes = new WeakMap()
+
+function normalizeBranchesPayload(payload) {
+	const raw = payload?.workspaces && typeof payload.workspaces === 'object' ? payload.workspaces : {}
+	const branches = {}
+	for (const [workspaceId, entry] of Object.entries(raw)) {
+		if (!entry || entry.repo !== true || typeof entry.branch !== 'string' || !entry.branch.trim()) continue
+		branches[workspaceId] = {
+			branch: entry.branch.trim(),
+			detached: entry.detached === true,
+			...(typeof entry.path === 'string' && entry.path ? { path: entry.path } : {}),
+		}
+	}
+	return { branches }
+}
+
+/** 读取所有工作区当前的 Git 分支（优先走已挂载的 githubProjectsReader，否则使用内嵌 branch-index）。 */
+export async function readWorkspaceBranches(ctx) {
+	const reader = ctx?.get?.('githubProjectsReader')
+	if (typeof reader?.branches === 'function') {
+		try {
+			return normalizeBranchesPayload(await reader.branches())
+		} catch { /* fall through to standalone index */ }
+	}
+	if (!ctx || typeof ctx.get !== 'function') return { branches: {} }
+	let index = fallbackBranchIndexes.get(ctx)
+	if (!index) {
+		index = createWorkspaceBranchIndex({ getRegistry: () => ctx.get('workspaceRegistry') })
+		fallbackBranchIndexes.set(ctx, index)
+	}
+	try {
+		return normalizeBranchesPayload(await index.read())
+	} catch {
+		return { branches: {} }
 	}
 }
 

@@ -1,0 +1,109 @@
+# 进程级 Bash 补全与智能命名/状态集成，完整保留用户 ~/.bash_profile / ~/.bashrc，不写盘修改用户配置。
+if [[ -z ${NARWAL_PTY_TTY:-} ]]; then
+  _narwal_tty=$(tty 2>/dev/null || true)
+  if [[ -n ${_narwal_tty:-} && -w ${_narwal_tty:-} ]]; then
+    export NARWAL_PTY_TTY=$_narwal_tty
+    export ASTROPATH_PTY_TTY=$_narwal_tty
+  fi
+  unset _narwal_tty
+fi
+
+[[ ! -r /etc/profile ]] || source /etc/profile
+if [[ -r "$HOME/.bash_profile" ]]; then
+  source "$HOME/.bash_profile"
+elif [[ -r "$HOME/.profile" ]]; then
+  source "$HOME/.profile"
+fi
+[[ ! -r "$HOME/.bashrc" ]] || source "$HOME/.bashrc"
+
+bind 'set completion-ignore-case on' 2>/dev/null || true
+bind 'set show-all-if-ambiguous on' 2>/dev/null || true
+bind '"\t": menu-complete' 2>/dev/null || true
+export NARWAL_SHELL_COMPLETION_PROVIDER=bash-readline
+
+_narwal_b64() {
+  printf '%s' "$1" | command -p base64 | command -p tr -d '\r\n'
+}
+
+_narwal_title() {
+  DISABLE_AUTO_TITLE=1
+  local title=$1 start=$((${#1}-25))
+  (( start <= 0 )) || title="..${1:$start}"
+  printf '\033]0;%s\a' "$title"
+}
+
+_narwal_command_word() {
+  local line=$1 word='' quote='' escaped=0 char index
+  for ((index=0; index<=${#line}; index++)); do
+    char=${line:$index:1}
+    if (( escaped )); then
+      [[ $quote != '"' || $char == [\$\`\"\\] ]] || word="$word\\"
+      word=$word$char; escaped=0; continue
+    fi
+    if [[ $char == '\' && $quote != "'" ]]; then escaped=1; continue; fi
+    if [[ -n $quote ]]; then
+      if [[ $char == "$quote" ]]; then quote=''; else word=$word$char; fi
+      continue
+    fi
+    case $char in
+      "'"|'"') quote=$char ;;
+      ''|[$' \t\n'])
+        [[ -n $word ]] || continue
+        if [[ $word =~ ^[a-zA-Z_][a-zA-Z0-9_]*= ]]; then word=''; continue; fi
+        builtin printf '%s' "$word"; return ;;
+      ';'|'|'|'&'|'('|')') return ;;
+      *) word=$word$char ;;
+    esac
+  done
+}
+
+_narwal_ready() {
+  [[ -z ${_narwal_boot_ready:-} ]] || return 0
+  _narwal_boot_ready=1
+  printf '\033]777;narwal;boot_ready;%s\a' "$(_narwal_b64 "bash")"
+}
+
+_narwal_precmd() {
+  _narwal_in_prompt=1
+  if [[ -n ${_narwal_command:-} ]]; then
+    printf '\033]777;narwal;command_finish\a'
+    unset _narwal_command
+  fi
+  printf '\033]777;narwal;cwd;%s;%s\a' "$(_narwal_b64 "$PWD")" "$(_narwal_b64 "$HOME")"
+  _narwal_ready
+  if [[ -z ${WARP_DISABLE_AUTO_TITLE:-} ]]; then
+    local tilde='~' title
+    title="${PWD/#$HOME/$tilde}"
+    [[ -z ${SSH_TTY:-}${SSH_CONNECTION:-} ]] || title="${HOSTNAME%%.*}:$title"
+    _narwal_title "$title"
+  fi
+}
+
+_narwal_debug_trap() {
+  [[ -z ${_narwal_in_prompt:-} ]] && return
+  [[ -n ${COMP_LINE:-} ]] && return
+  local cmd="${BASH_COMMAND:-}"
+  [[ -z $cmd || $cmd == _narwal_* ]] && return
+  _narwal_in_prompt=
+  _narwal_command=$cmd
+  local executable alias_text
+  executable=$(_narwal_command_word "$cmd")
+  if alias_text=$(builtin alias "$executable" 2>/dev/null); then
+    alias_text=${alias_text#*=}
+    alias_text=${alias_text:1:${#alias_text}-2}
+    alias_text=${alias_text//\'\\\'\'/\'}
+    executable=$(_narwal_command_word "$alias_text")
+  fi
+  printf '\033]777;narwal;command_start;%s;%s\a' "$(_narwal_b64 "$cmd")" "$(_narwal_b64 "$executable")"
+  if [[ -z ${WARP_DISABLE_AUTO_TITLE:-} && -n $executable ]]; then
+    _narwal_title "$cmd"
+  fi
+}
+
+if [[ -n ${PROMPT_COMMAND:-} ]]; then
+  PROMPT_COMMAND="_narwal_precmd; ${PROMPT_COMMAND}"
+else
+  PROMPT_COMMAND="_narwal_precmd"
+fi
+trap '_narwal_debug_trap' DEBUG
+_narwal_ready

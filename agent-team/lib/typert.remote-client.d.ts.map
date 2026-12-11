@@ -1,0 +1,1 @@
+{"version":3,"file":"typert.remote-client.d.ts","names":["deleteTemplate","graph","launch","list","listForSession","save","skills","switchTeam"],"sources":["../src/remote.ts"],"sourcesContent":[null],"mappings":";;;;;;;;;;IA2CEA,c;IAoBAC,K;IAVAC,M;IAzBAC,I;IAKAC,c;IAKAC,I;IAUAC,M;IAUAC,U;;;IAfAP,2B;IAoBAC,kB;IAVAC,mB;IAzBAC,iB;IAKAC,2B;IAKAC,iB;IAUAC,mB;IAUAC,uB","ignoreList":[]}

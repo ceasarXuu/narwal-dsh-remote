@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "GitHub Projects & Issues",
+    "description": "Bind a GitHub Project to each workspace and an Issue to each session, see each workspace’s current git branch, and bind the Project automatically from the repository a workspace checks out: status swimlane board, issue detail tab, header and sidebar issue subtitles, built-in browser links, and agent bind/switch/unbind tools."
+  }
+}

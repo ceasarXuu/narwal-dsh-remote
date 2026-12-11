@@ -361,6 +361,61 @@ export function projectTranscriptPage(page, { mode, turn, gapVersion, questionNa
 	return { records, nextBeforeSeq, hasMore: page.hasMore === true && !reachedStart }
 }
 
+function isNonNegInt(value) {
+	return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+}
+
+/**
+ * 从原始快照窗口与活跃流提取当前运行回合的轻量步数进度（不含任何工具/思考正文）。
+ * 仅在存在未结束回合时返回 `{ turn, stepCount }`（`stepCount` 为 1-based 步数，尚无 step 时为 0）；
+ * 回合已结束或空闲时返回 undefined，保持快照零额外开销与完全向后兼容。
+ */
+export function activeTurnProgressOf(records, assistantStream) {
+	const list = Array.isArray(records) ? records : []
+	let boundaryIndex = -1
+	let boundary
+	for (let i = list.length - 1; i >= 0; i -= 1) {
+		const event = list[i]?.event
+		if (!event || event.ignorable === true) continue
+		if (event.type === 'turn/start' || event.type === 'turn/end') {
+			boundaryIndex = i
+			boundary = event
+			break
+		}
+	}
+	const attempt = assistantStream?.activeAttempt
+	const attemptTurn = isNonNegInt(attempt?.turn) ? attempt.turn : undefined
+	let activeTurn
+	if (boundary?.type === 'turn/start') {
+		activeTurn = isNonNegInt(boundary.data?.turn) ? boundary.data.turn : attemptTurn
+	} else if (boundary?.type === 'turn/end') {
+		if (attemptTurn !== undefined && attemptTurn !== boundary.data?.turn) activeTurn = attemptTurn
+	} else if (attemptTurn !== undefined) {
+		activeTurn = attemptTurn
+	} else {
+		/* 长回合中 turn/start 可能已滚出窗口尾部：若窗口内存在未以 turn/end 结尾的回合事件，仍可恢复当前步数。 */
+		for (let i = list.length - 1; i >= 0; i -= 1) {
+			const event = list[i]?.event
+			if (!event || event.ignorable === true) continue
+			if (isNonNegInt(event.data?.turn) && isNonNegInt(event.data?.step)) {
+				activeTurn = event.data.turn
+				break
+			}
+		}
+	}
+	if (activeTurn === undefined) return undefined
+	let maxStep = attemptTurn === activeTurn && isNonNegInt(attempt?.step) ? attempt.step : undefined
+	const scanFrom = boundary?.type === 'turn/start' ? boundaryIndex : 0
+	for (let i = scanFrom; i < list.length; i += 1) {
+		const event = list[i]?.event
+		if (!event || event.ignorable === true) continue
+		if (event.data?.turn !== activeTurn) continue
+		const step = event.data?.step
+		if (isNonNegInt(step) && (maxStep === undefined || step > maxStep)) maxStep = step
+	}
+	return { turn: activeTurn, stepCount: maxStep === undefined ? 0 : maxStep + 1 }
+}
+
 export function transcriptFollower(selection, { instance, compact } = {}) {
 	const { mode, resumeTurn } = selection ?? {}
 	let detailedTurn
@@ -380,6 +435,7 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 			detailedAttempt = activeAttempt?.attemptId
 			questionState = questionStateIn(records)
 			const { title, inbox } = projections?.values ?? {}
+			const activeProgress = activeTurnProgressOf(records, assistantStream)
 			const snapshot = {
 				...item,
 				/* 先按完整原始快照投影，再裁后缀：回合边界、提问调用与 resumeTurn 都靠原窗识别。 */
@@ -393,6 +449,7 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 				projections: { asOfSeq: projections?.asOfSeq, values: {
 					title, inbox: { 'next-turn': promptSources(inbox?.['next-turn']), 'next-step': promptSources(inbox?.['next-step']) },
 				} },
+				...(activeProgress ? { activeTurnProgress: activeProgress } : {}),
 			}
 			const followed = followSnapshot(item, selection, follow, compact, snapshot.records)
 			/* 只有首帧实际回显 gapVersion:1 才折叠；epoch 不可证明时不得合并。 */
