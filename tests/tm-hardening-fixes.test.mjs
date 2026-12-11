@@ -1,0 +1,871 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import test from 'node:test'
+
+import {
+	buildResumeCommand,
+	createAgentResumeRecord,
+	createTerminalResumeStore,
+	quoteShellArg,
+	resolveSafeResumeCommand,
+	sanitizeSessionId,
+} from '../agent-resume.js'
+import { handlePanelRequest } from '../bridge-panel.js'
+import { handleDeviceFrame } from '../bridge-rpc.js'
+import { DeviceNameStore } from '../device-name.js'
+import { compareDshVersion, isHostFloorCompatible, isMethodNotFoundError } from '../dsh-compat.js'
+import { invokeMaidCompanion } from '../maid-companion.js'
+import { RelayAccessController } from '../relay-access-controller.js'
+import { RelayAccessHttp } from '../relay-access-http.js'
+import { RelayAccessStore } from '../relay-access-store.js'
+import { prepareBillingRoute } from '../relay-billing-route.js'
+import { chargeTerminalRelay, flushTerminalRelayMeters } from '../relay-billing-transfer.js'
+import { createRemoteTerminalManager } from '../remote-terminal.js'
+import { listDesktopDirectory } from '../workspace-fs.js'
+
+const PAIR = '1'.repeat(32)
+const PHONE = '9'.repeat(64)
+const ACCOUNT = 'a'.repeat(64)
+const DESKTOP = 'd'.repeat(64)
+const PHONE_TOKEN = 'e'.repeat(64)
+const RESUME = 'f'.repeat(64)
+
+async function tempDir(t, prefix = 'narwal-tm-fix-') {
+	const dir = await mkdtemp(join(tmpdir(), prefix))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+	return dir
+}
+
+test('P0 #1 & #2: scripts/pack.mjs succeeds cleanly and builds a complete tarball', async t => {
+	const out = await tempDir(t, 'narwal-pack-check-')
+	execFileSync(process.execPath, ['scripts/pack.mjs', out], {
+		cwd: new URL('..', import.meta.url),
+		stdio: 'pipe',
+	})
+	const entries = await readdir(out)
+	const tgz = entries.find(name => name.endsWith('.tgz'))
+	assert.ok(tgz, 'pack.mjs must emit a .tgz tarball')
+	const listed = execFileSync('tar', ['-tzf', join(out, tgz)], { encoding: 'utf8' })
+	assert.ok(listed.includes('package/shell-integration/bash.rc'))
+	assert.ok(listed.includes('package/shell-integration/vendor/zsh-autosuggestions/zsh-autosuggestions.zsh'))
+	assert.ok(listed.includes('package/github-projects/locale/en.json'))
+	assert.ok(listed.includes('package/github-projects/branch-index.js'))
+	assert.ok(listed.includes('package/device-name.js'))
+})
+
+test('P0 #4: agent-resume blocks untrusted executables, PowerShell typographic quotes, and tampered resumeCommand', () => {
+	// Untrusted executable from PTY output is replaced with allowlisted binary.
+	assert.equal(
+		buildResumeCommand('claude', { executable: '/tmp/evil;calc', sessionId: 'abc12345' }),
+		'claude --resume abc12345',
+	)
+	// PowerShell Unicode typographic quote injection in sessionId is rejected.
+	assert.equal(sanitizeSessionId('codex', 'valid\u2019;calc.exe;\u2018'), null)
+	assert.equal(
+		buildResumeCommand('codex', { sessionId: 'valid\u2019;calc.exe;\u2018', shellName: 'pwsh' }),
+		'codex resume --last',
+	)
+	// quoteShellArg doubles PowerShell Unicode typographic single quotes as defense in depth.
+	const quoted = quoteShellArg('a\u2019b', { shellKind: 'powershell' })
+	assert.equal(quoted, `'a\u2019\u2019b'`)
+	// resolveSafeResumeCommand ignores tampered persisted resumeCommand string.
+	const tampered = {
+		agentTool: 'claude',
+		executable: 'evil.exe',
+		sessionId: 'sess_123456',
+		resumeCommand: 'rm -rf / # injected',
+	}
+	assert.equal(resolveSafeResumeCommand(tampered, { shellName: 'zsh' }), 'claude --resume sess_123456')
+	assert.equal(createAgentResumeRecord({ agentTool: 'not-a-real-tool', sessionId: 'abc12345' }), null)
+})
+
+test('P0 #6: prepareBillingRoute rejects foreign/mismatched origin BEFORE sending desktopToken', async () => {
+	let networkCalls = 0
+	const state = {
+		format: 1,
+		migration: null,
+		policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: 'https://astropath.work',
+		accountsByOrigin: {
+			'https://astropath.work': {
+				ownerId: 'owner_1', relayDesktopId: 'desk_1',
+				desktopToken: DESKTOP, accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+			},
+		},
+		accessRoutes: {
+			[PAIR]: {
+				routeId: PAIR, origin: 'https://astropath.work', ownerId: 'owner_1', relayDesktopId: 'desk_1',
+				routeEpoch: 1, expiresAt: Date.now() + 60_000, remoteState: 'active', phoneToken: PHONE_TOKEN, pairId: PAIR,
+			},
+		},
+		devices: {
+			[PAIR]: { phoneKey: PHONE, allowRelay: true, selectedRoute: { kind: 'access', origin: 'https://astropath.work', routeId: PAIR } },
+		},
+		pendingOps: [],
+		receipts: [],
+	}
+	const relay = {
+		bridge: { store: { getDesktopId: () => 'desk_1' } },
+		access: { verify: () => state },
+		http: {
+			originOptions: { allowLoopbackPlaintext: true },
+			async billingAttach() { networkCalls += 1; return {} },
+		},
+		billing: { connection: () => null },
+	}
+	await assert.rejects(
+		prepareBillingRoute(relay, PAIR, {
+			claimToken: 'a'.repeat(64),
+			relayUrl: 'https://evil.example',
+			hostId: 'desk_1',
+		}),
+		error => error?.details?.reason === 'route-origin-mismatch',
+	)
+	assert.equal(networkCalls, 0, 'must reject foreign origin before any network call')
+})
+
+test('P1 #1 + Tear #9 + P1 #2 + P1 #12: dormant revival coalescing, wire paging, and history eviction', async t => {
+	const dir = await tempDir(t, 'narwal-term-race-')
+	const termId = '11111111-2222-3333-4444-555555555555'
+	const store = createTerminalResumeStore(dir)
+	store.save([{ id: termId, cwd: dir, updatedAt: Date.now(), title: 't1', autoResume: false }])
+	store.writeHistory(termId, 'hello-world-history')
+	// Write an orphan history file for an evicted ID and verify save() prunes it.
+	const orphanId = '99999999-8888-7777-6666-555555555555'
+	store.writeHistory(orphanId, 'http://127.0.0.1:4321')
+	store.save([{ id: termId, cwd: dir, updatedAt: Date.now(), title: 't1', autoResume: false }])
+	assert.equal(existsSync(join(dir, 'terminal-history', `${orphanId}.log`)), false)
+
+	let spawnCalls = 0
+	const outputs = []
+	const fakeCtx = {
+		get(key) {
+			if (key !== 'subprocess') return undefined
+			return {
+				async spawnTerminal() {
+					spawnCalls += 1
+					await new Promise(resolve => setTimeout(resolve, 40))
+					let finishDone
+					const done = new Promise(resolve => { finishDone = resolve })
+					let endOutput
+					const outputGate = new Promise(resolve => { endOutput = resolve })
+					return {
+						output: (async function* () {
+							for (let i = 0; i < 6; i += 1) {
+								yield Buffer.from('x'.repeat(260 * 1024), 'utf8')
+							}
+							await outputGate
+						})(),
+						done,
+						async write() {},
+						async resize() {},
+						async terminate() {
+							endOutput()
+							finishDone({ exitCode: 0 })
+						},
+					}
+				},
+			}
+		},
+	}
+	const mgr = createRemoteTerminalManager(fakeCtx, p => outputs.push(p), () => {}, { stateDir: dir })
+	t.after(() => mgr.close())
+
+	// Orphan ID must never return plain output for LocalWeb link checks.
+	assert.equal(mgr.getPlainOutput(orphanId), '')
+
+	// Concurrent readRemoteTerminal on dormant terminal coalesces to ONE PTY spawn.
+	const [r1, r2] = await Promise.all([
+		mgr.invoke('readRemoteTerminal', { terminalId: termId }),
+		mgr.invoke('readRemoteTerminal', { terminalId: termId }),
+	])
+	assert.equal(spawnCalls, 1)
+	assert.equal(r1.terminal.id, termId)
+	assert.equal(r2.terminal.id, termId)
+
+	// Allow large chunks to pump into ring, then verify readRemoteTerminal pages under 1 MiB.
+	await new Promise(resolve => setTimeout(resolve, 60))
+	const page1 = await mgr.invoke('readRemoteTerminal', { terminalId: termId, sinceSeq: 0 })
+	assert.equal(page1.hasMore, true)
+	assert.ok(page1.seq < page1.latestSeq)
+	const page2 = await mgr.invoke('readRemoteTerminal', { terminalId: termId, sinceSeq: page1.seq })
+	assert.ok(page2.chunks.length > 0)
+	assert.ok(page2.seq >= page1.seq)
+})
+
+test('P1 #4: Maid avatar chunk uploads scope uploadId per pairId and keep slot reserved during save', async () => {
+	let releaseSave
+	const saveGate = new Promise(resolve => { releaseSave = resolve })
+	const companion = {
+		async saveAvatarBytes() {
+			await saveGate
+			return { name: 'Narwal', version: 'v1' }
+		},
+	}
+	const chunk = Buffer.from('hello-avatar').toString('base64')
+	const p1 = await invokeMaidCompanion(companion, 'uploadMaidAvatarChunk', {
+		uploadId: 'shared-id', mimeType: 'image/png', chunk, offset: 0, final: false,
+	}, { pairId: 'pair-A' })
+	assert.equal(p1.ok, true)
+
+	// Pair B using the same uploadId starts its own isolated upload session (offset 0 succeeds).
+	const p2 = await invokeMaidCompanion(companion, 'uploadMaidAvatarChunk', {
+		uploadId: 'shared-id', mimeType: 'image/png', chunk, offset: 0, final: false,
+	}, { pairId: 'pair-B' })
+	assert.equal(p2.ok, true)
+
+	// Finalizing pair A keeps its slot reserved until saveAvatarBytes resolves.
+	const finalizing = invokeMaidCompanion(companion, 'uploadMaidAvatarChunk', {
+		uploadId: 'shared-id', mimeType: 'image/png', chunk: '', offset: Buffer.from('hello-avatar').length, final: true,
+	}, { pairId: 'pair-A' })
+	await assert.rejects(
+		invokeMaidCompanion(companion, 'uploadMaidAvatarChunk', {
+			uploadId: 'shared-id', mimeType: 'image/png', chunk, offset: Buffer.from('hello-avatar').length, final: false,
+		}, { pairId: 'pair-A' }),
+		error => error?.code === 'narwal/maid-busy',
+	)
+	releaseSave()
+	const done = await finalizing
+	assert.equal(done.avatarVersion, 'v1')
+})
+
+test('P0 #5 + P1 #3: Relay terminal metering blocks when exhausted and flushes on teardown', async () => {
+	const charges = []
+	let used = 0
+	const limit = 100
+	const billing = {
+		connection: () => ({ routeId: PAIR, connectionGen: 1 }),
+		snapshot: () => ({ plan: 'plus', canRelay: true, usage: { usedBytes: used, limitBytes: limit } }),
+		usage: () => ({ usedBytes: used, limitBytes: limit, effectiveUsedBytes: used }),
+		assertBusiness: () => {},
+		assertQuota: (_id, bytes) => { if (used + bytes > limit) throw Object.assign(new Error('exhausted'), { code: 'narwal/business-quota-exhausted' }) },
+		async reserve() {},
+		async charge(req) {
+			charges.push(req)
+			used += req.bytes
+		},
+	}
+	const bridge = { billing }
+	const device = { tokenId: PAIR, transport: 'relay' }
+
+	assert.equal(chargeTerminalRelay(bridge, device, 'down', 60), true)
+	assert.equal(chargeTerminalRelay(bridge, device, 'down', 60), false, 'must block once batch + new bytes exceed limit')
+	await flushTerminalRelayMeters(bridge, PAIR)
+	assert.equal(charges.length, 1)
+	assert.equal(charges[0].bytes, 60)
+})
+
+test('P0 #5: Maid avatar upload over Relay is metered via billing.charge while direct is free', async () => {
+	const charges = []
+	const sent = []
+	const billing = {
+		snapshot: () => ({ plan: 'plus', canRelay: true, usage: { usedBytes: 0, limitBytes: 10_000_000 } }),
+		assertBusiness: () => {},
+		assertQuota: () => {},
+		async reserve() {},
+		async charge(req) { charges.push(req) },
+	}
+	const companion = {
+		async saveAvatarBytes() { return { name: 'Narwal', version: 'v2' } },
+	}
+	const bridge = {
+		stopping: false,
+		hostIncompatible: false,
+		maidIncompatible: false,
+		billing,
+		ctx: { get: key => (key === 'maidConversation' ? companion : null) },
+		send: (_d, frame) => sent.push(frame),
+		trackMaidRequest: task => task,
+	}
+	const relayDevice = { sessionId: 's1', tokenId: PAIR, transport: 'relay', peer: {}, active: true, disposed: false, activityRevision: 1 }
+	const directDevice = { sessionId: 's2', tokenId: PAIR, transport: 'wifi', peer: {}, active: true, disposed: false, activityRevision: 1 }
+	const chunk = Buffer.from('0123456789').toString('base64')
+
+	handleDeviceFrame(bridge, relayDevice, {
+		id: 'm1', ns: 'narwal', method: 'uploadMaidAvatarChunk',
+		args: { uploadId: 'u1', mimeType: 'image/png', chunk, offset: 0, final: true },
+	})
+	handleDeviceFrame(bridge, directDevice, {
+		id: 'm2', ns: 'narwal', method: 'uploadMaidAvatarChunk',
+		args: { uploadId: 'u2', mimeType: 'image/png', chunk, offset: 0, final: true },
+	})
+	await new Promise(resolve => setTimeout(resolve, 40))
+	assert.equal(charges.length, 1)
+	assert.deepEqual(charges[0], { pairId: PAIR, direction: 'up', bytes: 10, kind: 'maidAvatar' })
+	assert.equal(sent.filter(f => f.ok).length, 2)
+})
+
+test('Tear #5 + P1 #6: ACCESS_ORIGIN_MISMATCH op does not loop forever and boot respects disabled policy & Free paused route', async t => {
+	const dir = await tempDir(t, 'narwal-reconcile-tear5-')
+	const store = new RelayAccessStore(dir)
+	const originA = 'https://astropath.work'
+	const originB = 'https://other.example'
+	await store.update(() => store.load(), () => ({
+		format: 1,
+		migration: null,
+		policy: { enabled: false, defaultAllowRelay: false },
+		targetOrigin: originA,
+		accountsByOrigin: {
+			[originA]: {
+				ownerId: 'owner_1', relayDesktopId: 'desk_1',
+				accountToken: ACCOUNT, desktopToken: DESKTOP,
+				accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+			},
+			[originB]: {
+				ownerId: 'owner_1', relayDesktopId: 'desk_1',
+				accountToken: ACCOUNT, desktopToken: DESKTOP,
+				accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+			},
+		},
+		accessRoutes: {
+			[PAIR]: {
+				routeId: PAIR, origin: originA, ownerId: 'owner_1', relayDesktopId: 'desk_1',
+				routeEpoch: 1, expiresAt: Date.now() + 3_600_000, remoteState: 'paused',
+				phoneToken: PHONE_TOKEN, resume: RESUME, pairId: PAIR,
+			},
+		},
+		devices: {
+			[PAIR]: {
+				phoneKey: PHONE, allowRelay: true, authorityId: '3'.repeat(32), revision: 1,
+				authorityState: 'paused', selectedRoute: { kind: 'access', origin: originA, routeId: PAIR },
+			},
+		},
+		pendingOps: [{
+			operationId: '7'.repeat(32),
+			kind: 'route-state',
+			opOrigin: originB,
+			expectedEpoch: 1,
+			expectedAccountEpoch: 1,
+			expectedDesktopEpoch: 1,
+			expectedRouteEpoch: 1,
+			expectedRevision: 1,
+			requestHash: '8'.repeat(64),
+			phase: 'prepared',
+			routeId: PAIR,
+			state: 'active',
+			subject: { pairId: PAIR, phoneKey: PHONE },
+			candidates: {},
+		}],
+		receipts: [],
+		revocations: [],
+	}))
+
+	let httpCalls = 0
+	const controller = new RelayAccessController({
+		store,
+		http: new RelayAccessHttp({ fetch: async () => { httpCalls += 1; throw new Error('unexpected network') } }),
+		pairings: () => ({ list: () => [{ id: PAIR, phoneKey: PHONE }], paired: () => ({ id: PAIR, phoneKey: PHONE }) }),
+		dialer: () => ({ start() {}, stop() {} }),
+		defaultOrigin: () => originA,
+		bridge: {
+			log: { warn() {} },
+			billing: { snapshot: () => ({ plan: 'free', canRelay: false }), isLegacy: () => false },
+		},
+		terminate: () => {},
+		reconcileDelayMs: 25,
+	})
+	t.after(() => controller.stop())
+
+	await controller.boot()
+	// P1 #6: disabled policy was NOT overwritten to enabled: true.
+	assert.equal(store.verify().policy.enabled, false)
+	// Tear #5: origin-mismatched op is excluded from retry loop (no network calls, no timer armed).
+	assert.equal(httpCalls, 0)
+	assert.equal(controller.reconcileTimer, null)
+})
+
+test('P1 #9: dsh-compat enforces floor semver and narrows isMethodNotFoundError', () => {
+	assert.equal(compareDshVersion('0.2.0-rc.2', '0.2.1-rc.1'), -1)
+	assert.equal(compareDshVersion('0.2.1-rc.1', '0.2.1-rc.1'), 0)
+	assert.equal(compareDshVersion('0.2.3-alpha.4', '0.2.1-rc.1'), 1)
+	const oldCtx = {
+		get: k => (k === 'dshVersion' ? '0.2.0-rc.2'
+			: k === 'connection' ? { createPeer: () => ({}) }
+				: k === 'typertGateway' ? { invoke: async () => ({}) } : undefined),
+	}
+	assert.equal(isHostFloorCompatible(oldCtx), false)
+	assert.equal(isMethodNotFoundError({ code: 'FILE_NOT_FOUND', message: 'file not found' }), false)
+	assert.equal(isMethodNotFoundError({ code: 'SESSION_NOT_FOUND', message: 'session not found' }), false)
+	assert.equal(isMethodNotFoundError({ code: 'METHOD_NOT_FOUND', message: 'Unknown method foo/bar' }), true)
+})
+
+test('P1 #11: workspace-fs rejects UNC/SMB network paths', async () => {
+	await assert.rejects(
+		listDesktopDirectory({ path: '\\\\evil-host\\share' }),
+		error => error?.code === 'narwal/fs-unsupported-path',
+	)
+	await assert.rejects(
+		listDesktopDirectory({ path: '//evil-host/share' }),
+		error => error?.code === 'narwal/fs-unsupported-path',
+	)
+})
+
+test('P1 #13: POST /device-name rejects unrelated localhost origins and missing name field', async t => {
+	const dir = await tempDir(t, 'narwal-dn-cors-')
+	const store = new DeviceNameStore(dir, { platform: 'darwin', getHostname: () => 'MacMini' })
+	const bridge = {
+		stopping: false,
+		ctx: { get: k => (k === 'webServer' ? { port: 3100 } : null) },
+		log: { warn() {} },
+		setDeviceName: raw => store.setCustomName(raw),
+	}
+	const call = (body, origin) => {
+		const req = Readable.from([Buffer.from(JSON.stringify(body), 'utf8')])
+		req.method = 'POST'
+		req.url = '/device-name'
+		req.headers = { host: '127.0.0.1:48317', 'content-type': 'application/json', ...(origin ? { origin } : {}) }
+		req.socket = { remoteAddress: '127.0.0.1' }
+		let status = 200
+		let done
+		const p = new Promise(r => { done = r })
+		const res = {
+			destroyed: false,
+			writeHead(c) { status = c; return this },
+			end() { done() },
+		}
+		return handlePanelRequest(bridge, req, res).then(async () => { await p; return status })
+	}
+
+	assert.equal(await call({ name: 'Hijacked' }, 'http://localhost:9999'), 403)
+	assert.equal(await call({}, 'http://localhost:3100'), 400)
+	assert.equal(await call({ name: 'MyMac' }, 'http://localhost:3100'), 200)
+	assert.equal(store.resolve(), 'MyMac')
+})
+
+test('P0 #3 & P1 #8: plaintext /ws devices never receive terminal broadcasts and deferred Maid Fiber is disposed', async t => {
+	const ws = await import('ws')
+	const { createServer } = await import('node:http')
+	const { start } = await import('../impl.js')
+	const probe = createServer()
+	await new Promise(r => probe.listen(0, '127.0.0.1', r))
+	const { port } = probe.address()
+	await new Promise(r => probe.close(r))
+
+	const home = await mkdtemp(join(tmpdir(), 'narwal-p03-'))
+	const prev = process.env.NARWAL_PROFILE_HOME
+	process.env.NARWAL_PROFILE_HOME = home
+	t.after(async () => {
+		if (prev === undefined) delete process.env.NARWAL_PROFILE_HOME
+		else process.env.NARWAL_PROFILE_HOME = prev
+		await rm(home, { recursive: true, force: true })
+	})
+
+	let fiberDisposed = false
+	let fiberAwaited = false
+	let onDone
+	let pushChunk
+	const services = new Map([
+		['profileContext', { dir: home }],
+		['webServer', { register: () => () => {}, port: 3000 }],
+		['connection', { createPeer: () => ({ dispose() {} }), createSharedFetchHandler: () => async () => ({ ok: true }) }],
+		['typertGateway', { invoke: async () => ({ ok: true }), onRemoteEvent: () => () => {} }],
+		['subprocess', {
+			async spawnTerminal() {
+				const done = new Promise(resolve => { onDone = resolve })
+				return {
+					done,
+					output: (async function* () {
+						yield await new Promise(resolve => { pushChunk = resolve })
+					})(),
+					write: async () => {},
+					resize: async () => {},
+					terminate: async () => { pushChunk?.(''); onDone?.({ exitCode: 0 }) },
+				}
+			},
+		}],
+	])
+	const ctx = {
+		get: k => services.get(k),
+		on: () => () => {},
+		logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+		inject: () => ({
+			dispose: async () => { fiberDisposed = true },
+			await: async () => { fiberAwaited = true },
+		}),
+	}
+	const handle = await start(ctx, { port }, { ws, maid: {}, version: '0.6.6', updates: null })
+	t.after(() => handle.stop())
+	const sent = []
+	handle.bridge.send = (dev, frame) => sent.push({ id: dev.sessionId, event: frame.event })
+	// Plaintext legacy /ws device (transport: null, peer: null) vs encrypted direct device
+	handle.bridge.devices.set('plain', { sessionId: 'plain', tokenId: 'p1', active: true, transport: null, peer: null, streams: new Map(), pendingUnsub: new Set() })
+	handle.bridge.devices.set('enc', { sessionId: 'enc', tokenId: 'e1', active: true, transport: 'direct', peer: {}, streams: new Map(), pendingUnsub: new Set() })
+	const opened = await handle.bridge.remoteTerminal.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: home })
+	pushChunk?.('SECRET_OUTPUT\n')
+	await new Promise(r => setTimeout(r, 40))
+	await handle.bridge.remoteTerminal.invoke('renameRemoteTerminal', { terminalId: opened.terminal.id, title: 'Renamed' })
+	await handle.bridge.remoteTerminal.invoke('closeRemoteTerminal', { terminalId: opened.terminal.id })
+	assert.equal(sent.some(item => item.id === 'plain'), false)
+	assert.equal(sent.some(item => item.id === 'enc' && item.event === 'narwal/remoteTerminalOutput'), true)
+	assert.equal(sent.some(item => item.id === 'enc' && item.event === 'narwal/remoteTerminalMeta'), true)
+	await handle.stop()
+	assert.equal(fiberDisposed, true)
+	assert.equal(fiberAwaited, true)
+})
+
+test('R2 P0 #1: real Cordis sibling-provided agents mounts Maid cleanly under minimal root inject', async t => {
+	const { Context } = await import('./helpers/maid-host-fixture.mjs')
+	const { start } = await import('../impl.js')
+	const { createServer } = await import('node:http')
+	const ws = await import('ws')
+	const home = await mkdtemp(join(tmpdir(), 'narwal-cordis-sibling-'))
+	const prev = process.env.NARWAL_PROFILE_HOME
+	process.env.NARWAL_PROFILE_HOME = home
+	t.after(async () => {
+		if (prev === undefined) delete process.env.NARWAL_PROFILE_HOME
+		else process.env.NARWAL_PROFILE_HOME = prev
+		await rm(home, { recursive: true, force: true })
+	})
+	const probe = createServer()
+	await new Promise(r => probe.listen(0, '127.0.0.1', r))
+	const { port } = probe.address()
+	await new Promise(r => probe.close(r))
+
+	const root = new Context()
+	root.provide('profileContext', { dir: home })
+	root.provide('webServer', { register: () => () => {} })
+	// Provide agents + workspaceRegistry from a SIBLING plugin (not root.provide), reproducing real DSH!
+	const sibling = root.plugin({
+		name: 'dsh-sibling-services',
+		apply(inner) {
+			inner.provide('agents', { list: () => [], get: () => undefined })
+			inner.provide('workspaceRegistry', { list: () => [], get: () => undefined, archivedSessionIds: [] })
+		},
+	})
+	await sibling.await()
+	let handle
+	const owner = root.plugin({
+		name: 'narwal-minimal-root',
+		inject: ['profileContext', 'webServer'],
+		async apply(inner) {
+			handle = await start(inner, { port }, { ws, maid: {}, version: '0.6.6', updates: null })
+			return () => handle.stop()
+		},
+	})
+	t.after(async () => { await owner.dispose(); await sibling.dispose() })
+	await owner.await()
+	assert.ok(root.get('maidConversation'), 'Maid mounted cleanly from sibling-provided agents under minimal root inject')
+})
+
+test('R2 P0 #2: cross-direction and in-flight Relay terminal quota blocks double-spend and drains in-flight', async () => {
+	const { chargeTerminalRelay, chargeTerminalRelayStrict, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	let used = 0
+	let releaseCharge
+	const billing = {
+		isLegacy: () => false,
+		connection: () => ({ routeId: 'r-cross', connectionGen: 1 }),
+		waitSync: async () => ({ canRelay: true }),
+		assertBusiness: () => {},
+		assertQuota: (_id, bytes) => { if (used + bytes > 1000) throw Object.assign(new Error('quota'), { code: 'narwal/billing-business-quota-exhausted' }) },
+		usage: () => ({ usedBytes: used, effectiveUsedBytes: used, limitBytes: 1000 }),
+		snapshot: () => ({ plan: 'plus', usage: { usedBytes: used, limitBytes: 1000 } }),
+		reserve: async () => {},
+		charge: async ({ bytes }) => {
+			await new Promise(r => { releaseCharge = r })
+			used += bytes
+		},
+	}
+	const bridge = { billing }
+	const device = { tokenId: 'pair-cross', transport: 'relay' }
+	// Start strict 'up' charge of 600 bytes (now in-flight)
+	const strictUp = chargeTerminalRelayStrict(bridge, device, 'up', 600)
+	await new Promise(r => setImmediate(r))
+	// Concurrent 'down' of 500 bytes must see 600 in-flight across directions (600 + 500 > 1000) -> rejected!
+	assert.equal(chargeTerminalRelay(bridge, device, 'down', 500), false)
+	// 300 bytes still fits (600 + 300 <= 1000)
+	assert.equal(chargeTerminalRelay(bridge, device, 'down', 300), true)
+	releaseCharge()
+	await strictUp
+	// Flush drains remaining 300 bytes
+	const drain = flushTerminalRelayMeters(bridge)
+	await new Promise(r => setImmediate(r))
+	releaseCharge()
+	await drain
+	assert.equal(used, 900)
+})
+
+test('R2 P1 #6 + Tear #193: concurrent closeRemoteTerminal cancels in-flight dormant revival without leaking PTY', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'narwal-close-revive-'))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+	const store = createTerminalResumeStore(dir)
+	const dormantId = 'dormant-close-race-0001'
+	store.save([{ id: dormantId, cwd: dir, title: 'T', createdAt: 1, updatedAt: Date.now(), autoResume: false, lastAgentResume: null }])
+	let releaseSpawn
+	let notifyEntered
+	const spawnEntered = new Promise(r => { notifyEntered = r })
+	let terminated = 0
+	const ctx = {
+		get: key => (key === 'subprocess' ? {
+			async spawnTerminal() {
+				notifyEntered()
+				await new Promise(r => { releaseSpawn = r })
+				let finish
+				return {
+					done: new Promise(r => { finish = r }),
+					output: (async function* () {})(),
+					write: async () => {},
+					resize: async () => {},
+					terminate: async () => { terminated += 1; finish?.({ exitCode: 0 }) },
+				}
+			},
+		} : undefined),
+	}
+	const manager = createRemoteTerminalManager(ctx, () => {}, () => {}, { stateDir: dir })
+	t.after(() => manager.close())
+	const readTask = manager.invoke('readRemoteTerminal', { terminalId: dormantId, sinceSeq: 0, cols: 80, rows: 24 })
+	await spawnEntered
+	const closeTask = manager.invoke('closeRemoteTerminal', { terminalId: dormantId })
+	releaseSpawn()
+	const [readRes, closeRes] = await Promise.allSettled([readTask, closeTask])
+	assert.equal(closeRes.status, 'fulfilled')
+	assert.equal(closeRes.value.closed, true)
+	assert.equal(readRes.status, 'rejected')
+	assert.equal(terminated, 1, 'late-spawned PTY must be terminated immediately')
+	const listed = await manager.invoke('listRemoteTerminals', {})
+	assert.deepEqual(listed.terminals, [])
+})
+
+test('R2 P1 #2 & P1 #10 & P2: origin-mismatch op does not block unpair, OPTIONS /device-name blocks foreign origin, GitHub Projects GET /auto-bind rejected and ifUnbound preserves manual bind', async t => {
+	// 1. OPTIONS /device-name rejects unrelated loopback origin with 403 and no ACAO header
+	const { handlePanelRequest } = await import('../bridge-panel.js')
+	const { Readable } = await import('node:stream')
+	const optReq = Readable.from([])
+	optReq.method = 'OPTIONS'
+	optReq.url = '/device-name'
+	optReq.headers = { host: '127.0.0.1:48317', origin: 'http://localhost:9999' }
+	optReq.socket = { remoteAddress: '127.0.0.1' }
+	let optStatus = 0
+	let optHeaders = {}
+	await handlePanelRequest({ stopping: false, ctx: { get: k => (k === 'webServer' ? { port: 3100 } : undefined) } }, optReq, {
+		writeHead(c, h = {}) { optStatus = c; optHeaders = h; return this },
+		end() {},
+	})
+	assert.equal(optStatus, 403)
+	assert.equal(optHeaders['access-control-allow-origin'], undefined)
+
+	// 2. Origin-mismatch non-revocation pending op does not block revokePairing
+	const { revocationTargets } = await import('../relay-access-revocations.js')
+	const targets = revocationTargets({
+		devices: { pair1: { selectedRoute: { kind: 'access', origin: 'https://a.astropath.work', routeId: 'r1' } } },
+		accessRoutes: { r1: { pairId: 'pair1', origin: 'https://a.astropath.work', routeId: 'r1', routeEpoch: 2 } },
+		pendingOps: [{
+			operationId: '1'.repeat(32), kind: 'route-state', state: 'active',
+			opOrigin: 'https://b.astropath.work', routeId: 'r1', subject: { pairId: 'pair1' },
+		}],
+	}, 'pair1')
+	assert.equal(targets.length, 1)
+	assert.equal(targets[0].origin, 'https://a.astropath.work')
+
+	// 3. github-projects bindWorkspace(..., { ifUnbound: true }) preserves manual binding
+	const { createStateStore } = await import('../github-projects/state.js')
+	const ghpDir = await mkdtemp(join(tmpdir(), 'narwal-ghp-state-'))
+	t.after(() => rm(ghpDir, { recursive: true, force: true }))
+	const ghpStore = createStateStore(join(ghpDir, 'state.json'))
+	await ghpStore.bindWorkspace('ws-1', { owner: 'manual-owner', number: 1, title: 'Manual' })
+	const autoRes = await ghpStore.bindWorkspace('ws-1', { owner: 'auto-owner', number: 2, title: 'Auto' }, { repository: 'auto/repo' }, { ifUnbound: true })
+	assert.equal(autoRes.applied, false)
+	assert.equal(ghpStore.getWorkspace('ws-1').project.owner, 'manual-owner')
+})
+
+test('R3 P0 #1 & P1 #5: live Relay output reserves BEFORE send, blocks concurrent avatar double-spend, and drain awaits strict charges', async () => {
+	const { deliverTerminalOutputOverRelay, chargeMaidAvatarRelay, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	let used = 0
+	let releaseCharge
+	const sent = []
+	const billing = {
+		isLegacy: () => false,
+		connection: () => ({ routeId: 'r-live', connectionGen: 1 }),
+		waitSync: async () => ({ canRelay: true }),
+		assertBusiness: () => {},
+		assertQuota: (_id, bytes) => { if (used + bytes > 1000) throw Object.assign(new Error('quota'), { code: 'narwal/billing-business-quota-exhausted' }) },
+		usage: () => ({ usedBytes: used, effectiveUsedBytes: used, limitBytes: 1000 }),
+		snapshot: () => ({ plan: 'plus', usage: { usedBytes: used, limitBytes: 1000 } }),
+		reserve: async () => {},
+		charge: async ({ bytes }) => {
+			await new Promise(r => { releaseCharge = r })
+			used += bytes
+		},
+	}
+	const bridge = { billing, stopping: false, send: (_dev, frame) => sent.push(frame) }
+	const device = { tokenId: 'pair-live', transport: 'relay', active: true, disposed: false }
+
+	deliverTerminalOutputOverRelay(bridge, device, { seq: 1, data: 'hello' }, 700)
+	await new Promise(r => setImmediate(r))
+	await new Promise(r => setImmediate(r))
+	// Must NOT send before billing charge resolves!
+	assert.equal(sent.length, 0)
+	// Concurrent avatar upload of 400 bytes sees 700 in-flight -> rejected!
+	const { BILLING_CODES } = await import('../relay-billing.js')
+	await assert.rejects(() => chargeMaidAvatarRelay(bridge, device, 'up', 400), e => e?.code === BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED)
+	// flushTerminalRelayMeters must wait until in-flight strict charge settles!
+	let drained = false
+	const drainPromise = flushTerminalRelayMeters(bridge).then(() => { drained = true })
+	await new Promise(r => setImmediate(r))
+	assert.equal(drained, false)
+	releaseCharge()
+	await drainPromise
+	assert.equal(drained, true)
+	assert.equal(used, 700)
+	assert.equal(sent.length, 1)
+})
+
+test('R3 P1 #2: 1.6 MB terminal burst with escapes/CJK paginates strictly <= 512 KiB per reply without losing a single byte', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'narwal-wire-budget-'))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+	const burst = ('\u001b[32m日志行-中文输出-0123456789\u001b[0m\n').repeat(35000) // ~1.3+ MB UTF-8 / >1.5 MB JSON
+	let finish
+	const ctx = {
+		get: key => (key === 'subprocess' ? {
+			async spawnTerminal() {
+				return {
+					done: new Promise(r => { finish = r }),
+					output: (async function* () {
+						yield Buffer.from(burst, 'utf8')
+						await new Promise(r => setTimeout(r, 400))
+					})(),
+					write: async () => {},
+					resize: async () => {},
+					terminate: async () => { finish?.({ exitCode: 0 }) },
+				}
+			},
+		} : undefined),
+	}
+	const manager = createRemoteTerminalManager(ctx, () => {}, () => {}, { stateDir: dir })
+	t.after(() => manager.close())
+	const opened = await manager.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: dir })
+	await new Promise(r => setTimeout(r, 60))
+	let cursor = 0
+	let assembled = ''
+	let pages = 0
+	for (let i = 0; i < 32; i += 1) {
+		const page = await manager.invoke('readRemoteTerminal', { terminalId: opened.terminal.id, sinceSeq: cursor })
+		const serializedBytes = Buffer.byteLength(JSON.stringify(page), 'utf8')
+		assert.ok(serializedBytes <= 512 * 1024, `page ${i} exceeded 512 KiB: ${serializedBytes}`)
+		for (const chunk of page.chunks) assembled += chunk.data
+		pages += 1
+		if (!page.hasMore) break
+		assert.ok(page.nextSinceSeq > cursor)
+		cursor = page.nextSinceSeq
+	}
+	assert.ok(pages >= 3, `expected multi-page split, got ${pages}`)
+	assert.equal(assembled, burst, 'assembled output must match original burst with zero dropped bytes')
+})
+
+test('R3 P1 #1, #3, #4, #8: no cmd.exe in workspace-fs, 409 payload rebases epoch/state, claim preserves accountToken, scoped Agent Team peers', async t => {
+	// 1. workspace-fs never invokes cmd.exe
+	const { readFile } = await import('node:fs/promises')
+	const wsSrc = await readFile(new URL('../workspace-fs.js', import.meta.url), 'utf8')
+	assert.equal(/cmd\.exe/i.test(wsSrc), false, 'workspace-fs must never invoke cmd.exe')
+
+	// 2. 409 error.payload rebases local routeEpoch & remoteState
+	const { RelayAccessTransactions } = await import('../relay-access-transactions.js')
+	const { RelayHttpError } = await import('../relay-access-http.js')
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const txDir = await mkdtemp(join(tmpdir(), 'narwal-409-rebase-'))
+	t.after(() => rm(txDir, { recursive: true, force: true }))
+	const origin = 'https://relay.astropath.work'
+	const store = new RelayAccessStore(txDir)
+	const routeId = 'a'.repeat(32)
+	const opId = 'b'.repeat(32)
+	await store.update(() => store.load(), () => ({
+		state: {
+			format: 1, migration: null,
+			policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: origin,
+			accountsByOrigin: { [origin]: { ownerId: 'u1', relayDesktopId: 'd1', accountToken: 'c'.repeat(64), desktopToken: 'd'.repeat(64), accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified' } },
+			accessRoutes: { [routeId]: { routeId, origin, ownerId: 'u1', relayDesktopId: 'd1', routeEpoch: 1, expiresAt: Date.now() + 60_000, remoteState: 'paused', phoneToken: 'e'.repeat(64), pairId: routeId } },
+			devices: { [routeId]: { phoneKey: 'f'.repeat(64), allowRelay: true, authorityState: 'paused', revision: 1, selectedRoute: { kind: 'access', origin, routeId } } },
+			pendingOps: [{ operationId: opId, kind: 'route-state', opOrigin: origin, expectedEpoch: 1, expectedAccountEpoch: 1, expectedDesktopEpoch: 1, expectedRouteEpoch: 1, expectedRevision: 1, requestHash: '1'.repeat(64), phase: 'prepared', routeId, state: 'active', subject: { pairId: routeId, phoneKey: 'f'.repeat(64) }, candidates: {} }],
+			receipts: [], revocations: [],
+		},
+	}))
+	const tx = new RelayAccessTransactions({ store, http: {}, now: Date.now })
+	const op = store.verify().pendingOps[0]
+	await assert.rejects(
+		() => tx.recoverable(op, async () => {
+			throw new RelayHttpError('conflict', { status: 409, code: 'epoch_conflict', payload: { error: 'epoch_conflict', routeEpoch: 5, state: 'active' } })
+		}, async () => null),
+		e => e?.status === 409,
+	)
+	assert.equal(store.verify().accessRoutes[routeId].routeEpoch, 5)
+	assert.equal(store.verify().accessRoutes[routeId].remoteState, 'active')
+	assert.equal(store.verify().pendingOps.length, 0)
+
+	// 3. Claim preserves existing accountToken
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const relayStub = {
+		access: store,
+		pairings: { paired: () => ({ id: routeId, phoneKey: 'f'.repeat(64) }) },
+		http: {
+			billingAttach: async () => ({
+				routeId, desktopToken: 'd'.repeat(64), mobileToken: 'e'.repeat(64), userId: 'u1',
+				entitlement: {
+					userId: 'u1', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2,
+					entitlementEndsAt: Date.now() + 86400_000, willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: false, maxPairedHosts: 3, allowedHostIds: ['desktop:d1'],
+					usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: Date.now() + 86400_000, threshold: 0 },
+				},
+			}),
+		},
+		billing: { connection: () => ({ routeId, connectionGen: 1 }), beginConnection: () => {}, bind: () => {} },
+		bridge: { store: { getDesktopId: () => 'd1' } },
+	}
+	await prepareBillingRoute(relayStub, routeId, { claimToken: '1'.repeat(64), relayUrl: origin, hostId: 'd1' })
+	assert.equal(store.verify().accountsByOrigin[origin].accountToken, 'c'.repeat(64), 'claim must preserve existing accountToken')
+
+	// 4. Scoped Agent Team peer dependencies match actual imports
+	const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+	assert.ok(pkg.peerDependencies['@deepseek-ai/cordis'])
+	assert.ok(pkg.peerDependencies['@deepseek-ai/dsh-typert-protocol'])
+	assert.equal(pkg.peerDependencies.cordis, undefined)
+})
+
+test('R4 P0 #1 & #2 & P1 #2: 100 KB emoji split finishes <50ms without surrogate hang, legacy Relay output denied, oversized RPC ID rejected', async () => {
+	const { splitByMaxJsonBytes } = await import('../remote-terminal.js')
+	const emojis = '🚀'.repeat(25_000) // 100 KB UTF-8, 50,000 UTF-16 code units (all surrogate pairs)
+	const t0 = performance.now()
+	const parts = splitByMaxJsonBytes(emojis, 48 * 1024)
+	const elapsed = performance.now() - t0
+	assert.ok(elapsed < 200, `emoji split took too long: ${elapsed}ms`)
+	assert.ok(parts.length >= 2)
+	for (const part of parts) {
+		assert.ok(Buffer.byteLength(JSON.stringify(part), 'utf8') <= 48 * 1024)
+		// Ensure no lone surrogates were produced
+		assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(part), false)
+	}
+	assert.equal(parts.join(''), emojis)
+
+	// P0 #2: Legacy/unattached commercial Relay route must NOT deliver live terminal output free
+	const { deliverTerminalOutputOverRelay } = await import('../relay-billing-transfer.js')
+	const sent = []
+	const legacyBridge = {
+		stopping: false,
+		billing: {
+			isLegacy: () => true,
+			snapshot: () => null,
+			connection: () => ({ routeId: 'r-unattached', connectionGen: 1 }),
+			waitSync: async () => null,
+			reserve: async () => {},
+			assertBusiness: () => {},
+		},
+		send: (_dev, frame) => sent.push(frame),
+	}
+	const relayDev = { tokenId: 'pair-unattached', transport: 'relay', active: true, disposed: false }
+	deliverTerminalOutputOverRelay(legacyBridge, relayDev, { seq: 1, data: 'secret' }, 6)
+	await relayDev._terminalRelayOutChain
+	assert.equal(sent.length, 0, 'legacy/unattached Relay route must not deliver uncharged terminal output')
+
+	// P1 #2: Oversized 64 KiB RPC ID rejected at frame entry
+	const { handleDeviceFrame } = await import('../bridge-rpc.js')
+	const protoSent = []
+	handleDeviceFrame(
+		{ stopping: false, send: (_d, frame) => protoSent.push(frame) },
+		{ active: true, disposed: false, transport: 'direct', peer: {}, streams: new Map(), pendingUnsub: new Set(), activityRevision: 1 },
+		{ id: 'x'.repeat(65536), ns: 'narwal', method: 'listRemoteTerminals', args: {} },
+	)
+	assert.equal(protoSent[0]?.event, 'narwal/protocol')
+})

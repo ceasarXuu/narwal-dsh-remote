@@ -3,8 +3,9 @@
 // 所有入口都先问同一个问题：这是不是 Relay？`device.transport !== 'relay'` 的
 // Wi-Fi/Tailscale 直连不创建预约、不结算、不拦截，商业流量恒为零。这里只处理
 // 「如何把一次已确认的传输换算成匿名字节数」，账本与快照校验仍由 `relay-billing.js` 负责。
+import { randomBytes } from 'node:crypto'
 import {
-	BILLING_CODES, businessQuotaExhausted, isBillingError,
+	BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError,
 } from './relay-billing.js'
 
 const PROMPT_NAMESPACES = new Set(['session', 'conversation', 'chat', 'assistant', 'agent', 'turn'])
@@ -26,32 +27,47 @@ export function billingOf(bridge, device) {
 	return billing
 }
 
+/** 冷启动 Relay 激活后若尚未拉回首份权益快照，等待进行中的 sync 收敛。 */
+export async function ensureBillingSynced(bridge, device) {
+	const raw = bridge?.billing
+	if (!raw || !isRelayTransport(device) || !device?.tokenId) return null
+	if (!raw.snapshot?.(device.tokenId) && !raw.isLegacy?.(device.tokenId)) {
+		await raw.waitSync?.(device.tokenId)
+	}
+	return billingOf(bridge, device)
+}
+
 export function assertBusinessAccess(bridge, device) {
 	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device)) return null
-	billing.assertBusiness(device.tokenId)
-	return billing
+	billing.assertBusiness(device.tokenId); return billing
 }
-
-/** 必须在创建 grant、解析上游 URL 或访问端口之前调用。 */
+export async function assertBusinessAccessAsync(bridge, device, { requireCommercial = false } = {}) {
+	const billing = await ensureBillingSynced(bridge, device)
+	if (requireCommercial && isRelayTransport(device) && bridge?.billing && bridge.billing.isLegacy?.(device.tokenId) === true) {
+		throw billingUnavailable('route-unattached')
+	}
+	if (!billing || !isRelayTransport(device)) return null
+	billing.assertBusiness(device.tokenId); return billing
+}
 export function assertLocalWebAccess(bridge, device) {
 	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device)) return null
-	billing.assertLocalWeb(device.tokenId)
-	return billing
+	billing.assertLocalWeb(device.tokenId); return billing
+}
+export async function assertLocalWebAccessAsync(bridge, device) {
+	const billing = await ensureBillingSynced(bridge, device)
+	if (!billing || !isRelayTransport(device)) return null
+	billing.assertLocalWeb(device.tokenId); return billing
 }
 
 class UploadMeter {
 	constructor(billing, pairId, reservation, offset = 0) {
-		this.billing = billing
-		this.pairId = pairId
-		this.reservation = reservation
-		this.operationId = reservation.operationId
-		this.offset = offset
-		this.limit = reservation.limitBytes
-		const connection = billing.connection?.(pairId)
-		this.routeId = connection?.routeId
-		this.connectionGen = connection?.connectionGen
+		const conn = billing.connection?.(pairId)
+		Object.assign(this, {
+			billing, pairId, reservation, operationId: reservation.operationId, offset,
+			limit: reservation.limitBytes, routeId: conn?.routeId, connectionGen: conn?.connectionGen,
+		})
 	}
 
 	/** 手机已送到的累计字节；同一水位重放不会重复扣量，也绝不放行超过 grantedBytes。 */
@@ -106,8 +122,7 @@ export function artifactReadMeter(bridge, device, method, args) {
 			if (billing.isLegacy?.(pairId) === true) return null
 			reservation = await billing.reserve({ pairId, direction: 'down', bytes, kind: 'artifactOriginal' })
 			if (reservation.limitBytes < bytes) {
-				const id = reservation.operationId
-				reservation = null
+				const id = reservation.operationId; reservation = null
 				await billing.release({ pairId, operationId: id }).catch(() => {})
 				throw businessQuotaExhausted(billing.snapshot(pairId))
 			}
@@ -115,25 +130,19 @@ export function artifactReadMeter(bridge, device, method, args) {
 		},
 		async settle(bytes) {
 			if (!reservation) return 0
-			const id = reservation.operationId
-			reservation = null
+			const id = reservation.operationId; reservation = null
 			try { await billing.settle({ pairId, operationId: id, bytes, final: true }) }
-			catch (error) {
-				await billing.release({ pairId, operationId: id }).catch(() => {})
-				throw error
-			}
+			catch (error) { await billing.release({ pairId, operationId: id }).catch(() => {}); throw error }
 			return bytes
 		},
 		async release() {
 			if (!reservation) return
-			const id = reservation.operationId
-			reservation = null
+			const id = reservation.operationId; reservation = null
 			await billing.release({ pairId, operationId: id }).catch(() => {})
 		},
 	}
 }
 
-/** 旧 `session.attachment` 原图入口：先过满额门禁，再按实际回包正文结算。 */
 export function legacyAttachmentMeter(bridge, device) {
 	const billing = assertBusinessAccess(bridge, device)
 	if (!billing) return null
@@ -142,20 +151,13 @@ export function legacyAttachmentMeter(bridge, device) {
 		pairId: device.tokenId, billing,
 		async charge(value) {
 			const bytes = contentBytes(value)
-			if (bytes > 0) await billing.charge({
-				pairId: device.tokenId, direction: 'down', bytes, kind: 'artifactOriginal',
-			})
+			if (bytes > 0) await billing.charge({ pairId: device.tokenId, direction: 'down', bytes, kind: 'artifactOriginal' })
 			return bytes
 		},
 	}
 }
 
-export function contentBytes(value) {
-	const data = value?.data
-	if (Buffer.isBuffer(data)) return data.length
-	if (typeof data === 'string') return Buffer.from(data, 'base64').length
-	return 0
-}
+export const contentBytes = value => (Buffer.isBuffer(value?.data) ? value.data.length : typeof value?.data === 'string' ? Buffer.from(value.data, 'base64').length : 0)
 
 /** wire v1 的正文就是压缩后的字节；旧 JSON 分支按 base64 文本的线上长度计。 */
 export function encodedBodyBytes(wire, bytes) {
@@ -172,6 +174,214 @@ export async function chargeLocalWeb(bridge, device, direction, bytes) {
 	const billing = billingOf(bridge, device)
 	if (!billing || !isRelayTransport(device) || !Number.isSafeInteger(bytes) || bytes <= 0) return null
 	return billing.charge({ pairId: device.tokenId, direction, bytes, kind: 'localWeb' })
+}
+
+const TERMINAL_RELAY_BATCH_BYTES = 16 * 1024
+const TERMINAL_RELAY_FLUSH_MS = 2500
+const TERMINAL_RELAY_MAX_RETRY_BYTES = 4 * 1024 * 1024
+const MAX_RELAY_OUTPUT_QUEUE = 64
+
+function terminalBucketKey(billing, pairId, direction) {
+	const conn = billing.connection?.(pairId)
+	const routeId = conn?.routeId ?? 'none'
+	const gen = conn?.connectionGen ?? 0
+	return { key: `${pairId}:${routeId}:${gen}:${direction}`, routeId, connectionGen: gen }
+}
+
+function getOrCreateTerminalBucket(bridge, billing, pairId, direction) {
+	const store = bridge._terminalRelayMeters ??= new Map()
+	const { key, routeId, connectionGen } = terminalBucketKey(billing, pairId, direction)
+	let bucket = store.get(key)
+	if (!bucket) {
+		bucket = { billing, pairId, routeId, connectionGen, direction, bytes: 0, inflightBytes: 0, pendingBatches: [], timer: null, inflight: null, exhausted: false }
+		store.set(key, bucket)
+	}
+	return { store, key, bucket }
+}
+
+function strictPool(bridge, pairId) {
+	const map = bridge._strictRelayInflight ??= new Map()
+	let entry = map.get(pairId)
+	if (!entry) { entry = { bytes: 0, tasks: new Set() }; map.set(pairId, entry) }
+	return entry
+}
+
+function outstandingBytesForPair(bridge, pairId) {
+	let total = bridge?._strictRelayInflight?.get(pairId)?.bytes ?? 0
+	for (const b of bridge?._terminalRelayMeters?.values() ?? []) {
+		if (b.pairId !== pairId) continue
+		total += b.bytes + b.inflightBytes
+		for (const batch of b.pendingBatches) total += batch.bytes
+	}
+	return total
+}
+
+function scheduleTerminalRetry(bridge, store, key, bucket) {
+	if (bucket.timer || bridge?.stopping || bucket.draining || (bucket.bytes <= 0 && bucket.pendingBatches.length === 0)) return
+	bucket.timer = setTimeout(() => { void flushTerminalBucket(bridge, store, key, bucket) }, TERMINAL_RELAY_FLUSH_MS)
+	bucket.timer.unref?.()
+}
+
+function freezeNewBatch(bucket) {
+	if (bucket.bytes <= 0) return
+	bucket.pendingBatches.push({ opId: randomBytes(16).toString('hex'), bytes: bucket.bytes, routeId: bucket.routeId, connectionGen: bucket.connectionGen })
+	bucket.bytes = 0
+}
+
+function flushTerminalBucket(bridge, store, key, bucket) {
+	if (bucket.timer) { clearTimeout(bucket.timer); bucket.timer = null }
+	freezeNewBatch(bucket)
+	if (bucket.inflight) return bucket.inflight
+	const batch = bucket.pendingBatches[0]
+	if (!batch) {
+		if (!bucket.exhausted && bucket.inflightBytes <= 0) store.delete(key)
+		return Promise.resolve()
+	}
+	const conn = bucket.billing.connection?.(bucket.pairId)
+	// 路由或连接代际已切换时，绝不把旧连接的延迟批次记账到新路由。
+	if (conn && (conn.routeId !== batch.routeId || conn.connectionGen !== batch.connectionGen)) {
+		bucket.pendingBatches.shift()
+		if (bucket.pendingBatches.length > 0 || bucket.bytes > 0) return flushTerminalBucket(bridge, store, key, bucket)
+		if (bucket.inflightBytes <= 0 && !bucket.exhausted) store.delete(key)
+		return Promise.resolve()
+	}
+	bucket.pendingBatches.shift()
+	bucket.inflightBytes += batch.bytes
+	const task = bucket.billing.charge({
+		pairId: bucket.pairId, direction: bucket.direction, bytes: batch.bytes, kind: 'remoteTerminal', operationId: batch.opId,
+	}).then(() => {
+		bucket.exhausted = false
+	}).catch(error => {
+		if (error?.code === BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED) { bucket.exhausted = true; return }
+		if (error?.code === BILLING_CODES.STALE) return
+		// 瞬时错误原样保留不可变批次（opId + bytes 绝不与新到达字节合并），并排程退避补报。
+		const queued = bucket.pendingBatches.reduce((sum, item) => sum + item.bytes, 0)
+		if (queued + batch.bytes <= TERMINAL_RELAY_MAX_RETRY_BYTES) bucket.pendingBatches.unshift(batch)
+		scheduleTerminalRetry(bridge, store, key, bucket)
+	}).finally(() => {
+		bucket.inflightBytes = Math.max(0, bucket.inflightBytes - batch.bytes)
+		if (bucket.inflight === task) bucket.inflight = null
+		if (!bucket.draining && !bridge?.stopping && (bucket.bytes > 0 || (bucket.pendingBatches.length > 0 && !bucket.timer))) {
+			void flushTerminalBucket(bridge, store, key, bucket)
+			return
+		}
+		if (bucket.bytes <= 0 && bucket.pendingBatches.length === 0 && bucket.inflightBytes <= 0 && !bucket.timer && !bucket.exhausted) {
+			store.delete(key)
+		}
+	})
+	bucket.inflight = task
+	return task
+}
+
+/** 批量终端门禁与计量（按 pairId 全代际/双向共享配额，不可变批次重试）。 */
+export function chargeTerminalRelay(bridge, device, direction, bytes) {
+	const billing = billingOf(bridge, device)
+	if (!billing || !isRelayTransport(device) || !Number.isSafeInteger(bytes) || bytes <= 0) return true
+	const pairId = device.tokenId
+	try { billing.assertBusiness(pairId); billing.assertQuota(pairId, bytes) } catch { return false }
+	const { store, key, bucket } = getOrCreateTerminalBucket(bridge, billing, pairId, direction)
+	const usage = billing.usage?.(pairId)
+	const outstanding = outstandingBytesForPair(bridge, pairId)
+	if (bucket.exhausted) {
+		if (usage && (usage.limitBytes === null || usage.effectiveUsedBytes + outstanding + bytes <= usage.limitBytes)) bucket.exhausted = false
+		else return false
+	}
+	if (usage && usage.limitBytes !== null && usage.effectiveUsedBytes + outstanding + bytes > usage.limitBytes) {
+		bucket.exhausted = true
+		void flushTerminalBucket(bridge, store, key, bucket)
+		return false
+	}
+	bucket.bytes += bytes
+	if (bucket.bytes >= TERMINAL_RELAY_BATCH_BYTES) void flushTerminalBucket(bridge, store, key, bucket)
+	else scheduleTerminalRetry(bridge, store, key, bucket)
+	return true
+}
+
+/** 严格先预约结算后放行计费（供终端 RPC、实时 PTY Relay 输出与头像传输共享统一配额池）。 */
+export async function chargeTerminalRelayStrict(bridge, device, direction, bytes, { kind = 'remoteTerminal', isCancelled = null, requireCommercial = false } = {}) {
+	const billing = await ensureBillingSynced(bridge, device)
+	if (isCancelled?.() || !isRelayTransport(device)) return null
+	if (requireCommercial && bridge?.billing && bridge.billing.isLegacy?.(device.tokenId) === true) {
+		throw billingUnavailable('route-unattached')
+	}
+	if (!billing || !Number.isSafeInteger(bytes) || bytes <= 0) return null
+	const pairId = device.tokenId
+	billing.assertBusiness(pairId)
+	billing.assertQuota(pairId, bytes)
+	const usage = billing.usage?.(pairId)
+	const outstanding = outstandingBytesForPair(bridge, pairId)
+	if (usage && usage.limitBytes !== null && usage.effectiveUsedBytes + outstanding + bytes > usage.limitBytes) {
+		throw businessQuotaExhausted(billing.snapshot?.(pairId), usage.effectiveUsedBytes + outstanding)
+	}
+	const pool = strictPool(bridge, pairId)
+	pool.bytes += bytes
+	const task = Promise.resolve().then(() => {
+		if (isCancelled?.()) return null
+		return billing.charge({ pairId, direction, bytes, kind })
+	})
+	pool.tasks.add(task)
+	try {
+		return await task
+	} finally {
+		pool.bytes = Math.max(0, pool.bytes - bytes)
+		pool.tasks.delete(task)
+		if (pool.bytes <= 0 && pool.tasks.size === 0) bridge._strictRelayInflight?.delete(pairId)
+	}
+}
+
+/** 实时 PTY 输出走 Relay 时按设备串行先扣后发，绝不在未获配额前乐观发送。 */
+export function deliverTerminalOutputOverRelay(bridge, device, payload, bytes) {
+	const pending = (device._terminalRelayOutCount ?? 0) + 1
+	if (pending > MAX_RELAY_OUTPUT_QUEUE) return
+	device._terminalRelayOutCount = pending
+	const startConn = bridge.billing?.connection?.(device.tokenId) ?? null
+	const isAlive = () => {
+		if (bridge.stopping || device.disposed || !device.active) return false
+		if (!startConn) return true
+		const cur = bridge.billing?.connection?.(device.tokenId) ?? null
+		return Boolean(cur && cur.routeId === startConn.routeId && cur.connectionGen === startConn.connectionGen)
+	}
+	const prev = device._terminalRelayOutChain ?? Promise.resolve()
+	const next = prev.catch(() => {}).then(async () => {
+		if (!isAlive()) return
+		if (bytes > 0) await chargeTerminalRelayStrict(bridge, device, 'down', bytes, { kind: 'remoteTerminal', requireCommercial: true, isCancelled: () => !isAlive() })
+		else await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
+		if (!isAlive()) return
+		bridge.send(device, { event: 'narwal/remoteTerminalOutput', payload })
+	}).catch(() => { /* quota exhausted, unattached route, or stale connection drops live frame */ }).finally(() => {
+		device._terminalRelayOutCount = Math.max(0, (device._terminalRelayOutCount ?? 1) - 1)
+	})
+	device._terminalRelayOutChain = next
+}
+
+export async function flushTerminalRelayMeters(bridge, pairId = null) {
+	const store = bridge?._terminalRelayMeters
+	for (const [, bucket] of [...(store?.entries() ?? [])]) {
+		if (pairId !== null && bucket.pairId !== pairId) continue
+		bucket.draining = true
+		if (bucket.timer) { clearTimeout(bucket.timer); bucket.timer = null }
+	}
+	for (let pass = 0; pass < 8; pass += 1) {
+		const tasks = []
+		for (const [key, bucket] of [...(store?.entries() ?? [])]) {
+			if (pairId !== null && bucket.pairId !== pairId) continue
+			if (bucket.timer) { clearTimeout(bucket.timer); bucket.timer = null }
+			if (bucket.inflight) tasks.push(bucket.inflight)
+			else if (pass === 0 && (bucket.bytes > 0 || bucket.pendingBatches.length > 0)) tasks.push(flushTerminalBucket(bridge, store, key, bucket))
+			else if (bucket.inflightBytes <= 0) store.delete(key)
+		}
+		for (const [id, entry] of [...(bridge?._strictRelayInflight?.entries() ?? [])]) {
+			if (pairId !== null && id !== pairId) continue
+			for (const task of entry.tasks) tasks.push(task)
+		}
+		if (tasks.length === 0) break
+		await Promise.allSettled(tasks)
+	}
+}
+
+/** Maid 头像在 Relay 通道下的商业流量计量（与终端共享在途配额池，直连完全免费）。 */
+export async function chargeMaidAvatarRelay(bridge, device, direction, bytes, opts = {}) {
+	return chargeTerminalRelayStrict(bridge, device, direction, bytes, { ...opts, kind: 'maidAvatar' })
 }
 
 /**

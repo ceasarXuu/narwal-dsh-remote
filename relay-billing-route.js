@@ -4,7 +4,7 @@
 // Relay `POST /v3/billing/routes/attach`，把全新 Free 路由（或既有路由的幂等重挂）
 // 归属到 `(user, hostId)`，保存 `routeId` + `desktopToken`，再把手机需要的
 // `{ routeId, mobileToken, relayUrl, entitlement }` 原路返回。
-import { strictRelayOrigin } from './relay-origin.js'
+import { configuredRelayUrl, DEFAULT_RELAY_URL, strictRelayOrigin } from './relay-origin.js'
 import { emptyAccessState } from './relay-access-schema.js'
 import { selectedRoute } from './relay-access-session.js'
 import { translateBillingError } from './relay-billing-http.js'
@@ -18,6 +18,25 @@ const TOKEN = /^[0-9a-f]{64}$/
 const ROUTE = /^[0-9a-f]{32}$/
 const HOST = /^(?=.{1,128}$)(?:desktop:)?[A-Za-z0-9._~-]+$/
 const DAY = 86_400_000
+const APPROVED_RELAY_SUFFIXES = ['.astropath.work', '.xuyutech.com']
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
+
+function isApprovedRelayOrigin(relay, origin) {
+	const configured = configuredRelayUrl(relay?.bridge)
+	if (origin === configured || origin === DEFAULT_RELAY_URL) return true
+	let parsed
+	try { parsed = new URL(origin) } catch { return false }
+	if (parsed.protocol === 'https:') {
+		const host = parsed.hostname.toLowerCase()
+		if (host === 'astropath.work' || host === 'xuyutech.com') return true
+		if (APPROVED_RELAY_SUFFIXES.some(suffix => host.endsWith(suffix))) return true
+	}
+	const allowLoopback = relay?.http?.originOptions?.allowLoopbackPlaintext !== false
+	if (allowLoopback && parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+		return true
+	}
+	return false
+}
 
 function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, desktopToken, mobileToken, entitlement, now }) {
 	const existing = state.accessRoutes?.[routeId]
@@ -26,6 +45,7 @@ function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, 
 	const account = state.accountsByOrigin?.[origin]
 	return {
 		account: {
+			...(account ?? {}),
 			ownerId, relayDesktopId, desktopToken,
 			accountEpoch: account?.accountEpoch ?? 1, desktopEpoch: account?.desktopEpoch ?? 1,
 			verificationState: 'verified',
@@ -42,24 +62,53 @@ function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, 
 	}
 }
 
-/** 锁内把新路由归属到设备；不依赖旧邀请账户或旧邀请额度。 */
+/** 锁内把新路由归属到设备；不依赖旧邀请账户或旧邀请额度，同时保留既有策略并锁内复查 origin/配对。 */
 async function persistRoute(relay, pairId, material) {
 	const desktopId = relay.bridge?.store?.getDesktopId?.() ?? material.relayDesktopId
 	const relayDesktopId = typeof desktopId === 'string' && HOST.test(desktopId) ? desktopId : material.relayDesktopId
 	const { record } = selectedRoute(relay.access.verify() ?? emptyAccessState(), pairId)
 	const now = Date.now()
 	await relay.access.update(() => relay.access.load(), current => {
+		if (current.targetOrigin !== null && current.targetOrigin !== material.origin) {
+			throw billingUnavailable('route-origin-mismatch')
+		}
+		const pairing = relay.pairings?.paired?.(pairId)
+		if (relay.pairings && !pairing) throw billingUnavailable('pairing-removed')
+		if (material.expectedPhoneKey && pairing?.phoneKey && pairing.phoneKey !== material.expectedPhoneKey) {
+			throw billingUnavailable('pairing-changed')
+		}
+		const currentDevice = current.devices?.[pairId]
+		if (currentDevice?.authorityState === 'revoked') throw billingUnavailable('device-revoked')
+		if (material.hadDevice !== undefined && Boolean(currentDevice) !== material.hadDevice) {
+			throw billingUnavailable('device-state-changed')
+		}
+		if (material.expectedRevision !== null && currentDevice && currentDevice.revision !== material.expectedRevision) {
+			throw billingUnavailable('device-revision-changed')
+		}
 		const existing = current.accountsByOrigin?.[material.origin]
+		if (material.hadAccount === false && existing) {
+			throw billingUnavailable('account-created-concurrently')
+		}
 		if (existing && material.ownerId && existing.ownerId !== material.ownerId) {
 			throw billingUnavailable('route-owner-mismatch')
+		}
+		if (existing && material.expectedAccountEpoch !== null && existing.accountEpoch !== material.expectedAccountEpoch) {
+			throw billingUnavailable('account-rotated')
+		}
+		if (existing && material.expectedDesktopEpoch !== null && existing.desktopEpoch !== material.expectedDesktopEpoch) {
+			throw billingUnavailable('desktop-rotated')
 		}
 		const built = routeRecord(current, pairId, {
 			...material, relayDesktopId, desktopToken: material.desktopToken,
 			mobileToken: material.mobileToken ?? record?.phoneToken, now,
 		})
 		const devices = { ...current.devices }
-		const device = devices[pairId] ?? {
-			allowRelay: current.policy.defaultAllowRelay === true, authorityState: 'unconfigured', revision: 1,
+		const defaultAllow = current.policy ? current.policy.defaultAllowRelay === true : true
+		const device = currentDevice ?? {
+			...(pairing?.phoneKey ? { phoneKey: pairing.phoneKey } : {}),
+			allowRelay: defaultAllow,
+			authorityState: 'unconfigured',
+			revision: 1,
 		}
 		devices[pairId] = {
 			...device,
@@ -68,7 +117,8 @@ async function persistRoute(relay, pairId, material) {
 		return {
 			state: {
 				...current,
-				targetOrigin: material.origin,
+				policy: current.policy ?? { enabled: true, defaultAllowRelay: true },
+				targetOrigin: current.targetOrigin ?? material.origin,
 				accountsByOrigin: { ...current.accountsByOrigin, [material.origin]: built.account },
 				accessRoutes: { ...current.accessRoutes, [material.routeId]: built.route },
 				devices,
@@ -92,22 +142,37 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 	if (!origin) throw billingUpdateRequired('relay-url')
 	let state
 	try { state = relay.access.verify() } catch { throw billingUnavailable('route-access-unreadable') }
+	// 必须在任何带 desktopToken 的出网请求前完成 origin 校验，防止配对客户端把现有桌面凭据导向陌生域名。
+	if (state?.targetOrigin && state.targetOrigin !== origin) {
+		throw billingUnavailable('route-origin-mismatch')
+	}
+	if (!isApprovedRelayOrigin(relay, origin)) {
+		throw billingUnavailable('route-origin-unapproved')
+	}
 	// 全新安装从未发布过 access 时 verify() 返回 null：首次 Free 路由仍必须能登记。
-	const { route, account } = selectedRoute(state ?? emptyAccessState(), pairId)
+	const { route } = selectedRoute(state ?? emptyAccessState(), pairId)
+	if (route && route.origin !== origin) {
+		throw billingUnavailable('route-origin-mismatch')
+	}
+	// 只使用同源账户的桌面凭据，绝不把其它 origin 的 desktopToken 发送给本次请求的 origin。
+	const originAccount = state?.accountsByOrigin?.[origin] ?? null
+	const hadAccount = Boolean(originAccount)
+	const expectedPhoneKey = relay.pairings?.paired?.(pairId)?.phoneKey ?? null
+	const hadDevice = Boolean(state?.devices?.[pairId])
 	const connection = relay.billing?.connection(pairId)
 	let attached
 	try {
 		attached = await relay.http.billingAttach({
 			origin, claimToken: args.claimToken, hostId,
 			...(route ? { routeId: route.routeId } : {}),
-			...(account?.desktopToken ? { desktopToken: account.desktopToken } : {}),
+			...(originAccount?.desktopToken ? { desktopToken: originAccount.desktopToken } : {}),
 		})
 	} catch (error) {
 		throw translateBillingError(error, null)
 	}
 	const routeId = attached?.routeId ?? route?.routeId
 	if (!ROUTE.test(routeId ?? '')) throw billingUpdateRequired('route-id')
-	const desktopToken = attached?.desktopToken ?? account?.desktopToken
+	const desktopToken = attached?.desktopToken ?? originAccount?.desktopToken
 	if (!TOKEN.test(desktopToken ?? '')) throw billingUpdateRequired('desktop-token')
 	const mobileToken = attached?.mobileToken ?? route?.phoneToken
 	if (!TOKEN.test(mobileToken ?? '')) throw billingUpdateRequired('mobile-token')
@@ -119,6 +184,12 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 	const ownerId = typeof attached?.userId === 'string' && attached.userId ? attached.userId : entitlement.userId
 	await persistRoute(relay, pairId, {
 		origin, routeId, ownerId, desktopToken, mobileToken, entitlement,
+		expectedRevision: state?.devices?.[pairId]?.revision ?? null,
+		expectedAccountEpoch: originAccount?.accountEpoch ?? null,
+		expectedDesktopEpoch: originAccount?.desktopEpoch ?? null,
+		expectedPhoneKey,
+		hadAccount,
+		hadDevice,
 		relayDesktopId: attached?.relayDesktopId ?? relay.bridge?.store?.getDesktopId?.() ?? 'desktop',
 	})
 	const generation = connection?.connectionGen ?? 1

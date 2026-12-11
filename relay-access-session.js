@@ -9,6 +9,7 @@
 // - `revoked`/`unconfigured` 没有拨号材料；
 // - reachability 是独立观测，额度耗尽/限速/断网不推进授权 revision。
 import { refreshCapability } from './refresh-read.js'
+import { routeForDevice } from './relay-access-operations.js'
 
 export const RELAY_ACCESS_CAPABILITY = 'relayAccessV1'
 export const RELAY_BILLING_CAPABILITY = 'relayBillingV1'
@@ -116,4 +117,57 @@ export function relayAccessActivation(access, pairId, options = {}) {
 export function reachabilitySnapshot(state, now = Date.now(), reason) {
 	const allowed = ['provisioning', 'waiting', 'reachable', 'unavailable', 'role_in_use', 'rate_limited', 'quota_exhausted', 'expired']
 	return { state: allowed.includes(state) ? state : 'unavailable', sampledAt: now, ...(reason ? { reason } : {}) }
+}
+
+/** 仅补建尚未登记的配对设备条目，保留已保存的总开关和单设备开关。 */
+export function seedMissingDevicesState(current, missingDevices) {
+	const devices = { ...current.devices }
+	const allowDefault = current.policy.defaultAllowRelay === true
+	for (const record of missingDevices) {
+		if (devices[record.id]) continue
+		devices[record.id] = {
+			phoneKey: record.phoneKey,
+			allowRelay: allowDefault,
+			authorityState: 'unconfigured',
+			revision: 1,
+			selectedRoute: 'none',
+		}
+	}
+	return { ...current, devices }
+}
+
+/** 总开关切换：仅在有效授权投影发生变化时推进设备 revision。 */
+export function applyPolicyEnabledState(current, enabled, now) {
+	const value = enabled === true
+	const nextPolicy = { ...current.policy, enabled: value }
+	const devices = { ...current.devices }
+	if (current.policy.enabled !== value) {
+		const afterState = { ...current, policy: nextPolicy }
+		for (const [pairId, device] of Object.entries(devices)) {
+			const before = readRelayAuthority(current, pairId, { now })?.authority
+			const after = readRelayAuthority(afterState, pairId, { now })?.authority
+			if (JSON.stringify(before ?? null) !== JSON.stringify(after ?? null)) {
+				devices[pairId] = { ...device, revision: (device.revision ?? 1) + 1 }
+			}
+		}
+	}
+	return { ...current, policy: nextPolicy, devices }
+}
+
+/** 商业 Free 路由在未确认付费权益（canRelay !== true）前保持 paused，避免启动反复撞 403。 */
+export function isBillingPausedBlocked(bridge, pairId, route) {
+	if (route?.remoteState !== 'paused') return false
+	const billing = bridge?.billing
+	if (!billing || typeof billing.snapshot !== 'function' || billing.isLegacy?.(pairId) === true) return false
+	return billing.snapshot(pairId)?.canRelay !== true
+}
+
+/** 判断设备在当前总开关、设备开关和路线有效期内是否应保持拨号。 */
+export function isEffectiveRelayRoute(state, pairId, now) {
+	const device = state.devices?.[pairId]
+	if (!device?.allowRelay || state.policy.enabled !== true) return false
+	const route = routeForDevice(state, pairId)
+	if (route) return route.remoteState === 'active' && route.expiresAt > now
+	const selected = device.selectedRoute
+	return selected?.kind === 'legacy' && Number.isSafeInteger(device.legacy?.expiresAt) && device.legacy.expiresAt > now
 }

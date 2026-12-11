@@ -120,6 +120,7 @@ export class RelayV2 {
 		this.generation = 0
 		this.creating = 0
 		this.closed = false
+		this.revoking = new Set()
 	}
 
 	/**
@@ -377,6 +378,17 @@ export class RelayV2 {
 				const latest = this.pairings.paired(id)
 				const candidateKey = noise.remotePublicKey(session)
 				if (!latest || latest.phoneKey !== record.phoneKey || candidateKey !== record.phoneKey) throw new Error('Pairing changed during activation')
+				// 本地正在撤销或已冻结撤销的配对立即禁止激活（覆盖排队入锁前的窗口，含直连重连）。
+				if (this.revoking.has(id)) throw new Error('Pairing is revoked')
+				try {
+					const accessState = this.access?.verify?.()
+					if (accessState?.devices?.[id]?.authorityState === 'revoked'
+						|| (accessState?.revocations ?? []).some(entry => entry.pairId === id)) {
+						throw new Error('Pairing is revoked')
+					}
+				} catch (error) {
+					if (error?.message === 'Pairing is revoked') throw error
+				}
 				const relayAccess = echoedRelayAccess(activation) ? this.authorization(id, candidateKey) : null
 				if (transport === 'relay') this.billing?.beginConnection(id, { connectionGen: offered })
 				const relayBilling = transport === 'relay' && echoedRelayBilling(activation) ? this.billing?.activation(id) : null
@@ -469,15 +481,26 @@ export class RelayV2 {
 	}
 
 	async revoke(id) {
-		// 撤销持久化失败或冻结必须阻断后续删除副作用；绝不吞错继续删本地记录。
-		await this.controller?.revokePairing(id)
-		this.bridge.push?.revoke(id)
-		this.pairings.revoke(id)
-		this.bridge.attachmentUploads.revoke(id)
-		this.bridge.push?.flushRevocations()
+		// 入口立即进入内存撤销闸门并持续到配对删除完毕，消除入队前直连重连窗口。
+		this.revoking.add(id)
 		this.stopDialer(id)
 		this.active.get(id)?.terminate()
-		this.highest.delete(id)
+		try {
+			// 撤销持久化失败、冻结或控制器已停止必须阻断后续删除副作用；绝不吞错继续删本地记录。
+			if (this.controller) {
+				const status = await this.controller.revokePairing(id)
+				if (status === undefined) throw new Error('Relay controller stopped before revocation could be persisted')
+			}
+			this.bridge.push?.revoke(id)
+			this.pairings.revoke(id)
+			this.bridge.attachmentUploads.revoke(id)
+			this.bridge.push?.flushRevocations()
+			this.stopDialer(id)
+			this.active.get(id)?.terminate()
+			this.highest.delete(id)
+		} finally {
+			this.revoking.delete(id)
+		}
 	}
 
 	/** 本次激活的 P0 授权投影；迁移未收敛/access 不可读时不下发。 */
@@ -490,11 +513,13 @@ export class RelayV2 {
 		} catch { return null }
 	}
 
-	stop() {
+	async stop() {
 		this.closed = true
-		this.billing?.close?.()
+		const controllerStop = this.controller?.stop?.()
 		this.dialer.stopAll()
 		for (const socket of this.candidates) socket.terminate()
 		for (const socket of this.active.values()) socket.terminate()
+		try { await controllerStop } catch { /* shutdown best effort */ }
+		this.billing?.close?.()
 	}
 }

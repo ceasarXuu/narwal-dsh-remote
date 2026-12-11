@@ -1,42 +1,33 @@
 // 桌面中继设置与 v3 路由控制器（#9 D2-B）：串行变更、先持久化意图再出网。
 import { randomBytes } from 'node:crypto'
 
-import { RelayHttpError } from './relay-access-http.js'
 import {
 	ROUTE_KINDS, RelayAccessError, canonicalOrigin, digestOf, emptyAccessState, isPairId, isToken,
 } from './relay-access-schema.js'
 import { routeForDevice } from './relay-access-operations.js'
-import { reachabilitySnapshot, readRelayAuthority, selectedRoute } from './relay-access-session.js'
+import {
+	applyPolicyEnabledState, isBillingPausedBlocked, isEffectiveRelayRoute, reachabilitySnapshot,
+	seedMissingDevicesState, selectedRoute,
+} from './relay-access-session.js'
 import { buildStatus, knownOperationIds, quotaFromStatus } from './relay-access-status.js'
-import { RelayAccessTransactions } from './relay-access-transactions.js'
-import { persistRevocations, reconcileRevocation, revocationTargets } from './relay-access-revocations.js'
+import { RelayAccessTransactions, findReusableRouteStatePending } from './relay-access-transactions.js'
+import { executeRevokePairing, reconcileRevocation } from './relay-access-revocations.js'
 
 const token = () => randomBytes(32).toString('hex')
 const operationId = () => randomBytes(16).toString('hex')
 
 export class RelayAccessController {
-	constructor({ store, http, pairings, dialer, defaultOrigin, bridge, now = Date.now, terminate, converged = () => true }) {
-		this.store = store
-		this.http = http
-		this.pairings = pairings
-		this.dialer = dialer
-		this.defaultOrigin = defaultOrigin
-		this.bridge = bridge
-		this.now = now
-		this.terminate = terminate
-		this.isConverged = converged
-		this.tx = new RelayAccessTransactions({ store, http, now, id: operationId })
-		this.store.guard = () => this.#assertConverged()
-		this.quota = null
-		this.reachability = new Map()
-		this.chain = Promise.resolve()
+	constructor({ store, http, pairings, dialer, defaultOrigin, bridge, now = Date.now, terminate, converged = () => true, reconcileDelayMs = 30_000 }) {
+		Object.assign(this, {
+			store, http, pairings, dialer, defaultOrigin, bridge, now, terminate, isConverged: converged,
+			tx: new RelayAccessTransactions({ store, http, now, id: operationId }),
+			quota: null, reachability: new Map(), chain: Promise.resolve(),
+			reconcileDelayMs, reconcileBackoffMs: reconcileDelayMs, reconcileTimer: null, stopped: false,
+		})
+		this.store.guard = () => { if (this.stopped) throw new RelayAccessError('ACCESS_STOPPED', 'relay access controller is stopped'); this.#assertConverged() }
 	}
-
-	#run(task) {
-		const next = this.chain.then(task, task)
-		this.chain = next.catch(() => {})
-		return next
-	}
+	stop() { this.stopped = true; if (this.reconcileTimer) { clearTimeout(this.reconcileTimer); this.reconcileTimer = null } return this.chain }
+	#run(task) { const exec = () => (this.stopped ? undefined : task()); const next = this.chain.then(exec, exec); this.chain = next.catch(() => {}); return next }
 
 	#log(message, ...args) { try { this.bridge?.log?.warn?.(message, ...args) } catch { /* logger optional */ } }
 	#converged() { try { return this.isConverged() === true } catch { return false } }
@@ -53,15 +44,33 @@ export class RelayAccessController {
 		}
 	}
 
-	/** 启动入口：先把 D1 旧形一次性迁到 P0 路由实体形状，再恢复策略。 */
+	/** 启动入口：先把 D1 旧形一次性迁到 P0 路由实体形状，再默认启用桌面中继协作并恢复路由。 */
 	async boot() {
 		return this.#run(async () => {
 			await this.store.migrate()
-			if (!this.#converged() || this.#state().policy.enabled !== true) return this.status()
+			if (!this.#converged()) return this.status()
+			const pairedRecords = (this.pairings()?.list?.() ?? []).filter(record => record.phoneKey)
+			const missingDevices = pairedRecords.filter(record => !this.#state().devices[record.id])
+			if (missingDevices.length > 0) {
+				try {
+					await this.store.update(() => this.store.load(), current => ({ state: seedMissingDevicesState(current, missingDevices) }))
+				} catch (error) {
+					if (error?.code === 'ACCESS_READONLY') throw error
+					this.#log('relay auto-enable failed: %s', error?.message)
+				}
+			}
+			if (this.stopped) return this.status()
+			try { await this.#reconcilePendingRouteStates() } catch (error) {
+				if (error?.code === 'ACCESS_READONLY') throw error
+				this.#log('relay pending route-state reconcile failed: %s', error?.message)
+			}
+			if (this.stopped) return this.status()
 			for (const [pairId, device] of Object.entries(this.#state().devices)) {
+				if (this.stopped) break
 				if (!device.phoneKey || device.allowRelay !== true) continue
 				try { await this.#ensureRoute(pairId) } catch (error) { if (error?.code === 'ACCESS_READONLY') throw error; this.#log('relay route restore failed for %s: %s', pairId, error?.message) }
 			}
+			if (!this.stopped && this.tx.hasPendingRouteStates(this.#state())) this.#scheduleRouteStateReconcile()
 			return this.status()
 		})
 	}
@@ -102,20 +111,9 @@ export class RelayAccessController {
 	async setEnabled(enabled) {
 		return this.#run(async () => {
 			const value = enabled === true
-			const state = await this.store.update(() => this.store.load(), current => {
-				const nextPolicy = { ...current.policy, enabled: value }
-				const devices = { ...current.devices }
-				if (current.policy.enabled !== value) {
-					// 实际授权投影前后对比：覆盖 v3 paused + 旧 v2 granted 的切换。
-					const afterState = { ...current, policy: nextPolicy }, at = this.now()
-					for (const [pairId, device] of Object.entries(devices)) {
-						const before = readRelayAuthority(current, pairId, { now: at })?.authority
-						const after = readRelayAuthority(afterState, pairId, { now: at })?.authority
-						if (JSON.stringify(before ?? null) !== JSON.stringify(after ?? null)) devices[pairId] = { ...device, revision: (device.revision ?? 1) + 1 }
-					}
-				}
-				return { state: { ...current, policy: nextPolicy, devices } }
-			})
+			const state = await this.store.update(() => this.store.load(), current => ({
+				state: applyPolicyEnabledState(current, value, this.now()),
+			}))
 			if (!value) {
 				for (const pairId of Object.keys(state.devices)) this.#dialer()?.stop(pairId)
 				for (const pairId of Object.keys(state.devices)) await this.#pauseRoute(pairId).catch(error => { if (error?.code === 'ACCESS_READONLY') throw error; this.#log('relay pause failed: %s', error?.message) })
@@ -219,17 +217,7 @@ export class RelayAccessController {
 			if (revocation) { await this.#reconcileRevocation(revocation, { cleanupPair: true }); return this.status() }
 			const operation = state.pendingOps.find(op => op.operationId === operationIdValue)
 			if (!operation) throw new RelayAccessError('ACCESS_OPERATION_UNKNOWN', 'pending operation not found')
-			let receipt
-			try { receipt = await this.tx.recoverPending(operation) } catch (error) {
-				const tombstone = operation.kind === 'route-state' && operation.state === 'revoked'
-					&& error instanceof RelayHttpError && error.status === 401
-				if (!tombstone) throw error
-				const account = this.#state().accountsByOrigin[operation.opOrigin]
-				if (!account?.desktopToken) throw new RelayAccessError('ACCESS_ACCOUNT_UNKNOWN', 'no desktop credential for revocation')
-				receipt = await this.http.setRouteState({ origin: operation.opOrigin, desktopToken: account.desktopToken,
-					routeId: operation.routeId, operationId: operation.operationId,
-					expectedRouteEpoch: operation.expectedRouteEpoch, state: 'revoked' })
-			}
+			const receipt = await this.tx.recoverExplicit(operation)
 			await this.#applyRecovered(operation, receipt)
 			return this.status()
 		})
@@ -240,54 +228,47 @@ export class RelayAccessController {
 		return this.#run(async () => {
 			this.#assertConverged()
 			if (!isPairId(pairId)) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'pairing id is invalid')
-			let snapshot
-			await this.store.update(() => this.store.load(), current => {
-				const targets = revocationTargets(current, pairId), next = persistRevocations(current, targets, { now: this.now(), newId: operationId })
-				snapshot = { targets, records: (next.revocations ?? []).filter(record => record.pairId === pairId || targets.some(target => target.routeId === record.routeId && target.origin === record.origin)) }
-				const device = current.devices[pairId]
-				return { state: device ? { ...next, devices: { ...next.devices, [pairId]: { ...device, allowRelay: false, authorityState: 'revoked' } } } : next }
-			})
-			this.#dialer()?.stop(pairId); try { this.terminate?.(pairId) } catch { /* best effort */ }
-			const confirmed = new Set()
-			for (const target of snapshot.targets) {
-				const record = this.#state().revocations.find(item => item.origin === target.origin && item.routeId === target.routeId)
-				if (!record) continue
-				try { await this.#reconcileRevocation(record, { keepRevocation: true }); confirmed.add(record.operationId) } catch (error) {
-					if (error?.code === 'ACCESS_READONLY' || error?.code === 'ACCESS_ORIGIN_MISMATCH') throw error
-				}
-			}
-			await this.store.update(() => this.store.load(), current => {
-				this.#assertConverged()
-				const item = current.devices[pairId], routes = { ...current.accessRoutes }
-				for (const target of snapshot.targets) {
-					const route = routes[target.routeId]; if (!route) continue
-					if (route.origin !== target.origin) throw new RelayAccessError('ACCESS_ORIGIN_MISMATCH', 'route origin does not match the frozen revocation target')
-					if (route.pairId === pairId || item?.selectedRoute?.routeId === target.routeId) delete routes[target.routeId]
-				}
-				if (item?.selectedRoute?.kind === 'access') {
-					const route = routes[item.selectedRoute.routeId], target = snapshot.targets.find(value => value.routeId === item.selectedRoute.routeId)
-					if (route && (!target || target.origin !== route.origin || route.origin !== item.selectedRoute.origin)) throw new RelayAccessError('ACCESS_ORIGIN_MISMATCH', 'selected route origin does not match the frozen revocation target')
-					if (target) delete routes[item.selectedRoute.routeId]
-				}
-				const { [pairId]: _removed, ...devices } = current.devices, frozen = new Map(), confirmedPending = new Set()
-				for (const record of snapshot.records) {
-					const ids = record.pendingIds ?? (record.createPendingId ? [record.createPendingId] : [])
-					for (const id of ids) { const owner = frozen.get(id); if (owner && (owner.routeId !== record.routeId || owner.origin !== record.origin)) throw new RelayAccessError('ACCESS_ORIGIN_MISMATCH', 'frozen pending id maps to conflicting targets'); frozen.set(id, { routeId: record.routeId, origin: record.origin }) }
-					if (confirmed.has(record.operationId)) for (const id of ids) confirmedPending.add(id)
-				}
-				const pendingOps = current.pendingOps.filter(op => {
-					const target = frozen.get(op.operationId)
-					if (!target) return true
-					if (op.routeId !== target.routeId || op.opOrigin !== target.origin) throw new RelayAccessError('ACCESS_ORIGIN_MISMATCH', 'pending origin does not match its frozen revocation target')
-					if (confirmedPending.has(op.operationId)) return false
-					return op.kind === 'route-create' || (op.kind === 'route-state' && op.state === 'revoked')
-				})
-				return { state: { ...current, devices, accessRoutes: routes, pendingOps,
-					revocations: (current.revocations ?? []).filter(item => !confirmed.has(item.operationId)) } }
-			})
-			this.reachability.delete(pairId); return this.status()
+			await executeRevokePairing({
+				store: this.store, http: this.http, tx: this.tx, now: this.now, newId: operationId,
+				assertConverged: () => this.#assertConverged(), readState: () => this.#state(),
+				stopDialer: id => this.#dialer()?.stop(id), terminate: this.terminate,
+			}, pairId)
+			this.reachability.delete(pairId)
+			return this.status()
 		})
 	}
+	/** 静默后台对账并清理遗留的非撤销 route-state 待办，无需人工干预。 */
+	async reconcilePendingRouteStates() {
+		return this.#run(() => this.#reconcilePendingRouteStates())
+	}
+
+	async #reconcilePendingRouteStates(options = {}) {
+		if (this.stopped) return { reconciled: 0, pruned: 0, remaining: 0 }
+		const result = await this.tx.reconcilePendingRouteStates({
+			...options,
+			converged: () => !this.stopped && this.#converged(),
+			stopped: () => this.stopped,
+			applyRecovered: (operation, receipt) => this.#applyRecovered(operation, receipt),
+			log: (message, ...args) => this.#log(message, ...args),
+		})
+		if (this.stopped) return result
+		if (result.remaining > 0) this.#scheduleRouteStateReconcile()
+		else this.reconcileBackoffMs = this.reconcileDelayMs
+		return result
+	}
+
+	#scheduleRouteStateReconcile() {
+		if (this.stopped || this.reconcileTimer || !(this.reconcileDelayMs > 0)) return
+		const delay = this.reconcileBackoffMs
+		this.reconcileBackoffMs = Math.min(delay * 2, 300_000)
+		this.reconcileTimer = setTimeout(() => {
+			this.reconcileTimer = null
+			if (this.stopped) return
+			void this.reconcilePendingRouteStates().catch(error => this.#log('relay background reconcile failed: %s', error?.message))
+		}, delay)
+		this.reconcileTimer.unref?.()
+	}
+
 	/** 刷新配额与期限；只投影本地白名单，availableBytes:null 原样保留。 */
 	async refreshQuota() {
 		const state = this.#state(), origin = this.#origin(state)
@@ -295,7 +276,9 @@ export class RelayAccessController {
 		if (!account?.desktopToken) { this.quota = null; return null }
 		try {
 			this.quota = quotaFromStatus(await this.http.desktopStatus({ origin, desktopToken: account.desktopToken }), this.now())
+			if (this.stopped) return this.quota
 			this.#markReachability(this.quota.state)
+			if (!this.stopped && this.tx.hasPendingRouteStates(this.#state())) void this.reconcilePendingRouteStates().catch(() => {})
 		} catch (error) {
 			this.quota = null
 			this.#markReachability(error?.status === 429 ? 'rate_limited' : error?.status === 403 ? 'quota_exhausted' : 'unavailable')
@@ -331,17 +314,11 @@ export class RelayAccessController {
 	}
 
 	/** 有效授权：总开关 + 设备开关 + 当前选中路线仍在有效期内。 */
-	#effective(state, pairId) {
-		const device = state.devices?.[pairId]
-		if (!device?.allowRelay || state.policy.enabled !== true) return false
-		const route = routeForDevice(state, pairId)
-		if (route) return route.remoteState === 'active' && route.expiresAt > this.now()
-		const selected = device.selectedRoute
-		return selected?.kind === 'legacy' && Number.isSafeInteger(device.legacy?.expiresAt) && device.legacy.expiresAt > this.now()
-	}
+	#effective(state, pairId) { return isEffectiveRelayRoute(state, pairId, this.now()) }
 
 	/** 按最新策略启停单台 dialer；Wi-Fi 直连不受影响。 */
 	#syncDialer(pairId) {
+		if (this.stopped) return false
 		const state = this.#state(), record = this.#pairing(pairId)
 		const active = Boolean(record) && this.#converged() && this.#effective(state, pairId)
 		if (active) this.#dialer()?.start(record)
@@ -358,7 +335,7 @@ export class RelayAccessController {
 				return { state: current, publish: false }
 			}
 			return { state: { ...current, devices: { ...current.devices, [record.id]: {
-				phoneKey: record.phoneKey, allowRelay: current.policy.defaultAllowRelay === true,
+				phoneKey: record.phoneKey, allowRelay: current.policy?.defaultAllowRelay === true,
 				authorityState: 'unconfigured', revision: 1, selectedRoute: 'none',
 			} } } }
 		})
@@ -385,14 +362,15 @@ export class RelayAccessController {
 		}
 	}
 	async #ensureRoute(pairId) {
+		if (this.stopped) return
 		if (!this.#converged()) { this.#dialer()?.stop(pairId); return }
 		const state = this.#state(), device = state.devices[pairId]
 		if (!device || state.policy.enabled !== true || device.allowRelay !== true) { this.#syncDialer(pairId); return }
 		if (!this.#pairing(pairId)) return
 		const route = routeForDevice(state, pairId)
 		if (route) {
-			// revoked 是硬闸门：绝不自动恢复，也不回退旧 v2。
-			if (route.remoteState === 'revoked') { this.#syncDialer(pairId); return }
+			// revoked 是硬闸门；商业 Free paused 在确认付费权益前不自动激活。
+			if (route.remoteState === 'revoked' || isBillingPausedBlocked(this.bridge, pairId, route)) { this.#syncDialer(pairId); return }
 			if (route.expiresAt <= this.now()) await this.#createRoute(pairId, { rotate: true })
 			else if (route.remoteState !== 'active') await this.#setRouteState(pairId, 'active')
 			else this.#syncDialer(pairId)
@@ -431,13 +409,23 @@ export class RelayAccessController {
 	}
 	async #setRouteState(pairId, stateValue) {
 		this.#assertConverged()
-		const { route } = selectedRoute(this.#state(), pairId)
+		const state = this.#state()
+		const { device, route } = selectedRoute(state, pairId)
 		if (!route) return null
-		const { account, routeId, prepared } = await this.#prepareRoute(pairId, 'route-state', { state: stateValue })
-		await this.#commitRouteState(prepared, route, account, stateValue)
+		const account = state.accountsByOrigin[route.origin]
+		const existing = findReusableRouteStatePending(state, pairId, stateValue, route, device, account)
+		const preparedOp = existing
+			? { account, routeId: route.routeId, prepared: existing }
+			: await this.#prepareRoute(pairId, 'route-state', { state: stateValue })
+		try {
+			await this.#commitRouteState(preparedOp.prepared, route, preparedOp.account, stateValue)
+		} catch (error) {
+			if (stateValue !== 'revoked' && this.tx.hasPendingRouteStates(this.#state())) this.#scheduleRouteStateReconcile()
+			throw error
+		}
 		if (stateValue === 'active') this.#dialer()?.stop(pairId)
 		this.#syncDialer(pairId)
-		return this.#state().accessRoutes[routeId] ?? null
+		return this.#state().accessRoutes[preparedOp.routeId] ?? null
 	}
 	async #commitRouteState(prepared, route, account, stateValue) {
 		this.#assertConverged()
@@ -462,6 +450,7 @@ export class RelayAccessController {
 		return { state, device, account, route, routeId, prepared }
 	}
 	async #applyRecovered(operation, receipt) {
+		if (this.stopped) return
 		this.#assertConverged()
 		if (!receipt) return
 		if (operation.kind === 'redeem' || operation.kind === 'recover') {

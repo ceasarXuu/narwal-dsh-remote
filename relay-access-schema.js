@@ -219,9 +219,9 @@ export function validateWatermark(watermark) {
 
 export const newAuthorityId = () => randomBytes(16).toString('hex')
 
-/** 空状态：全新安装、未发生任何迁移，策略默认关闭中继。 */
+/** 空状态：全新安装、未发生任何迁移，桌面端默认开启并配合中继，由移动端决定是否使用。 */
 export function emptyAccessState() {
-	return { format: ACCESS_FORMAT, migration: null, policy: { enabled: false, defaultAllowRelay: false },
+	return { format: ACCESS_FORMAT, migration: null, policy: { enabled: true, defaultAllowRelay: true },
 		targetOrigin: null, accountsByOrigin: {}, accessRoutes: {}, devices: {}, pendingOps: [], receipts: [], revocations: [] }
 }
 
