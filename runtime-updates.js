@@ -15,7 +15,16 @@ const DIGEST = /^[0-9a-f]{128}$/
 /** 引导指纹：`bootstrapFingerprint()` 的 sha256 hex。 */
 const FINGERPRINT = /^[0-9a-f]{64}$/
 const INTEGRITY = /^sha512-([A-Za-z0-9+/]{86}==)$/
-const FILE = /^(?:[a-z0-9]+(?:-[a-z0-9]+)*\/)*[a-z0-9]+(?:-[a-z0-9]+)*\.m?js$/
+const FILE_SEGMENT = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/
+const FILE_BASENAME = /^(?:\.zshenv|[a-z0-9]+(?:[-_.][a-z0-9]+)*\.(?:m?js|json|rc|zsh|sh|node))$/
+const isSafeRuntimeFile = (file) => {
+	if (typeof file !== 'string' || !file || file.length >= 128) return false
+	const parts = file.split('/')
+	if (parts.length > 8) return false
+	const base = parts.pop()
+	if (!FILE_BASENAME.test(base)) return false
+	return parts.every(seg => FILE_SEGMENT.test(seg))
+}
 
 /*
  * 与 update-state.js 的 persist() 同一处理：Windows 上目标被任何未带
@@ -64,7 +73,15 @@ export const BOOTSTRAP_FILES = [
 /**
  * 不影响加载的随包文件：文档、许可证、图标。它们变化不该把一次运行时热更升格成整包更新。
  */
-const INERT_FILES = new Set(['README.md', 'README.zh-CN.md', 'LICENSE', 'icon.svg', 'vendor/LICENSE-toqr.md'])
+const INERT_FILES = new Set([
+	'README.md',
+	'README.zh-CN.md',
+	'LICENSE',
+	'icon.svg',
+	'vendor/LICENSE-toqr.md',
+	'shell-integration/vendor/zsh-autosuggestions/LICENSE',
+	'shell-integration/vendor/zsh-autosuggestions/README.md',
+])
 
 const inert = (path) => INERT_FILES.has(path) || path.startsWith('docs/')
 
@@ -175,8 +192,8 @@ async function download(fetcher, url, limit, timeout) {
 /** 可 overlay 的运行时文件清单；格式不符或混入引导文件时返回 null（只能整包）。 */
 function runtimeFiles(manifest) {
 	const { format, files } = manifest?.narwalRuntime ?? {}
-	if (format !== RUNTIME_FORMAT || !Array.isArray(files) || files.length > 100 || !files.includes(ENTRY)) return null
-	if (!files.every(file => typeof file === 'string' && file.length < 96 && FILE.test(file))) return null
+	if (format !== RUNTIME_FORMAT || !Array.isArray(files) || files.length > 200 || !files.includes(ENTRY)) return null
+	if (!files.every(isSafeRuntimeFile)) return null
 	if (files.some(file => BOOTSTRAP_FILES.includes(file))) return null
 	return new Set(['package.json', ...files])
 }

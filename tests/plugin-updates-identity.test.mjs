@@ -28,7 +28,8 @@ async function installedTree(t, { client = '0.6.5' } = {}) {
 	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
 	const bootstrap = ['index.js', 'runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js',
 		'plugin-updates.js', 'update-policy.js', 'update-state.js', 'update-scheduler.js', 'update-transaction.js', 'update-gate.js', 'cordis.patch.yml']
-	for (const name of [...pkg.narwalRuntime.files, ...bootstrap]) {
+	for (const name of new Set([...pkg.narwalRuntime.files, ...(pkg.files ?? []), ...bootstrap])) {
+		if (name === 'client.js' || name === 'package.json') continue
 		await mkdir(join(tree, name, '..'), { recursive: true })
 		await copyFile(rootFile(name), join(tree, name))
 	}
@@ -42,12 +43,12 @@ async function buildRelease(version, { client = '0.6.8' } = {}) {
 	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
 	pkg.version = version
 	const files = []
-	for (const name of pkg.narwalRuntime.files) {
-		files.push([name, name === 'impl.js' ? Buffer.from('export async function start() {}\n') : await repoFile(name)])
-	}
-	for (const name of ['index.js', 'runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js',
+	const seen = new Set(['client.js', 'package.json'])
+	for (const name of [...pkg.narwalRuntime.files, ...(pkg.files ?? []), 'index.js', 'runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js',
 		'plugin-updates.js', 'update-policy.js', 'update-state.js', 'update-scheduler.js', 'update-transaction.js', 'update-gate.js', 'cordis.patch.yml']) {
-		files.push([name, await repoFile(name)])
+		if (seen.has(name)) continue
+		seen.add(name)
+		files.push([name, name === 'impl.js' ? Buffer.from('export async function start() {}\n') : await repoFile(name)])
 	}
 	files.push(['client.js', Buffer.from(packedClient(client))])
 	files.push(['package.json', Buffer.from(JSON.stringify(pkg, null, 2))])

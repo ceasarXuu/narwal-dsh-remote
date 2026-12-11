@@ -48,7 +48,10 @@ async function repoRelease(version) {
 	const bootstrap = ['index.js', 'runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js',
 		'plugin-updates.js', 'update-policy.js', 'update-state.js', 'update-scheduler.js', 'update-transaction.js', 'update-gate.js', 'client.js', 'cordis.patch.yml']
 	const files = []
-	for (const name of [...bootstrap, ...pkg.narwalRuntime.files]) files.push([name, await repoFile(name)])
+	for (const name of new Set([...bootstrap, ...pkg.narwalRuntime.files, ...(pkg.files ?? [])])) {
+		if (name === 'package.json') continue
+		files.push([name, await repoFile(name)])
+	}
 	files.push(['package.json', Buffer.from(JSON.stringify(pkg, null, 2))])
 	return { archive: tarGz(files), pkg }
 }
@@ -62,7 +65,8 @@ async function installedCopy(t, pkg) {
 	const { mkdir } = await import('node:fs/promises')
 	const { copyFile } = await import('node:fs/promises')
 	const rootFile = name => fileURLToPath(new URL(name, new URL('../', import.meta.url)))
-	for (const name of pkg.narwalRuntime.files) {
+	for (const name of new Set([...pkg.narwalRuntime.files, ...(pkg.files ?? [])])) {
+		if (name === 'package.json') continue
 		await mkdir(join(tree, name, '..'), { recursive: true })
 		await copyFile(rootFile(name), join(tree, name))
 	}
@@ -186,16 +190,22 @@ test('the staged overlay can actually listen and stop (real socket)', async t =>
 test('staging refuses to write a runtime file that is missing from the archive', async t => {
 	const pkg = JSON.parse((await repoFile('package.json')).toString('utf8'))
 	const tree = await installedCopy(t, pkg)
-	assert.deepEqual(pkg.narwalRuntime.files.filter(name => !name.endsWith('.js')).sort(), ['vendor/relay-access.mjs', 'vendor/toqr.mjs'])
+	assert.deepEqual(pkg.narwalRuntime.files.filter(name => !name.endsWith('.js')).sort(), [
+		'shell-integration/bash.rc',
+		'shell-integration/completion.zsh',
+		'shell-integration/vendor/zsh-autosuggestions/zsh-autosuggestions.zsh',
+		'shell-integration/zsh/.zshenv',
+		'vendor/relay-access.mjs',
+		'vendor/toqr.mjs',
+	])
 	const { archive } = await repoRelease(VERSION)
 	/* 归档里少了 vendor/toqr.mjs：必须整包拒绝，不能留一个加载时才炸的 overlay。 */
 	const truncated = await (async () => {
 		const files = []
-		for (const name of [...pkg.narwalRuntime.files, 'index.js']) {
-			if (name === 'vendor/toqr.mjs') continue
-			files.push([name, await repoFile(name)])
-		}
-		for (const name of ['runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js', 'plugin-updates.js', 'update-policy.js', 'update-state.js', 'update-scheduler.js', 'update-transaction.js', 'update-gate.js', 'client.js', 'cordis.patch.yml']) {
+		const seen = new Set(['vendor/toqr.mjs', 'package.json'])
+		for (const name of [...pkg.narwalRuntime.files, ...(pkg.files ?? []), 'index.js', 'runtime-updates.js', 'bootstrap-runtime.js', 'plugin-compat.js', 'plugin-updates.js', 'update-policy.js', 'update-state.js', 'update-scheduler.js', 'update-transaction.js', 'update-gate.js', 'client.js', 'cordis.patch.yml']) {
+			if (seen.has(name)) continue
+			seen.add(name)
 			files.push([name, await repoFile(name)])
 		}
 		files.push(['package.json', Buffer.from(JSON.stringify({ ...pkg, version: VERSION }, null, 2))])

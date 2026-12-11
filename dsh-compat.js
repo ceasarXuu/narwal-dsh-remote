@@ -1,0 +1,237 @@
+import { createRequire } from 'node:module'
+import { join } from 'node:path'
+
+export const MIN_DSH_VERSION = '0.2.1-rc.1'
+export const MAID_REQUIRED_SERVICES = [
+	'profileContext', 'webServer', 'agents', 'workspaceRegistry',
+]
+export const MAID_SESSION_SERVICES = [
+	'sessions', 'sessionController', 'sessionPersistence', 'sessionQuery',
+]
+export const MAID_OPTIONAL_SERVICES = [
+	...MAID_SESSION_SERVICES, 'tools', 'systemPrompt',
+]
+
+export function hasMaidSessionServices(ctx) {
+	return MAID_SESSION_SERVICES.every(service => Boolean(safeService(ctx, service)))
+}
+
+export function collectMaidInjectServices(ctx) {
+	return [
+		...MAID_REQUIRED_SERVICES,
+		...MAID_OPTIONAL_SERVICES.filter(service => Boolean(safeService(ctx, service))),
+	]
+}
+
+const FEATURE_LABELS = {
+	core: 'Narwal 远程连接',
+	remoteTerminal: '远程终端',
+	modelCatalog: '模型列表',
+	maid: 'Narwal 助手',
+	workspaceCreate: '新建工作区',
+	userQuestions: '实时提问通知',
+}
+
+const FEATURE_MIN_VERSIONS = {
+	core: MIN_DSH_VERSION,
+	remoteTerminal: MIN_DSH_VERSION,
+	modelCatalog: MIN_DSH_VERSION,
+	maid: MIN_DSH_VERSION,
+	workspaceCreate: MIN_DSH_VERSION,
+	userQuestions: '0.2.2-rc.1',
+}
+
+const cachedVersions = new WeakMap()
+let fallbackVersion
+
+function tryReadDshBaseVersion(basePath) {
+	try {
+		const req = createRequire(basePath)
+		const pkg = req('@deepseek-ai/dsh-base/package.json')
+		return typeof pkg?.version === 'string' && pkg.version.trim() ? pkg.version.trim() : undefined
+	} catch {
+		return undefined
+	}
+}
+
+function safeService(ctx, key) {
+	if (!ctx) return undefined
+	if (typeof ctx.get === 'function') {
+		try {
+			const value = ctx.get(key)
+			if (value !== undefined) return value
+		} catch { /* fall through */ }
+		return undefined
+	}
+	try {
+		return ctx[key]
+	} catch {
+		return undefined
+	}
+}
+
+/**
+ * 安全探测当前运行的 DeepSeek Harness 版本；无法探测时返回 undefined，绝不抛出。
+ */
+export function detectDshVersion(ctx) {
+	const direct = safeService(ctx, 'dshVersion') ?? process.env.DSH_VERSION
+	if (typeof direct === 'string' && direct.trim()) return direct.trim()
+	if (ctx && typeof ctx === 'object' && cachedVersions.has(ctx)) {
+		return cachedVersions.get(ctx)
+	}
+	let version
+	const profileDir = safeService(ctx, 'profileContext')?.dir
+	if (typeof profileDir === 'string' && profileDir.trim()) {
+		version = tryReadDshBaseVersion(join(profileDir, 'package.json'))
+	}
+	if (!version) {
+		if (fallbackVersion === undefined) {
+			fallbackVersion = tryReadDshBaseVersion(import.meta.url) ?? null
+		}
+		version = fallbackVersion ?? undefined
+	}
+	if (ctx && typeof ctx === 'object') cachedVersions.set(ctx, version)
+	return version
+}
+
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/
+
+function parseSemver(version) {
+	if (typeof version !== 'string') return null
+	const m = SEMVER_RE.exec(version.trim())
+	if (!m) return null
+	return {
+		major: Number(m[1]),
+		minor: Number(m[2]),
+		patch: Number(m[3]),
+		prerelease: m[4] ? m[4].split('.').map(part => (/^\d+$/.test(part) ? Number(part) : part)) : null,
+	}
+}
+
+export function compareDshVersion(a, b) {
+	const pa = parseSemver(a)
+	const pb = parseSemver(b)
+	if (!pa || !pb) return null
+	for (const key of ['major', 'minor', 'patch']) {
+		if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1
+	}
+	if (!pa.prerelease && !pb.prerelease) return 0
+	if (!pa.prerelease) return 1
+	if (!pb.prerelease) return -1
+	const len = Math.max(pa.prerelease.length, pb.prerelease.length)
+	for (let i = 0; i < len; i += 1) {
+		if (i >= pa.prerelease.length) return -1
+		if (i >= pb.prerelease.length) return 1
+		const left = pa.prerelease[i]
+		const right = pb.prerelease[i]
+		if (left === right) continue
+		if (typeof left === 'number' && typeof right === 'number') return left > right ? 1 : -1
+		if (typeof left === 'number') return -1
+		if (typeof right === 'number') return 1
+		return left > right ? 1 : -1
+	}
+	return 0
+}
+
+/** 最低核心能力红线（对应 DSH >= 0.2.1-rc.1）：必须具备 createPeer 与 typertGateway.invoke，且已知版本不得低于底线。 */
+export function isHostFloorCompatible(ctx) {
+	const connection = safeService(ctx, 'connection')
+	const gateway = safeService(ctx, 'typertGateway')
+	if (typeof connection?.createPeer !== 'function' || typeof gateway?.invoke !== 'function') {
+		return false
+	}
+	const version = detectDshVersion(ctx)
+	const cmp = compareDshVersion(version, MIN_DSH_VERSION)
+	if (cmp !== null && cmp < 0) return false
+	return true
+}
+
+/** 检查 Maid 宿主所需的全部可选服务是否已就绪。 */
+export function hasMaidHostServices(ctx, maidDeps) {
+	if (!maidDeps || typeof maidDeps !== 'object') return false
+	return MAID_REQUIRED_SERVICES.every(service => Boolean(safeService(ctx, service)))
+}
+
+function hasGatewayMethod(gateway, names, floorOk) {
+	if (typeof gateway?.invoke !== 'function') return false
+	if (typeof gateway.hasMethod === 'function') return names.some(name => Boolean(gateway.hasMethod(name)))
+	if (gateway.methods instanceof Set) return names.some(name => gateway.methods.has(name))
+	if (Array.isArray(gateway.methods)) return names.some(name => gateway.methods.includes(name))
+	return floorOk
+}
+
+/** 运行时按真实服务探测各项 DSH 能力，不依赖写死版本号。 */
+export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
+	const gateway = safeService(ctx, 'typertGateway')
+	const connection = safeService(ctx, 'connection')
+	const subprocess = safeService(ctx, 'subprocess')
+	const modelController = safeService(ctx, 'modelController')
+	const workspaceController = safeService(ctx, 'workspaceController')
+	const workspaceRegistry = safeService(ctx, 'workspaceRegistry')
+	const floorOk = isHostFloorCompatible(ctx)
+	const knownVersion = Boolean(detectDshVersion(ctx))
+	const invokeFallbackOk = floorOk && knownVersion
+	const maidAvailable = maidReady !== undefined
+		? Boolean(maidReady)
+		: Boolean(safeService(ctx, 'maidConversation') && hasMaidSessionServices(ctx))
+	return {
+		remoteTerminal: typeof subprocess?.spawnTerminal === 'function',
+		modelCatalog: Boolean(modelController || hasGatewayMethod(gateway, ['models/catalog', 'session/modelCatalog'], invokeFallbackOk)),
+		maid: Boolean((transport === undefined ? true : Boolean(transport)) && maidAvailable),
+		workspaceCreate: Boolean(workspaceController || workspaceRegistry || hasGatewayMethod(gateway, ['workspace/create'], invokeFallbackOk)),
+		userQuestions: Boolean(
+			typeof gateway?.getPendingRemoteEvents === 'function'
+			|| typeof gateway?.onRemoteEvent === 'function'
+			|| typeof connection?.createSharedFetchHandler === 'function',
+		),
+	}
+}
+
+/** 供桌面面板 `/stats` 与诊断使用的兼容性摘要。 */
+export function buildCompatSnapshot(bridge) {
+	const dshVersion = bridge.dshVersion ?? detectDshVersion(bridge.ctx) ?? null
+	const pluginVersion = bridge.pluginVersion ?? null
+	const hostIncompatible = bridge.hostIncompatible === true || !isHostFloorCompatible(bridge.ctx)
+	const capabilities = probeDshCapabilities(bridge.ctx, {
+		maidReady: !bridge.maidIncompatible && Boolean(safeService(bridge.ctx, 'maidConversation') && hasMaidSessionServices(bridge.ctx)),
+	})
+	const degradedFeatures = hostIncompatible
+		? ['core']
+		: Object.entries(capabilities).filter(([, ok]) => !ok).map(([name]) => name)
+	return {
+		dshVersion,
+		pluginVersion,
+		minDshVersion: MIN_DSH_VERSION,
+		hostIncompatible,
+		capabilities,
+		degradedFeatures,
+	}
+}
+
+/**
+ * 区分「升级 DeepSeek Harness 桌面端」与「升级 Narwal 插件」的结构化错误载荷。
+ */
+export function dshUpgradeError(feature = 'core', currentDshVersion = null, minDshVersion = FEATURE_MIN_VERSIONS[feature] ?? MIN_DSH_VERSION) {
+	const label = FEATURE_LABELS[feature] ?? '此功能'
+	const versionNote = currentDshVersion ? `（当前 v${currentDshVersion}）` : ''
+	const message = `当前电脑的 DeepSeek Harness${versionNote}暂不支持「${label}」，请升级 DeepSeek Harness 至 v${minDshVersion} 或更高版本。`
+	return {
+		code: 'narwal/dsh-upgrade-required',
+		message,
+		details: {
+			feature,
+			currentDshVersion: currentDshVersion ?? null,
+			minDshVersion,
+		},
+	}
+}
+
+/** 判定底层 Gateway 错误是否属于方法/命名空间不存在（用于运行时兼容回退），不误判普通资源 404。 */
+export function isMethodNotFoundError(error) {
+	const code = typeof error?.code === 'string' ? error.code.trim() : ''
+	const message = typeof error?.message === 'string' ? error.message : String(error ?? '')
+	if (/^(?:(?:method|procedure|rpc|route|namespace|handler)[-_]?not[-_]?found|unknown[-_]?(?:method|namespace|route|procedure)|unimplemented|method[-_]?unsupported|err[-_]?method[-_]?not[-_]?found)$/i.test(code)) {
+		return true
+	}
+	return /(?:unknown\s+(?:method|namespace|route|procedure)|(?:method|procedure|route)\b[^\n]*\bnot\s+found|no\s+(?:such\s+)?(?:handler|method|route|procedure)|method\s+not\s+implemented)/i.test(message)
+}

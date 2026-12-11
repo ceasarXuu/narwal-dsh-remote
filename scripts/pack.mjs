@@ -94,10 +94,23 @@ try {
     }
   }
   for (const file of pkg.files) {
+    if (file.includes('*') || file.includes('?')) {
+      throw new Error(`package.json files entry must be a concrete path, not a glob: ${file}`)
+    }
+    const sourcePath = join(src, file)
     const output = join(staging, file)
     mkdirSync(dirname(output), { recursive: true })
-    if (file === 'client.js') writeFileSync(output, client.source)
-    else cpSync(join(src, file), output)
+    if (file === 'client.js') {
+      writeFileSync(output, client.source)
+    } else {
+      const stat = lstatSync(sourcePath)
+      cpSync(sourcePath, output, stat.isDirectory() ? { recursive: true } : undefined)
+    }
+  }
+  for (const file of pkg.narwalRuntime.files) {
+    if (!existsSync(join(staging, file))) {
+      throw new Error(`narwalRuntime.files entry missing from staged tarball: ${file}`)
+    }
   }
   const clientPath = join(staging, 'client.js')
   await checkArtifact({ ...client, source: readFileSync(clientPath, 'utf8') })

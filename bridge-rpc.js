@@ -1,9 +1,15 @@
 import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
-import { readGitHubProjects } from './github-projects.js'
+import { dshUpgradeError, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
+import { readGitHubProjects, readWorkspaceBranches } from './github-projects.js'
+import { REMOTE_TERMINAL_METHODS } from './remote-terminal.js'
+import { listDesktopDirectory } from './workspace-fs.js'
 import { LIVE_ACTIVITY_METHODS } from './live-activities.js'
 import { isBillingCode } from './relay-billing.js'
-import { artifactReadMeter, contentBytes, legacyAttachmentMeter, relayBusinessBypass } from './relay-billing-transfer.js'
+import {
+	artifactReadMeter, assertBusinessAccessAsync, chargeMaidAvatarRelay, chargeTerminalRelayStrict, contentBytes,
+	ensureBillingSynced, isRelayTransport, legacyAttachmentMeter, relayBusinessBypass,
+} from './relay-billing-transfer.js'
 import { prepareBillingRoute } from './relay-billing-route.js'
 import { invokeLocalWeb, LOCAL_WEB_METHODS } from './local-web.js?websocket-preview'
 import { MAID_COMPANION_METHODS, invokeMaidCompanion, readMaidReadiness } from './maid-companion.js?profile'
@@ -80,6 +86,34 @@ function projectSummaryPage(bridge, device, transcript, page) {
 		projectTranscriptPage(page, { ...selection, questionNames, questionStrict: true }))
 }
 
+/**
+ * DSH 0.2.3-alpha.4 将 `session/modelCatalog` 迁移至 `models/catalog`（modelController）。
+ * 运行时探测优先路由并在未知方法错误时自动回退，两端都不存在时返回 `narwal/dsh-upgrade-required`。
+ */
+async function invokeModelCatalogCompat(bridge, device, args) {
+	const hasModelController = Boolean(bridge.ctx?.get?.('modelController'))
+	const primary = hasModelController
+		? { namespace: 'models', method: 'catalog' }
+		: { namespace: 'session', method: 'modelCatalog' }
+	const fallback = hasModelController
+		? { namespace: 'session', method: 'modelCatalog' }
+		: { namespace: 'models', method: 'catalog' }
+	try {
+		return await bridge.deps.invoke({ ...primary, args, peer: device.peer })
+	} catch (firstError) {
+		if (!isMethodNotFoundError(firstError)) throw firstError
+		try {
+			return await bridge.deps.invoke({ ...fallback, args, peer: device.peer })
+		} catch (secondError) {
+			if (isMethodNotFoundError(secondError)) {
+				const err = dshUpgradeError('modelCatalog', bridge.dshVersion)
+				throw Object.assign(new Error(err.message), err)
+			}
+			throw secondError
+		}
+	}
+}
+
 export function handleDeviceFrame(bridge, device, text) {
 	if (bridge.stopping || device.disposed) return
 	let request
@@ -89,7 +123,7 @@ export function handleDeviceFrame(bridge, device, text) {
 		bridge.send(device, { event: 'narwal/protocol', payload: 'frame is not JSON' })
 		return
 	}
-	const id = typeof request?.id === 'string' ? request.id : ''
+	const id = typeof request?.id === 'string' && request.id.length <= 256 ? request.id : ''
 	if (request?.unsubscribe === true && id) {
 		if (!device.active) return
 		if (!device.transport) streamLog('unsub', { sessionId: device.sessionId, id })
@@ -129,6 +163,13 @@ export function handleDeviceFrame(bridge, device, text) {
 		return
 	}
 	const revision = device.activityRevision
+	const entryConn = bridge.billing?.connection?.(device.tokenId) ?? null
+	const isStillCurrent = () => {
+		if (bridge.stopping || device.disposed || !device.active || device.activityRevision !== revision) return false
+		if (!entryConn) return true
+		const nowConn = bridge.billing?.connection?.(device.tokenId) ?? null
+		return Boolean(nowConn && nowConn.routeId === entryConn.routeId && nowConn.connectionGen === entryConn.connectionGen)
+	}
 	const blocked = relayBusinessBypass(bridge, device, ns, method, args)
 	if (blocked) {
 		bridge.send(device, { id, ok: false, error: blocked }, { unary: true })
@@ -136,6 +177,10 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	const sendResult = frame => {
 		if (device.activityRevision === revision) bridge.send(device, frame, { unary: true })
+	}
+	if (bridge.hostIncompatible === true) {
+		sendResult({ id, ok: false, error: dshUpgradeError('core', bridge.dshVersion) })
+		return
 	}
 	if ((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
 		|| (ns === 'narwal.billing' && method === 'prepareRoute')) {
@@ -165,6 +210,82 @@ export function handleDeviceFrame(bridge, device, text) {
 		sendResult({ id, ok: true, value: readWorkspaceExpansion(bridge) })
 		return
 	}
+	if (ns === 'narwal' && method === 'getWorkspaceBranches') {
+		void readWorkspaceBranches(bridge.ctx).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(() => {
+			sendResult({ id, ok: true, value: { branches: {} } })
+		})
+		return
+	}
+	if (ns === 'narwal' && method === 'listDirectory') {
+		if (!device.transport || !device.peer) {
+			sendResult({
+				id,
+				ok: false,
+				error: { code: 'narwal/fs-e2ee-required', message: '浏览电脑目录仅支持端到端加密连接。' },
+			})
+			return
+		}
+		void listDesktopDirectory(args).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			const code = typeof error?.code === 'string' && error.code.startsWith('narwal/fs-')
+				? error.code
+				: 'narwal/fs-unavailable'
+			sendResult({ id, ok: false, error: { code, message: error?.message ?? '无法读取电脑目录。' } })
+		})
+		return
+	}
+	if (ns === 'narwal' && REMOTE_TERMINAL_METHODS.has(method)) {
+		if (!device.transport || !device.peer) {
+			sendResult({
+				id,
+				ok: false,
+				error: { code: 'narwal/remote-terminal-e2ee-required', message: '远程终端仅支持端到端加密连接，请重新加密配对。' },
+			})
+			return
+		}
+		if (typeof bridge.ctx?.get?.('subprocess')?.spawnTerminal !== 'function') {
+			sendResult({ id, ok: false, error: dshUpgradeError('remoteTerminal', bridge.dshVersion) })
+			return
+		}
+		const BILLABLE_TERMINAL_METHODS = new Set(['openRemoteTerminal', 'runRemoteTerminalResume', 'readRemoteTerminal', 'writeRemoteTerminal'])
+		const rpcOpts = { isCancelled: () => !isStillCurrent(), requireCommercial: true }
+		void (async () => {
+			if (BILLABLE_TERMINAL_METHODS.has(method) && isRelayTransport(device)) {
+				const billing = await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
+				if (!isStillCurrent()) return
+				const reqBytes = method === 'writeRemoteTerminal' && typeof args?.data === 'string'
+					? Math.max(1, Buffer.byteLength(args.data, 'utf8'))
+					: 1
+				billing?.assertQuota(device.tokenId, reqBytes)
+				if (method === 'writeRemoteTerminal' && typeof args?.data === 'string' && args.data.length > 0) {
+					await chargeTerminalRelayStrict(bridge, device, 'up', Buffer.byteLength(args.data, 'utf8'), rpcOpts)
+				}
+			}
+			if (!isStillCurrent()) return
+			const value = await bridge.remoteTerminal.invoke(method, args, rpcOpts)
+			if (!isStillCurrent()) return
+			if (method === 'readRemoteTerminal' && isRelayTransport(device) && Array.isArray(value?.chunks)) {
+				let downBytes = 0
+				for (const chunk of value.chunks) {
+					if (typeof chunk?.data === 'string') downBytes += Buffer.byteLength(chunk.data, 'utf8')
+				}
+				if (downBytes > 0) {
+					await chargeTerminalRelayStrict(bridge, device, 'down', downBytes, rpcOpts)
+				}
+			}
+			if (!isStillCurrent()) return
+			sendResult({ id, ok: true, value })
+		})().catch(error => {
+			const code = typeof error?.code === 'string' && (error.code.startsWith('narwal/remote-terminal-') || isBillingCode(error.code))
+				? error.code
+				: 'narwal/remote-terminal-failed'
+			sendResult({ id, ok: false, error: { code, message: error?.message ?? '远程终端操作失败。', details: error?.details ?? {} } })
+		})
+		return
+	}
 	if (ns === 'narwal' && LOCAL_WEB_METHODS.has(method)) {
 		void invokeLocalWeb(bridge, device, method, args, id).then(value => {
 			if (Buffer.isBuffer(value?.wire)) {
@@ -186,8 +307,10 @@ export function handleDeviceFrame(bridge, device, text) {
 		const meter = artifactReadMeter(bridge, device, method, args)
 		void (async () => {
 			try {
-				const value = await invokeArtifactDownload(bridge.ctx, method, args, bridge.artifacts?.thumbnails, request,
-					meter ? { beforeRead: bytes => meter.reserve(bytes) } : undefined)
+				const value = await invokeArtifactDownload(bridge.ctx, method, args, bridge.artifacts?.thumbnails, request, {
+					...(meter ? { beforeRead: bytes => meter.reserve(bytes) } : {}),
+					resolveTerminalCwd: termId => bridge.remoteTerminal?.getCwd?.(termId),
+				})
 				await meter?.settle(contentBytes(value))
 				sendResult({ id, ok: true, value })
 			} catch (error) {
@@ -238,25 +361,73 @@ export function handleDeviceFrame(bridge, device, text) {
 			sendResult({ id, ok: true, value: { kind: 'unavailable' } })
 			return
 		}
-		const task = readMaidReadiness(bridge.ctx.get('maidConversation'))
+		const companion = bridge.ctx.get('maidConversation')
+		if (!companion || bridge.maidIncompatible) {
+			sendResult({
+				id,
+				ok: true,
+				value: {
+					kind: 'unavailable',
+					reason: 'dsh-upgrade-required',
+					currentDshVersion: bridge.dshVersion ?? null,
+					minDshVersion: MIN_DSH_VERSION,
+				},
+			})
+			return
+		}
+		const task = readMaidReadiness(companion)
 		void bridge.trackMaidRequest(task).then(value => sendResult({ id, ok: true, value })).catch(error => {
-			bridge.ctx.logger('narwal-server').warn('Maid conversation unavailable: %s', error?.message)
+			bridge.ctx.logger('narwal-server').warn('Narwal conversation unavailable: %s', error?.message)
 			sendResult({ id, ok: true, value: { kind: 'failed' } })
 		})
 		return
 	}
 	if (ns === 'narwal' && MAID_COMPANION_METHODS.has(method)) {
 		if (!device.transport || !device.peer) {
-			sendResult({ id, ok: false, error: { code: 'narwal/maid-unavailable', message: '当前连接不支持 Maid。' } })
+			sendResult({ id, ok: false, error: { code: 'narwal/maid-unavailable', message: '当前连接不支持 Narwal。' } })
 			return
 		}
-		const task = invokeMaidCompanion(bridge.ctx.get('maidConversation'), method, args)
+		const companion = bridge.ctx.get('maidConversation')
+		if (!companion || bridge.maidIncompatible) {
+			sendResult({ id, ok: false, error: dshUpgradeError('maid', bridge.dshVersion) })
+			return
+		}
+		const maidRpcOpts = { isCancelled: () => !isStillCurrent() }
+		const task = (async () => {
+			const relay = isRelayTransport(device)
+			if (relay && method === 'uploadMaidAvatarChunk') {
+				const rawBytes = typeof args?.chunk === 'string' && args.chunk.length > 0
+					? Buffer.from(args.chunk, 'base64').length : 0
+				if (!isStillCurrent()) return undefined
+				if (rawBytes > 0) await chargeMaidAvatarRelay(bridge, device, 'up', rawBytes, maidRpcOpts)
+				else await assertBusinessAccessAsync(bridge, device)
+			} else if (relay && method === 'setMaidAvatar' && typeof args?.dataUrl === 'string' && args.dataUrl.length > 0) {
+				if (!isStillCurrent()) return undefined
+				const comma = args.dataUrl.indexOf(',')
+				const rawBytes = comma >= 0 ? Buffer.from(args.dataUrl.slice(comma + 1), 'base64').length : Buffer.byteLength(args.dataUrl, 'utf8')
+				if (rawBytes > 0) await chargeMaidAvatarRelay(bridge, device, 'up', rawBytes, maidRpcOpts)
+			} else if (relay && method === 'getMaidAvatar') {
+				const billing = await ensureBillingSynced(bridge, device)
+				if (!isStillCurrent()) return undefined
+				billing?.assertBusiness(device.tokenId)
+				billing?.assertQuota(device.tokenId, 1)
+			}
+			if (!isStillCurrent()) return undefined
+			const value = await invokeMaidCompanion(companion, method, args, { pairId: device.tokenId })
+			if (!isStillCurrent()) return undefined
+			if (relay && method === 'getMaidAvatar' && typeof value?.data === 'string' && value.data.length > 0) {
+				const downBytes = Buffer.from(value.data, 'base64').length
+				if (downBytes > 0) await chargeMaidAvatarRelay(bridge, device, 'down', downBytes, maidRpcOpts)
+			}
+			if (!isStillCurrent()) return undefined
+			return value
+		})()
 		void bridge.trackMaidRequest(task).then(value => {
-			sendResult({ id, ok: true, value })
+			if (value !== undefined) sendResult({ id, ok: true, value })
 		}).catch(error => {
-			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/maid-')
-			sendResult({ id, ok: false, error: known ? { code: error.code, message: error.message }
-				: { code: 'narwal/maid-failed', message: '桌面 Maid 暂时无法完成操作。' } })
+			const known = typeof error?.code === 'string' && (error.code.startsWith('narwal/maid-') || isBillingCode(error.code))
+			sendResult({ id, ok: false, error: known ? { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }
+				: { code: 'narwal/maid-failed', message: '桌面 Narwal 暂时无法完成操作。' } })
 		})
 		return
 	}
@@ -309,6 +480,16 @@ export function handleDeviceFrame(bridge, device, text) {
 	} else if (ns === 'narwal' && method === 'getSessionSummaries') {
 		const readList = () => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: device.peer })
 		result = readSessionSummaries(readList, args.knownRevision, Boolean(device.transport && args.encoding === 'gzip-shape'))
+	} else if (ns === 'session' && method === 'modelCatalog') {
+		result = invokeModelCatalogCompat(bridge, device, args)
+	} else if (ns === 'workspace' && method === 'create') {
+		result = Promise.resolve().then(() => bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer })).catch(error => {
+			if (isMethodNotFoundError(error)) {
+				const err = dshUpgradeError('workspaceCreate', bridge.dshVersion)
+				throw Object.assign(new Error(err.message), err)
+			}
+			throw error
+		})
 	} else if (ns === 'narwal' && method === 'getSessionCursor') {
 		result = bridge.deps.invoke({ namespace: 'session', method: 'projections', args, peer: device.peer })
 			.then(baseline => ({ kind: baseline?.kind, asOfSeq: baseline?.asOfSeq }))

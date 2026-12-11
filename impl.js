@@ -2,11 +2,24 @@ import { once } from 'node:events'
 import { createServer, STATUS_CODES } from 'node:http'
 import { hostname } from 'node:os'
 import { createArtifactDownloads, supportsArtifactDownloads } from './artifact-downloads.js'
+import { createRemoteTerminalManager } from './remote-terminal.js'
+import { deliverTerminalOutputOverRelay, flushTerminalRelayMeters, isRelayTransport } from './relay-billing-transfer.js'
 import { AttachmentUploads } from './attachment-uploads.js'
 import { configuredTailnetHost, handlePanelRequest } from './bridge-panel.js?websocket-preview'
 import { handleDeviceFrame } from './bridge-rpc.js?attachment-upload'
 import { createGitHubProjectsInstaller } from './github-projects-install.js'
 import { readDesktopAccount } from './desktop-account.js'
+import { DeviceNameStore } from './device-name.js'
+import {
+	collectMaidInjectServices,
+	detectDshVersion,
+	hasMaidHostServices,
+	hasMaidSessionServices,
+	isHostFloorCompatible,
+	MAID_REQUIRED_SERVICES,
+	MIN_DSH_VERSION,
+	probeDshCapabilities,
+} from './dsh-compat.js'
 import { createResponseDrain } from './http-teardown.js'
 import { closeAllLocalWeb, closeLocalWebDevice } from './local-web.js?websocket-preview'
 import { startMaid } from './maid/host/start.js'
@@ -32,10 +45,21 @@ export function helloCapabilities(bridge, transport) {
 	const imageVariants = artifactDownloads && bridge.artifacts?.imageVariants === true
 		&& bridge.artifacts?.thumbnails?.available !== false
 	const resumable = Boolean(transport) && bridge.attachmentUploads.available === true
+	const dshVersion = bridge.dshVersion ?? detectDshVersion(bridge.ctx)
+	const pluginVersion = bridge.pluginVersion
+	const hostIncompatible = bridge.hostIncompatible === true
+	const dshCapabilities = hostIncompatible
+		? { remoteTerminal: false, modelCatalog: false, maid: false, workspaceCreate: false, userQuestions: false }
+		: probeDshCapabilities(bridge.ctx, { transport })
 	return {
 		artifactDownloads,
 		...(imageVariants && { imageVariants: 1 }),
 		...(resumable && { resumableUploads: true, binaryUploads: true, originalImageUploads: 1 }),
+		...(dshVersion ? { dshVersion } : {}),
+		...(pluginVersion ? { pluginVersion } : {}),
+		minDshVersion: MIN_DSH_VERSION,
+		...(hostIncompatible ? { hostIncompatible: true } : {}),
+		dshCapabilities,
 	}
 }
 
@@ -49,17 +73,42 @@ class NarwalBridge {
 		this.config = config
 		this.deps = deps
 		this.store = deps.store
+		this.deviceNameStore = new DeviceNameStore(this.store.dir)
 		this.log = ctx.logger('narwal-server')
 		this.tailnetHost = configuredTailnetHost(config?.tailnetHost, this.log)
 		this.traffic = new TrafficUsage(this.store.dir, this.log)
 		this.todayTokenUsage = new TodayTokenUsage(ctx)
 		this.attachmentUploads = new AttachmentUploads(this)
 		this.artifacts = createArtifactDownloads()
+		this.remoteTerminal = createRemoteTerminalManager(
+			ctx,
+			payload => {
+				const dataBytes = typeof payload?.data === 'string' && payload.data.length > 0
+					? Buffer.byteLength(payload.data, 'utf8')
+					: 0
+				for (const device of this.devices.values()) {
+					if (!device.active || !device.transport || !device.peer) continue
+					if (isRelayTransport(device)) {
+						deliverTerminalOutputOverRelay(this, device, payload, dataBytes)
+					} else {
+						this.send(device, { event: 'narwal/remoteTerminalOutput', payload })
+					}
+				}
+			},
+			payload => {
+				for (const device of this.devices.values()) {
+					if (device.active && device.transport && device.peer) {
+						this.send(device, { event: 'narwal/remoteTerminalMeta', payload })
+					}
+				}
+			},
+			{ stateDir: this.store.dir },
+		)
 		this.devices = new Map()
 		this.maidRequests = new Set()
 		this.stopping = false
 		this.fanoutOffs = []
-		this.watchPendingQuestions = watchPendingQuestions(ctx.typertGateway, sessionId => {
+		this.watchPendingQuestions = watchPendingQuestions(ctx.get?.('typertGateway') ?? null, sessionId => {
 			sendLegacyNotice(this, { kind: 'agent-question', sessionId, ...notificationTitles(ctx, sessionId) })
 		})
 	}
@@ -206,9 +255,15 @@ class NarwalBridge {
 		closeAllLocalWeb(this)
 		this.watchPendingQuestions(false)
 		this.push?.close()
+		// 先关闭控制器准入，再排空全部在途/待入账计费，最后等待控制器停止并关闭计费句柄。
+		try { this.relayV2?.controller?.stop?.() } catch { /* nop */ }
+		const drainTerminalMeters = flushTerminalRelayMeters(this)
 		this.stopTask = this.closeServer()
 		try { this.relay?.dispose?.() } catch { /* nop */ }
-		this.relayV2?.stop()
+		const stopRelayV2 = drainTerminalMeters.then(
+			() => this.relayV2?.stop?.(),
+			() => this.relayV2?.stop?.(),
+		)
 		for (const off of this.fanoutOffs) {
 			try { off?.() } catch { /* nop */ }
 		}
@@ -223,9 +278,16 @@ class NarwalBridge {
 		this.traffic.close()
 		this.todayTokenUsage.close()
 		this.log.info('bridge stopped; devices disposed')
-		return this.stopTask = Promise.allSettled([this.stopTask, this.attachmentUploads.close(), this.artifacts.close(), ...this.maidRequests])
-			.then(([server, uploads, artifacts]) => {
-				for (const result of [server, uploads, artifacts]) if (result.status === 'rejected') throw result.reason
+		return this.stopTask = Promise.allSettled([
+			this.stopTask,
+			stopRelayV2,
+			this.attachmentUploads.close(),
+			this.artifacts.close(),
+			this.remoteTerminal.close(),
+			...this.maidRequests,
+		])
+			.then(([server, _meters, uploads, artifacts, terminal]) => {
+				for (const result of [server, uploads, artifacts, terminal]) if (result.status === 'rejected') throw result.reason
 			})
 	}
 
@@ -319,7 +381,31 @@ class NarwalBridge {
 	}
 
 	hostLabel() {
-		return this.config?.advertiseName ?? 'narwal'
+		if (this.deviceNameStore?.customDeviceName) return this.deviceNameStore.customDeviceName
+		const configured = typeof this.config?.advertiseName === 'string' ? this.config.advertiseName.trim() : ''
+		if (configured && configured.toLowerCase() !== 'narwal') return configured
+		return this.deviceNameStore?.resolve() ?? 'Desktop'
+	}
+
+	deviceNameSnapshot() {
+		const snap = this.deviceNameStore.snapshot()
+		return { ...snap, deviceName: this.hostLabel() }
+	}
+
+	broadcastHostMeta() {
+		const snap = this.deviceNameSnapshot()
+		const payload = { name: snap.deviceName, isCustom: snap.isCustom }
+		for (const device of this.devices.values()) {
+			this.send(device, { event: 'narwal/hostMeta', payload })
+		}
+	}
+
+	setDeviceName(raw) {
+		const result = this.deviceNameStore.setCustomName(raw)
+		if (!result.ok) return result
+		const snapshot = this.deviceNameSnapshot()
+		if (result.changed) this.broadcastHostMeta()
+		return { ok: true, changed: result.changed, snapshot }
 	}
 
 	async attach(ws, tokenRecord, active = true) {
@@ -333,7 +419,7 @@ class NarwalBridge {
 			peer = this.deps.createPeer?.({ principal: { kind: 'owner' }, interactions: 'answer' }) ?? null
 		} catch { peer = null }
 		const { transport } = tokenRecord
-		if (transport && !peer) return ws.terminate()
+		if (transport && !peer && !this.hostIncompatible) return ws.terminate()
 		const device = {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
 			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(), connectedAt: Date.now(),
@@ -350,19 +436,23 @@ class NarwalBridge {
 			}
 		})
 		ws.on('error', () => { /* close follows */ })
+		const maidReady = Boolean(transport && !this.hostIncompatible && !this.maidIncompatible && this.ctx.get('maidConversation'))
+		const hostMeta = this.deviceNameSnapshot()
 		this.send(device, {
 			event: 'hello',
 			payload: {
-				sessionId, label: device.label, host: this.hostLabel(), hostname: hostname(),
-				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, compactHeartbeat: true, maid: Boolean(transport), localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
+				sessionId, label: device.label, host: hostMeta.deviceName, hostName: hostMeta.deviceName,
+				customHostName: hostMeta.customDeviceName, hostname: hostname(),
+				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
 				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
-				maidSessionId: transport ? this.ctx.get('maidConversation')?.sessionId : undefined,
+				maidSessionId: maidReady ? this.ctx.get('maidConversation')?.sessionId : undefined,
 			},
 		})
 		if (!transport) this.log.info('device %s (%s) connected', sessionId, device.label)
 	}
 	teardown(device) {
+		if (device?.tokenId) void flushTerminalRelayMeters(this, device.tokenId)
 		closeLocalWebDevice(this, device)
 		for (const [id, task] of device.streams) this.disposeStream(device, id, task)
 		device.streams.clear()
@@ -428,8 +518,8 @@ async function build(ctx, config, runtime) {
 	try {
 		ctx.logger('narwal-server').info('token store: %s (%d tokens)', store.file, store.memory.length)
 	} catch { /* logger unavailable */ }
-	const connection = ctx.connection
-	const gateway = ctx.typertGateway
+	const connection = ctx.get?.('connection') ?? null
+	const gateway = ctx.get?.('typertGateway') ?? null
 	const questionRpc = connection?.createSharedFetchHandler?.('/api')
 	const bridge = new NarwalBridge(ctx, config, {
 		WS: wsMod.WebSocket,
@@ -442,7 +532,21 @@ async function build(ctx, config, runtime) {
 	})
 	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
 	bridge.updates = runtime.updates ?? null
+	bridge.dshVersion = runtime.dshVersion ?? detectDshVersion(ctx)
+	bridge.pluginVersion = runtime.version ?? null
+	bridge.hostIncompatible = !isHostFloorCompatible(ctx)
+	bridge.maidIncompatible = !ctx.get?.('maidConversation') || !hasMaidSessionServices(ctx)
+	if (bridge.hostIncompatible) {
+		ctx.logger?.('narwal-server')?.warn?.(
+			'DeepSeek Harness host %s is below minimum required version %s (missing createPeer/typertGateway.invoke); running in degraded upgrade-notice mode',
+			bridge.dshVersion ?? 'unknown', MIN_DSH_VERSION,
+		)
+	}
 	try {
+		const detectDefaultName = bridge.deviceNameStore.refreshDefault().then(changed => {
+			if (changed && !bridge.stopping) bridge.broadcastHostMeta()
+		}).catch(() => {})
+		await Promise.race([detectDefaultName, new Promise(resolve => setTimeout(resolve, 800))])
 		bridge.relayV2 = await loadRelayV2(bridge, runtime.bundledNoiseDirectory, runtime.requireNative, runtime.relayUpgradeOptions)
 		await bridge.start()
 		/*
@@ -462,28 +566,84 @@ async function build(ctx, config, runtime) {
 }
 
 export async function start(ctx, config, runtime) {
-	let bridge, closeMaidAdmission, stopTask
-	const maid = ctx.plugin({
-		name: 'narwal-maid-release',
-		async apply(inner) {
-			closeMaidAdmission = await startMaid(inner, runtime.maid, runtime.version, runtime.updates?.snapshot)
-		},
-	})
+	let bridge, closeMaidAdmission, stopTask, maid, maidInjectDispose
+	const maidServicesReady = hasMaidHostServices(ctx, runtime.maid)
 	const stop = () => stopTask ??= (async () => {
 		try {
 			closeMaidAdmission?.()
 			// The socket loses admission immediately, but accepted RPCs still need Maid's services.
 			await bridge?.disposeAll()
 		} finally {
-			await maid.dispose()
-			// Cordis can already be disposing the child during parent teardown.
-			await maid.await().catch(() => {})
+			try {
+				if (typeof maidInjectDispose === 'function') await maidInjectDispose()
+				else if (typeof maidInjectDispose?.dispose === 'function') {
+					await maidInjectDispose.dispose()
+					await maidInjectDispose.await?.().catch(() => {})
+				}
+			} catch { /* ignore */ }
+			if (maid) {
+				await maid.dispose()
+				// Cordis can already be disposing the child during parent teardown.
+				await maid.await().catch(() => {})
+			}
 		}
 	})()
 	runtime.registerStop?.(stop)
 	try {
-		await maid.await()
-		if (!ctx.get('maidConversation')) throw new Error('Maid companion not ready')
+		if (maidServicesReady) {
+			try {
+				// 显式在独立 Fiber 上声明 Maid 运行期需要的全部宿主服务，并将同步创建与 await 均纳入兼容降级隔离。
+				const maidInject = collectMaidInjectServices(ctx)
+				maid = ctx.plugin({
+					name: 'narwal-maid-release',
+					inject: maidInject,
+					async apply(inner) {
+						closeMaidAdmission = await startMaid(inner, runtime.maid, runtime.version, runtime.updates?.snapshot)
+					},
+				})
+				await maid.await()
+				if (!ctx.get('maidConversation')) throw new Error('Maid companion not ready')
+			} catch (maidError) {
+				// 路由冲突/热切回滚错误必须继续上抛以触发整代回滚；其它宿主服务缺失/注入不兼容则隔离降级，不阻断主桥监听。
+				const msg = String(maidError?.message ?? '')
+				if (/route collision|duplicate registration|Maid companion not ready/i.test(msg)) throw maidError
+				try {
+					ctx.logger?.('narwal-server')?.warn?.('Narwal assistant failed to mount on this host (%s); continuing with core bridge only', msg)
+				} catch { /* ignore */ }
+				if (maid) {
+					await maid.dispose().catch(() => {})
+					await maid.await().catch(() => {})
+					maid = undefined
+				}
+			}
+		} else {
+			if (runtime.maid && typeof runtime.maid === 'object' && typeof ctx.inject === 'function') {
+				maidInjectDispose = ctx.inject(MAID_REQUIRED_SERVICES, inner => {
+					let disposed = false
+					const sub = inner.plugin({
+						name: 'narwal-maid-release',
+						inject: collectMaidInjectServices(inner),
+						async apply(scoped) {
+							closeMaidAdmission = await startMaid(scoped, runtime.maid, runtime.version, runtime.updates?.snapshot)
+							if (!disposed && bridge) bridge.maidIncompatible = !hasMaidSessionServices(scoped)
+						},
+					})
+					void sub.await().catch(error => {
+						try { ctx.logger?.('narwal-server')?.warn?.('Optional Narwal assistant mount skipped: %s', error?.message ?? String(error)) } catch { /* ignore */ }
+					})
+					return () => {
+						disposed = true
+						closeMaidAdmission?.()
+						closeMaidAdmission = undefined
+						if (bridge) bridge.maidIncompatible = true
+						void sub.dispose().catch(() => {})
+					}
+				})
+			}
+			try {
+				ctx.logger?.('narwal-server')?.warn?.('Narwal assistant services unavailable on this DSH version; continuing with core bridge only')
+			} catch { /* ignore */ }
+		}
 		bridge = await build(ctx, config, runtime)
 		// 同时交出运行时句柄：诊断与集成测试需要只读地看 relay/配对状态。
 		return { stop, bridge }

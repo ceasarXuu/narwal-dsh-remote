@@ -34,8 +34,11 @@ async function installedCopy(t) {
 	await write('client.js', client.source)
 	for (const name of BOOTSTRAP_FILES) if (name !== 'client.js') await write(name, await repoFile(name))
 	await write('package.json', JSON.stringify({ ...pkg, version: '0.6.4' }))
-	/* 运行时文件也照抄，否则归档会被判成「缺文件」。 */
-	for (const name of pkg.narwalRuntime.files) await write(name, await repoFile(name))
+	/* 运行时与随包文件也照抄，否则归档会被判成「缺文件」。 */
+	for (const name of new Set([...pkg.narwalRuntime.files, ...(pkg.files ?? [])])) {
+		if (name === 'client.js' || name === 'package.json' || BOOTSTRAP_FILES.includes(name)) continue
+		await write(name, await repoFile(name))
+	}
 	/* 分类器是同步的：这里必须是同步读，否则它拿到的是 Promise。 */
 	return {
 		read: (name) => {
@@ -60,8 +63,8 @@ async function packedRelease(t, version) {
 	}
 	/* 只有这一个运行时文件变了。 */
 	files.push(['impl.js', Buffer.from('export async function start() { /* shipped */ }')])
-	for (const name of pkg.narwalRuntime.files) {
-		if (name === 'impl.js') continue
+	for (const name of new Set([...pkg.narwalRuntime.files, ...(pkg.files ?? [])])) {
+		if (name === 'impl.js' || BOOTSTRAP_FILES.includes(name)) continue
 		files.push([name, await repoFile(name)])
 	}
 	return { archive: tarGz(files), pkg }

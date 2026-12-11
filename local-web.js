@@ -8,7 +8,7 @@ import { LocalWebSocket } from './local-web-socket.js'
 import { encodeLocalWebRecord, HTTP_DATA_BYTES, RPC_ID, WIRE_DOWN_FLAG } from './local-web-wire.js'
 import { isBillingError } from './relay-billing.js'
 import {
-	assertBusinessAccess, assertLocalWebAccess, beginLocalWebWrite, chargeLocalWeb, encodedBodyBytes,
+	assertBusinessAccessAsync, assertLocalWebAccessAsync, beginLocalWebWrite, chargeLocalWeb, encodedBodyBytes,
 	localWebWriteBytes,
 } from './relay-billing-transfer.js'
 
@@ -29,21 +29,10 @@ const LINK_END = /[).,!?;\]}*_]+$/
 const WEBSOCKET_METHODS = new Set(['localWebSocketOpen', 'localWebSocketRead', 'localWebSocketWrite', 'localWebSocketClose'])
 export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebClose', ...WEBSOCKET_METHODS])
 
-function error(reason, message) {
-	return Object.assign(new Error(message), { code: `narwal/local-web-${reason}` })
-}
-
-function invalid() {
-	return error('invalid', '只支持本机 HTTP 服务和有效的网页请求。')
-}
-
-function notShared() {
-	return error('not-shared', '当前设备没有可用的本地网页预览。')
-}
-
-function unavailable() {
-	return error('unavailable', '桌面本机网页暂时无法访问。')
-}
+const error = (reason, message) => Object.assign(new Error(message), { code: `narwal/local-web-${reason}` })
+const invalid = () => error('invalid', '只支持本机 HTTP 服务和有效的网页请求。')
+const notShared = () => error('not-shared', '当前设备没有可用的本地网页预览。')
+const unavailable = () => error('unavailable', '桌面本机网页暂时无法访问。')
 
 function restricted() {
 	return error('restricted', '这个端口属于桌面控制服务，无法共享。')
@@ -104,6 +93,10 @@ function containsServiceLink(text, target) {
 
 async function hasPublishedLink(bridge, sessionId, target, signal) {
 	if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || sessionId === '.' || sessionId === '..') return false
+	if (sessionId.startsWith('terminal:')) {
+		const plain = bridge.remoteTerminal?.getPlainOutput?.(sessionId.slice('terminal:'.length)) ?? ''
+		return containsServiceLink(plain, target)
+	}
 	const query = bridge.ctx.get('sessionQuery')
 	if (typeof query?.observeSession !== 'function') throw unavailable()
 	const observation = await query.observeSession(sessionId, { signal, projectionMode: 'none' })
@@ -450,12 +443,12 @@ export async function invokeLocalWeb(bridge, device, method, args, rid) {
 	if (device.disposed || !device.active || !device.transport || !device.peer ||
 		!bridge.relayV2?.pairings.paired(device.tokenId)) throw unavailable()
 	/* Pro 门禁先于 grant/上游端口：Plus/Free 经 Relay 连端口都不碰，清理入口除外。 */
-	if (method !== 'localWebClose') assertLocalWebAccess(bridge, device)
+	if (method !== 'localWebClose') await assertLocalWebAccessAsync(bridge, device)
 	const grant = currentGrant(bridge, device.tokenId)
 	if (method === 'localWebClose') {
 		if (!grant) return { ok: true }
 	} else {
-		assertBusinessAccess(bridge, device)
+		await assertBusinessAccessAsync(bridge, device)
 	}
 	if (method === 'openLocalWeb') return openLocalWeb(bridge, device, args, grant)
 	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) {

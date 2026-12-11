@@ -4,7 +4,6 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { Client } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
@@ -21,10 +20,16 @@ const STATUS_DIR = join(process.env.NARWAL_PROFILE_HOME || process.env.DSH_HOME 
 const UPDATE_DIR = join(STATUS_DIR, 'runtime')
 const require = createRequire(import.meta.url)
 
-function maidDependencies() {
-	const chromeManifest = require.resolve('chrome-devtools-mcp/package.json')
-	const chromeCli = join(dirname(chromeManifest), require(chromeManifest).bin['chrome-devtools-mcp'])
-	return { defineTool, Client, StdioClientTransport, chromeCli }
+async function maidDependencies() {
+	try {
+		const toolsMod = await import('@deepseek-ai/dsh-tools')
+		if (typeof toolsMod?.defineTool !== 'function') return null
+		const chromeManifest = require.resolve('chrome-devtools-mcp/package.json')
+		const chromeCli = join(dirname(chromeManifest), require(chromeManifest).bin['chrome-devtools-mcp'])
+		return { defineTool: toolsMod.defineTool, Client, StdioClientTransport, chromeCli }
+	} catch {
+		return null
+	}
 }
 
 export const Config = z.object({
@@ -58,10 +63,36 @@ export async function apply(ctx, config) {
 		try { process.stderr.write(`${line}\n`) } catch { /* unavailable */ }
 		try { ctx.logger('narwal-server').warn('%s', line) } catch { /* unavailable */ }
 	}
+	// 内嵌融合 github-projects 与 agent-team 能力：采用按需动态加载，若未单独安装独立版则自动挂载，且任何加载异常都不会拖垮主服务。
+	if (typeof ctx?.plugin === 'function' && !ctx.get?.('githubProjectsReader')) {
+		try {
+			const embeddedGitHubProjects = await import('./github-projects/index.js')
+			ctx.plugin(embeddedGitHubProjects, {})
+		} catch (error) {
+			log('embedded github-projects mount skipped', error)
+		}
+	}
+	if (typeof ctx?.plugin === 'function' && !ctx.get?.('teamConfig')) {
+		try {
+			await Promise.all([
+				import('@deepseek-ai/dsh-storage-domain'),
+				import('@deepseek-ai/dsh-typert-protocol'),
+				import('@deepseek-ai/cordis'),
+			])
+			const mod = await import('./agent-team/lib/index.js')
+			const embeddedAgentTeam = mod?.default ?? mod
+			if (embeddedAgentTeam) ctx.plugin(embeddedAgentTeam, {})
+		} catch (error) {
+			const missingDep = error?.code === 'ERR_MODULE_NOT_FOUND'
+			log(missingDep
+				? 'embedded agent-team unavailable (host missing optional peer dependency)'
+				: 'embedded agent-team mount skipped', missingDep ? undefined : error)
+		}
+	}
 	const bundled = { version: manifest.version, entry: IMPL }
 	const development = manifest.private === true
 	const updates = development ? null : createRuntimeUpdates(UPDATE_DIR, bundled.version)
-	const maid = maidDependencies()
+	const maid = await maidDependencies()
 	const bundledNoiseDirectory = fileURLToPath(new URL('./vendor/relay-crypto', import.meta.url))
 	// 支持多平台 prebuilds/<platform>-<arch>/narwal_noise.node（公开 npm 包）以及旧单文件布局；
 	// 只在当前平台的二进制确实随包提供时才置为必需，避免不支持的冷门平台启动崩溃。
@@ -309,5 +340,4 @@ export async function apply(ctx, config) {
 	}
 }
 
-export const inject = ['connection', 'typertGateway', 'profileContext', 'webServer', 'agents', 'sessions',
-	'sessionController', 'sessionPersistence', 'sessionQuery', 'tools', 'systemPrompt', 'workspaceRegistry']
+export const inject = ['profileContext', 'webServer']

@@ -18,14 +18,15 @@
     "ios"
   ],
   "engines": {
-    "dsh": ">=0.2.2-rc.5 <0.3.0-0",
+    "dsh": ">=0.2.1-rc.1 <0.3.0-0",
     "node": "^24.22.3 || >=26.13.1"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "3.18.4",
     "@modelcontextprotocol/client": "2.2.0",
     "chrome-devtools-mcp": "1.13.0",
-    "ws": "8.23.0"
+    "ws": "8.23.0",
+    "zod": "4.6.6"
   },
   "publishConfig": {
     "access": "public",
@@ -33,11 +34,26 @@
     "provenance": false
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.2-rc.3 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0-0"
+    "@deepseek-ai/cordis": ">=3.0.0",
+    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.1-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-storage-domain": ">=0.2.1-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.1.0"
   },
   "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
     "@deepseek-ai/dsh-deepseek-auth": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-storage-domain": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-typert-protocol": {
       "optional": true
     }
   },
@@ -55,6 +71,8 @@
     "bridge-rpc.js",
     "http-teardown.js",
     "desktop-account.js",
+    "device-name.js",
+    "dsh-compat.js",
     "artifact-downloads.js",
     "artifact-thumbnails.js",
     "artifact-thumbnails-macos.js",
@@ -78,6 +96,37 @@
     "api-balances.js",
     "github-projects.js",
     "github-projects-install.js",
+    "remote-terminal.js",
+    "agent-resume.js",
+    "terminal-signals.js",
+    "workspace-fs.js",
+    "shell-integration/bash.rc",
+    "shell-integration/completion.zsh",
+    "shell-integration/zsh/.zshenv",
+    "shell-integration/vendor/zsh-autosuggestions/zsh-autosuggestions.zsh",
+    "shell-integration/vendor/zsh-autosuggestions/LICENSE",
+    "shell-integration/vendor/zsh-autosuggestions/README.md",
+    "github-projects/index.js",
+    "github-projects/github.js",
+    "github-projects/state.js",
+    "github-projects/branches.js",
+    "github-projects/branch-index.js",
+    "github-projects/git-remote.js",
+    "github-projects/auto-bind.js",
+    "github-projects/sidebar-api.js",
+    "github-projects/sidebar-github.js",
+    "github-projects/client.js",
+    "github-projects/sidebar-client.js",
+    "github-projects/sidebar-view.js",
+    "github-projects/sidebar-detail.js",
+    "github-projects/sidebar-style.js",
+    "github-projects/locale/en.json",
+    "github-projects/locale/zh.json",
+    "agent-team/lib/index.js",
+    "agent-team/lib/client.js",
+    "agent-team/lib/types.js",
+    "agent-team/lib/typert.host.js",
+    "agent-team/lib/typert.remote-client.js",
     "maid-companion.js",
     "maid/host/avatar.js",
     "maid/host/chrome.js",
@@ -175,8 +224,20 @@
       "bridge-pairing.js",
       "bridge-rpc.js",
       "desktop-account.js",
+      "device-name.js",
+      "dsh-compat.js",
+      "remote-terminal.js",
+      "agent-resume.js",
+      "terminal-signals.js",
+      "workspace-fs.js",
+      "shell-integration/bash.rc",
+      "shell-integration/completion.zsh",
+      "shell-integration/zsh/.zshenv",
+      "shell-integration/vendor/zsh-autosuggestions/zsh-autosuggestions.zsh",
       "github-projects-install.js",
       "github-projects.js",
+      "github-projects/branch-index.js",
+      "github-projects/branches.js",
       "http-teardown.js",
       "live-activities.js",
       "local-web-socket.js",

@@ -96,7 +96,7 @@ export async function buildRepoRelease({ version = '0.6.6', impl = 'export async
 	files.push(['package.json', Buffer.from(JSON.stringify(manifest, null, 2))])
 	files.push(['impl.js', Buffer.from(impl)])
 	files.push(['bridge-panel.js', runtime['bridge-panel.js'] ?? await repoFile('bridge-panel.js')])
-	for (const path of manifest.narwalRuntime.files) {
+	for (const path of [...manifest.narwalRuntime.files, ...(manifest.files ?? [])]) {
 		if (files.some(([name]) => name === path)) continue
 		files.push([path, await repoFile(path)])
 	}
