@@ -81,6 +81,9 @@ test('the client reads 202 before activate ever starts (real socket)', async t =
 	const observed = { headersSentAtActivate: undefined, clientSawHeaders: false }
 	let sawHeaders
 	const clientSaw = new Promise(done => { sawHeaders = done })
+	let release
+	const gate = new Promise(done => { release = done })
+	t.after(() => release())
 
 	const updates = controller(t, {
 		directory,
@@ -94,6 +97,7 @@ test('the client reads 202 before activate ever starts (real socket)', async t =
 				clientSaw.then(() => true),
 				new Promise(done => setTimeout(() => done(false), 1_000)),
 			])
+			await gate
 		},
 	})
 	const { port } = await panelServer(t, updates)
@@ -114,6 +118,7 @@ test('the client reads 202 before activate ever starts (real socket)', async t =
 	/* 事务已经在磁盘上：重启之后对账才有东西可看（202 之前就已落盘）。 */
 	const persisted = JSON.parse(await readFile(updates.store.file, 'utf8'))
 	assert.equal(persisted.pendingVersion, '0.6.6')
+	release()
 	await updates.settled()
 	assert.equal(observed.clientSawHeaders, true, 'the 202 must reach the client before activate starts')
 	assert.equal(updates.snapshot().status, 'updated')

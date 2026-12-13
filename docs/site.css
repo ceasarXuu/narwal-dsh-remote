@@ -31,7 +31,10 @@ h1, h2 { letter-spacing: -.055em; font-weight: 850; line-height: .96; }
 .hero h1 span { display: block; }
 .hero-end { align-items: flex-end; }
 .hero-end p { max-width: 41ch; font-size: clamp(1.05rem, 2vw, 1.42rem); }
+.cta-group { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
 .button { display: inline-block; flex-shrink: 0; padding: .7em 1.2em; background: var(--ground); color: var(--ink); font-weight: 700; text-decoration: none; }
+.button-ghost { background: transparent; color: var(--ground); border: 2px solid var(--ground); }
+.meta-links { margin-top: 1.4rem; }
 .button:hover { text-decoration: underline; }
 .button:focus-visible { outline-color: var(--ground); }
 .setup { padding-block: clamp(68px, 10vw, 145px); }

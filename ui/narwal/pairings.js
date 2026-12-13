@@ -14,7 +14,13 @@ function QrBlock(props) {
 			style: { width: 176, maxWidth: '100%', height: 'auto', aspectRatio: '1 / 1', boxSizing: 'border-box', imageRendering: 'pixelated', background: '#fff', padding: 8, borderRadius: 10 }
 		}),
 		React.createElement('div', { style: sub }, t('scanHint')),
-		token.expiresAt ? React.createElement('div', { style: sub }, t('codeExpiry')) : null)
+		token.expiresAt ? React.createElement('div', { style: sub }, t('codeExpiry')) : null,
+		React.createElement('a', {
+			href: 'https://apps.apple.com/app/id6834545882?ct=dsh_plugin&mt=8',
+			target: '_blank',
+			rel: 'noopener noreferrer',
+			style: { ...sub, color: 'inherit', textDecoration: 'underline', marginTop: 2 },
+		}, t('downloadApp')))
 }
 
 function DeviceName(props) {
@@ -359,7 +365,13 @@ export function NarwalPairings({ t, port }) {
 				? React.createElement('div', { style: { ...card, padding: '32px 16px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 } },
 					React.createElement('div', { style: title }, t('emptyTitle')),
 					React.createElement('div', { style: sub }, t('emptyDesc')),
-					React.createElement('button', { style: { ...btn, marginTop: 8 }, onClick: () => { void addDevice() } }, t('emptyAction')))
+					React.createElement('button', { style: { ...btn, marginTop: 8 }, onClick: () => { void addDevice() } }, t('emptyAction')),
+					React.createElement('a', {
+						href: 'https://apps.apple.com/app/id6834545882?ct=dsh_plugin&mt=8',
+						target: '_blank',
+						rel: 'noopener noreferrer',
+						style: { ...sub, color: 'inherit', textDecoration: 'underline', marginTop: 4 },
+					}, t('downloadApp')))
 				: React.createElement('div', null,
 					React.createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 10 } },
 						React.createElement('div', { style: title }, maxPairings === null ? t('devices') : `${t('devices')} ${tokens.length}/${maxPairings}`),

@@ -49,6 +49,7 @@ var en = {
   emptyTitle: "No device paired yet",
   emptyDesc: "Generate a QR code, then scan it with Narwal on your phone.",
   emptyAction: "Generate pairing QR code",
+  downloadApp: "Download Narwal on the App Store",
   devices: "Paired devices",
   pairingLimit: "All pairing slots are in use. Remove a device to pair another.",
   pairingFrozen: "Pairing service is still initializing, so new pairings are temporarily paused. Restart DSH to retry; existing devices stay connected.",
@@ -124,6 +125,7 @@ var zh = {
   emptyTitle: "\u8FD8\u6CA1\u6709\u914D\u5BF9\u8BBE\u5907",
   emptyDesc: "\u751F\u6210\u4E8C\u7EF4\u7801\uFF0C\u7528\u624B\u673A\u4E0A\u7684 Narwal \u626B\u63CF\u5373\u53EF\u8FDE\u63A5\u3002",
   emptyAction: "\u751F\u6210\u914D\u5BF9\u4E8C\u7EF4\u7801",
+  downloadApp: "\u524D\u5F80 App Store \u4E0B\u8F7D Narwal",
   devices: "\u5DF2\u914D\u5BF9\u8BBE\u5907",
   pairingLimit: "\u914D\u5BF9\u540D\u989D\u5DF2\u6EE1\u3002\u8BF7\u79FB\u9664\u4E00\u53F0\u8BBE\u5907\u540E\u518D\u6DFB\u52A0\u3002",
   pairingFrozen: "\u914D\u5BF9\u670D\u52A1\u6B63\u5728\u521D\u59CB\u5316\uFF0C\u6682\u65F6\u4E0D\u80FD\u65B0\u589E\u914D\u5BF9\u3002\u91CD\u542F DSH \u4F1A\u91CD\u8BD5\uFF1B\u5DF2\u914D\u5BF9\u8BBE\u5907\u4ECD\u53EF\u6B63\u5E38\u8FDE\u63A5\u3002",
@@ -494,7 +496,13 @@ function QrBlock(props) {
       style: { width: 176, maxWidth: "100%", height: "auto", aspectRatio: "1 / 1", boxSizing: "border-box", imageRendering: "pixelated", background: "#fff", padding: 8, borderRadius: 10 }
     }),
     import_react3.default.createElement("div", { style: sub }, t("scanHint")),
-    token.expiresAt ? import_react3.default.createElement("div", { style: sub }, t("codeExpiry")) : null
+    token.expiresAt ? import_react3.default.createElement("div", { style: sub }, t("codeExpiry")) : null,
+    import_react3.default.createElement("a", {
+      href: "https://apps.apple.com/app/id6834545882?ct=dsh_plugin&mt=8",
+      target: "_blank",
+      rel: "noopener noreferrer",
+      style: { ...sub, color: "inherit", textDecoration: "underline", marginTop: 2 }
+    }, t("downloadApp"))
   );
 }
 function DeviceName(props) {
@@ -885,7 +893,13 @@ function NarwalPairings({ t, port }) {
       import_react3.default.createElement("div", { style: sub }, t("emptyDesc")),
       import_react3.default.createElement("button", { style: { ...btn, marginTop: 8 }, onClick: () => {
         void addDevice();
-      } }, t("emptyAction"))
+      } }, t("emptyAction")),
+      import_react3.default.createElement("a", {
+        href: "https://apps.apple.com/app/id6834545882?ct=dsh_plugin&mt=8",
+        target: "_blank",
+        rel: "noopener noreferrer",
+        style: { ...sub, color: "inherit", textDecoration: "underline", marginTop: 4 }
+      }, t("downloadApp"))
     ) : import_react3.default.createElement(
       "div",
       null,

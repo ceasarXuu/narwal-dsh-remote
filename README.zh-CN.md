@@ -2,9 +2,10 @@
 
 <h1 align="center">Narwal 的 DeepSeek Harness 插件</h1>
 
-<p align="center">让 Narwal iPhone App 连接桌面端的 DeepSeek Harness。</p>
+<p align="center">通过 iPhone、iPad 与 Apple Watch 远程掌控桌面端（macOS / Windows）DeepSeek Harness——扫码免登录配对、Noise XX 端到端加密中继、离线推送、远程终端与 Local Web 预览。</p>
 
 <p align="center">
+  <a href="https://apps.apple.com/app/id6834545882?ct=github&amp;mt=8"><strong>App Store 下载 iOS 版</strong></a> ·
   <a href="https://ceasarxuu.github.io/narwal-dsh-remote/zh/">主页</a> ·
   <a href="https://www.npmjs.com/package/narwal-dsh-remote">npm</a> ·
   <a href="README.md">English</a>
@@ -12,7 +13,7 @@
 
 ## 安装与配对
 
-需要在桌面端运行 DeepSeek Harness（DSH），并在 iPhone 上安装 Narwal App。直连配对时，两台设备应接入同一 Wi-Fi。
+需要在桌面端运行 DeepSeek Harness（DSH，支持 macOS 与 Windows），并在 iPhone 上安装 **Narwal**（<a href="https://apps.apple.com/app/id6834545882?ct=npm&amp;mt=8">App Store 下载</a>）。支持同 Wi-Fi、Tailscale 直连以及 Noise XX 端到端加密公网中继。
 
 1. 在 DSH 桌面端打开「设置 → 插件」，安装 `narwal-dsh-remote` 并重启 DSH。对于用命令行管理的 profile，可以运行：
 
