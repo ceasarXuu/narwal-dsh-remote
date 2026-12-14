@@ -1,12 +1,12 @@
 
 export const en = {
 	nav: 'Narwal',
-	sectionDesc: 'Pair the Narwal iOS app to drive this DeepSeek Harness from your phone.',
+	sectionDesc: 'Pair the Narwal mobile app to drive this DeepSeek Harness from your phone.',
 	addDevice: 'Add device',
 	emptyTitle: 'No device paired yet',
 	emptyDesc: 'Generate a QR code, then scan it with Narwal on your phone.',
 	emptyAction: 'Generate pairing QR code',
-	downloadApp: 'Download Narwal on the App Store',
+	downloadApp: 'Download Narwal for your phone',
 	devices: 'Paired devices',
 	pairingLimit: 'All pairing slots are in use. Remove a device to pair another.',
 	pairingFrozen: 'Pairing service is still initializing, so new pairings are temporarily paused. Restart DSH to retry; existing devices stay connected.',
@@ -72,12 +72,12 @@ export const en = {
 }
 export const zh = {
 	nav: 'Narwal',
-	sectionDesc: '配对 Narwal iOS 客户端，在手机上操控这台 DeepSeek Harness。',
+	sectionDesc: '配对 Narwal 移动端，在手机上操控这台 DeepSeek Harness。',
 	addDevice: '添加设备',
 	emptyTitle: '还没有配对设备',
 	emptyDesc: '生成二维码，用手机上的 Narwal 扫描即可连接。',
 	emptyAction: '生成配对二维码',
-	downloadApp: '前往 App Store 下载 Narwal',
+	downloadApp: '下载 Narwal 手机客户端',
 	devices: '已配对设备',
 	pairingLimit: '配对名额已满。请移除一台设备后再添加。',
 	pairingFrozen: '配对服务正在初始化，暂时不能新增配对。重启 DSH 会重试；已配对设备仍可正常连接。',

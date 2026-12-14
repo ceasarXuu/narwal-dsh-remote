@@ -26,7 +26,9 @@ const readBody = req => new Promise((resolve, reject) => {
 /** 契约字段的最小完整快照；真实 Relay 输出 ISO-8601 UTC 字符串，Free 到期时间为 null。 */
 export function entitlementSnapshot({
 	plan = 'plus', revision = 1, usedBytes = 0, limitBytes = 500_000_000,
-	canRelayLocalWeb = plan === 'pro', subscriptionState = 'ACTIVE', now = Date.now(),
+	canRelayLocalWeb = plan === 'pro',
+	subscriptionState = plan === 'free' ? 'NONE' : 'ACTIVE',
+	now = Date.now(),
 } = {}) {
 	return {
 		userId: 'user_1',

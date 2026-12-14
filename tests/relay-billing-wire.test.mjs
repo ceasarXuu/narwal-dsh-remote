@@ -12,8 +12,9 @@ import { handleDeviceFrame } from '../bridge-rpc.js'
 import { RelayAccessHttp } from '../relay-access-http.js'
 import { RelayBilling, readEntitlement } from '../relay-billing.js'
 import { prepareBillingRoute } from '../relay-billing-route.js'
+import { createRelayBilling } from '../relay-billing-sync.js'
 import { selectedRoute } from '../relay-access-session.js'
-import { relayBusinessBypass } from '../relay-billing-transfer.js'
+import { deliverTerminalOutputOverRelay, relayBusinessBypass } from '../relay-billing-transfer.js'
 import { entitlementSnapshot, startBillingRelay } from './helpers/relay-billing-mock.mjs'
 
 const PAIR = '1'.repeat(32)
@@ -358,4 +359,120 @@ test('prepareRoute works on a never-published profile with no old invite', async
 	assert.equal(result.entitlement.plan, 'free')
 	assert.equal(state.accountsByOrigin[server.url].ownerId, 'user_1')
 	assert.equal(state.accessRoutes[result.routeId].remoteState, 'paused')
+})
+
+test('Free NONE receipt persists paused route and renewal extends persisted route expiresAt for dialer', async t => {
+	const t0 = 1_700_000_000_000
+	const tInitialEnd = t0 + 86_400_000
+	const tRenewedEnd = t0 + 31 * 86_400_000
+	const freeSnap = entitlementSnapshot({ plan: 'free', revision: 1, now: t0 })
+	assert.equal(freeSnap.subscriptionState, 'NONE')
+	assert.equal(readEntitlement(freeSnap).subscriptionState, 'NONE')
+
+	const server = await startBillingRelay(t, { snapshot: freeSnap })
+	const { emptyAccessState } = await import('../relay-access-schema.js')
+	let state = {
+		...emptyAccessState(),
+		policy: { enabled: true, defaultAllowRelay: true },
+		devices: {
+			[PAIR]: { phoneKey: 'f'.repeat(64), allowRelay: true, authorityId: '3'.repeat(32), revision: 1,
+				authorityState: 'unconfigured', selectedRoute: 'none' },
+		},
+	}
+	const access = {
+		verify: () => state,
+		load: () => state,
+		async update(_read, mutate) {
+			const result = mutate(structuredClone(state))
+			state = result?.state ?? result
+			return state
+		},
+	}
+	let dialStarts = 0
+	let dialStops = 0
+	const relay = {
+		bridge: { store: { getDesktopId: () => 'desk_none_upgrade' } },
+		access,
+		http: new RelayAccessHttp({ timeoutMs: 2_000 }),
+		pairings: { paired: id => (id === PAIR ? { id: PAIR, phoneKey: 'f'.repeat(64) } : null) },
+		dialer: { stop: () => { dialStops += 1 } },
+		startDialer: () => { dialStarts += 1 },
+	}
+	relay.billing = createRelayBilling(relay)
+
+	// 1. Fresh Free NONE attach succeeds and saves paused route
+	const attached = await prepareBillingRoute(relay, PAIR, {
+		claimToken: server.state.claimToken, relayUrl: server.url, hostId: 'host_none',
+	})
+	assert.equal(attached.entitlement.subscriptionState, 'NONE')
+	assert.equal(state.accessRoutes[attached.routeId].remoteState, 'paused')
+
+	// 2. First Plus purchase activates route with tInitialEnd
+	server.control.setSnapshot({
+		...entitlementSnapshot({ plan: 'plus', revision: 2, now: t0 }),
+		entitlementEndsAt: new Date(tInitialEnd).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+	})
+	await relay.billing.sync(PAIR)
+	await new Promise(resolve => setTimeout(resolve, 25))
+	assert.equal(state.accessRoutes[attached.routeId].remoteState, 'active')
+	assert.equal(state.accessRoutes[attached.routeId].expiresAt, tInitialEnd)
+	assert.ok(dialStarts >= 1)
+
+	// 3. Monthly renewal extends expiresAt past old deadline
+	server.control.setSnapshot({
+		...entitlementSnapshot({ plan: 'plus', revision: 3, now: t0 }),
+		entitlementEndsAt: new Date(tRenewedEnd).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+	})
+	await relay.billing.sync(PAIR)
+	await new Promise(resolve => setTimeout(resolve, 25))
+	assert.equal(state.accessRoutes[attached.routeId].remoteState, 'active')
+	assert.equal(state.accessRoutes[attached.routeId].expiresAt, tRenewedEnd)
+
+	// 4. Genuine expiration pauses route and stops dialer
+	server.control.setSnapshot({
+		...entitlementSnapshot({ plan: 'free', revision: 4, now: tRenewedEnd }),
+		subscriptionState: 'EXPIRED',
+	})
+	await relay.billing.sync(PAIR)
+	await new Promise(resolve => setTimeout(resolve, 25))
+	assert.equal(state.accessRoutes[attached.routeId].remoteState, 'paused')
+	assert.ok(dialStops >= 1)
+})
+
+test('rapid terminal burst over Relay coalesces chunks and respects socket backpressure without terminating', async t => {
+	const { billing } = await billingHarness(t, { plan: 'plus', limitBytes: 5_000_000 })
+	const sent = []
+	let terminated = false
+	const fakeSocket = {
+		outboundBytes: 1_200_000,
+		outgoing: [{ body: Buffer.alloc(10) }],
+		terminate() { terminated = true },
+	}
+	const bridge = {
+		stopping: false, billing, devices: new Map(),
+		send(_device, frame) { sent.push(frame) },
+	}
+	const device = { ...deviceFor('relay'), socket: fakeSocket }
+	for (let i = 1; i <= 120; i += 1) {
+		deliverTerminalOutputOverRelay(bridge, device, {
+			terminalId: 't1', seq: i, data: `line-${i}\n`, state: 'running', exitCode: null, cols: 80, rows: 24,
+		}, Buffer.byteLength(`line-${i}\n`, 'utf8'))
+	}
+	// Backpressure active: zero premature socket writes or termination
+	await new Promise(resolve => setTimeout(resolve, 40))
+	assert.equal(terminated, false)
+	assert.equal(sent.length, 0)
+
+	// Drain backpressure: coalesced chunks flush cleanly with final seq=120
+	fakeSocket.outboundBytes = 0
+	fakeSocket.outgoing = []
+	const deadline = Date.now() + 2_000
+	while (Date.now() < deadline && !(sent.some(f => f.payload?.seq === 120))) {
+		await new Promise(resolve => setTimeout(resolve, 15))
+	}
+	assert.equal(terminated, false)
+	assert.ok(sent.length >= 1 && sent.length < 120, `expected coalesced frames, got ${sent.length}`)
+	const combined = sent.map(f => f.payload.data).join('')
+	assert.ok(combined.includes('line-1\n') && combined.includes('line-120\n'))
+	assert.equal(sent.at(-1).payload.seq, 120)
 })

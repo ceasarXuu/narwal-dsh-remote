@@ -9,7 +9,7 @@ import { emptyAccessState } from './relay-access-schema.js'
 import { selectedRoute } from './relay-access-session.js'
 import { translateBillingError } from './relay-billing-http.js'
 import {
-	billingUnavailable, billingUpdateRequired, readEntitlement,
+	billingUnavailable, billingUpdateRequired, businessQuotaExhausted, readEntitlement,
 } from './relay-billing-snapshot.js'
 
 // Relay 发放 `UUID.64hex`；旧服务端纯 64hex 仍兼容。
@@ -198,4 +198,89 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 	// Free 首次落盘的路由先保持 paused；购买解锁后由权益刷新重新拉起这条拨号链。
 	try { relay.startDialer?.(relay.pairings?.paired?.(pairId)) } catch { /* dialing is best-effort */ }
 	return { routeId, mobileToken, relayUrl: origin, entitlement }
+}
+
+const MAX_RELAY_TERMINAL_COALESCE_BYTES = 32 * 1024
+const MAX_RELAY_TERMINAL_OVERFLOW_BYTES = 256 * 1024
+const MAX_RELAY_TERMINAL_QUEUE = 64
+const RELAY_SOCKET_BACKPRESSURE_BYTES = 1_048_576
+const RELAY_SOCKET_BACKPRESSURE_MSGS = 64
+const RELAY_BACKPRESSURE_POLL_MS = 25
+
+function sameTerminalFrameMeta(a, b) {
+	return a?.state === b?.state && a?.exitCode === b?.exitCode && a?.cols === b?.cols && a?.rows === b?.rows
+}
+
+function socketHasBackpressure(socket, nextBytes) {
+	if (!socket || typeof socket.outboundBytes !== 'number' || !Array.isArray(socket.outgoing)) return false
+	return socket.outboundBytes + nextBytes + 512 > RELAY_SOCKET_BACKPRESSURE_BYTES ||
+		socket.outgoing.length >= RELAY_SOCKET_BACKPRESSURE_MSGS
+}
+
+function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
+	const last = state.items[state.items.length - 1]
+	const canCoalesce = Boolean(
+		last && sameTerminalFrameMeta(last.payload, payload) &&
+		typeof last.payload?.data === 'string' && typeof payload?.data === 'string' &&
+		(last.bytes + chunkBytes <= MAX_RELAY_TERMINAL_COALESCE_BYTES ||
+			(state.items.length >= MAX_RELAY_TERMINAL_QUEUE && last.bytes + chunkBytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES)),
+	)
+	if (canCoalesce) {
+		last.payload = { ...payload, data: last.payload.data + payload.data }
+		last.bytes += chunkBytes
+		return
+	}
+	if (state.items.length >= MAX_RELAY_TERMINAL_QUEUE && state.items.length > 1) {
+		const dropped = state.items.shift()
+		if (dropped && sameTerminalFrameMeta(dropped.payload, state.items[0]?.payload) &&
+			state.items[0].bytes + dropped.bytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES) {
+			state.items[0].payload = { ...state.items[0].payload, data: dropped.payload.data + state.items[0].payload.data }
+			state.items[0].bytes += dropped.bytes
+		}
+	}
+	state.items.push({ payload, bytes: chunkBytes })
+}
+
+/** 实时 PTY 输出走 Relay 时先合并小分片并检测共享 Socket 水位背压，避免丢帧或撑爆 2MB 断连。 */
+export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, chargeStrict, assertAccess }) {
+	const termId = payload?.terminalId ?? '__default__'
+	const queues = device._terminalRelayQueues ??= new Map()
+	const state = queues.get(termId) ?? (() => { const entry = { items: [], running: false }; queues.set(termId, entry); return entry })()
+	const chunkBytes = Number.isSafeInteger(bytes) && bytes > 0 ? bytes : Buffer.byteLength(String(payload?.data ?? ''), 'utf8')
+	appendCoalescedTerminalChunk(state, payload, chunkBytes)
+	if (state.running) return
+	state.running = true
+	const startConn = bridge.billing?.connection?.(device.tokenId) ?? null
+	const isAlive = () => {
+		if (bridge.stopping || device.disposed || !device.active) return false
+		if (!startConn) return true
+		const cur = bridge.billing?.connection?.(device.tokenId) ?? null
+		return Boolean(cur && cur.routeId === startConn.routeId && cur.connectionGen === startConn.connectionGen)
+	}
+	const pump = async () => {
+		try {
+			while (state.items.length > 0 && isAlive()) {
+				const item = state.items[0]
+				while (isAlive() && socketHasBackpressure(device.socket, item.bytes)) {
+					await new Promise(resolve => {
+						const timer = setTimeout(resolve, RELAY_BACKPRESSURE_POLL_MS)
+						timer.unref?.()
+					})
+				}
+				if (!isAlive()) break
+				state.items.shift()
+				if (item.bytes > 0) await chargeStrict(bridge, device, 'down', item.bytes, { kind: 'remoteTerminal', requireCommercial: true, isCancelled: () => !isAlive() })
+				else await assertAccess(bridge, device, { requireCommercial: true })
+				if (!isAlive()) break
+				bridge.send(device, { event: 'narwal/remoteTerminalOutput', payload: item.payload })
+			}
+		} catch {
+			state.items.length = 0
+		} finally {
+			state.running = false
+			if (state.items.length > 0 && isAlive()) void pump()
+			else queues.delete(termId)
+		}
+	}
+	void pump()
 }

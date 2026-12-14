@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import {
 	BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError,
 } from './relay-billing.js'
+import { deliverTerminalOutputWithPump } from './relay-billing-route.js'
 
 const PROMPT_NAMESPACES = new Set(['session', 'conversation', 'chat', 'assistant', 'agent', 'turn'])
 const PROMPT_METHOD = /^(?:send|submit|prompt|message|turn|create|append|attach|run)/i
@@ -179,7 +180,6 @@ export async function chargeLocalWeb(bridge, device, direction, bytes) {
 const TERMINAL_RELAY_BATCH_BYTES = 16 * 1024
 const TERMINAL_RELAY_FLUSH_MS = 2500
 const TERMINAL_RELAY_MAX_RETRY_BYTES = 4 * 1024 * 1024
-const MAX_RELAY_OUTPUT_QUEUE = 64
 
 function terminalBucketKey(billing, pairId, direction) {
 	const conn = billing.connection?.(pairId)
@@ -329,29 +329,13 @@ export async function chargeTerminalRelayStrict(bridge, device, direction, bytes
 	}
 }
 
-/** 实时 PTY 输出走 Relay 时按设备串行先扣后发，绝不在未获配额前乐观发送。 */
+/** 实时 PTY 输出走 Relay 时先合并小分片并检测共享 Socket 水位背压，避免丢帧或撑爆 2MB 断连。 */
 export function deliverTerminalOutputOverRelay(bridge, device, payload, bytes) {
-	const pending = (device._terminalRelayOutCount ?? 0) + 1
-	if (pending > MAX_RELAY_OUTPUT_QUEUE) return
-	device._terminalRelayOutCount = pending
-	const startConn = bridge.billing?.connection?.(device.tokenId) ?? null
-	const isAlive = () => {
-		if (bridge.stopping || device.disposed || !device.active) return false
-		if (!startConn) return true
-		const cur = bridge.billing?.connection?.(device.tokenId) ?? null
-		return Boolean(cur && cur.routeId === startConn.routeId && cur.connectionGen === startConn.connectionGen)
-	}
-	const prev = device._terminalRelayOutChain ?? Promise.resolve()
-	const next = prev.catch(() => {}).then(async () => {
-		if (!isAlive()) return
-		if (bytes > 0) await chargeTerminalRelayStrict(bridge, device, 'down', bytes, { kind: 'remoteTerminal', requireCommercial: true, isCancelled: () => !isAlive() })
-		else await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
-		if (!isAlive()) return
-		bridge.send(device, { event: 'narwal/remoteTerminalOutput', payload })
-	}).catch(() => { /* quota exhausted, unattached route, or stale connection drops live frame */ }).finally(() => {
-		device._terminalRelayOutCount = Math.max(0, (device._terminalRelayOutCount ?? 1) - 1)
+	return deliverTerminalOutputWithPump({
+		bridge, device, payload, bytes,
+		chargeStrict: chargeTerminalRelayStrict,
+		assertAccess: assertBusinessAccessAsync,
 	})
-	device._terminalRelayOutChain = next
 }
 
 export async function flushTerminalRelayMeters(bridge, pairId = null) {

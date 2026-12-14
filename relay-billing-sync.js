@@ -8,6 +8,31 @@ import { selectedRoute } from './relay-access-session.js'
 import { revokeLocalWeb } from './local-web.js?websocket-preview'
 
 export const BILLING_NOTIFICATION = 'narwal.billing.entitlement'
+const DAY = 86_400_000
+
+async function syncAccessRouteLifecycle(relay, event) {
+	if (typeof relay?.access?.update !== 'function' || typeof relay?.access?.load !== 'function') return
+	const snapshot = event?.snapshot
+	const routeId = event?.routeId
+	if (!snapshot || !routeId) return
+	const nextRemoteState = snapshot.canRelay === true ? 'active' : 'paused'
+	const nextExpiresAt = snapshot.canRelay === true
+		? (snapshot.entitlementEndsAt ?? Date.now() + 3650 * DAY)
+		: null
+	await relay.access.update(() => relay.access.load(), current => {
+		const route = current?.accessRoutes?.[routeId]
+		if (!route) return current
+		const effectiveExpiresAt = nextExpiresAt !== null ? nextExpiresAt : route.expiresAt
+		if (route.remoteState === nextRemoteState && route.expiresAt === effectiveExpiresAt) return current
+		return {
+			...current,
+			accessRoutes: {
+				...current.accessRoutes,
+				[routeId]: { ...route, remoteState: nextRemoteState, expiresAt: effectiveExpiresAt },
+			},
+		}
+	})
+}
 
 function credentialsFor(relay, pairId) {
 	try {
@@ -61,6 +86,15 @@ export function notifyBilling(billing, pairId, adapter) {
 }
 
 export function createRelayBilling(relay) {
+	const lifecycleChains = new Map()
+	const runRouteSync = (pairId, task) => {
+		const prev = lifecycleChains.get(pairId) ?? Promise.resolve()
+		const next = prev.catch(() => {}).then(task).finally(() => {
+			if (lifecycleChains.get(pairId) === next) lifecycleChains.delete(pairId)
+		})
+		lifecycleChains.set(pairId, next)
+		return next
+	}
 	const billing = new RelayBilling({
 		http: relay.http,
 		credentials: pairId => credentialsFor(relay, pairId),
@@ -69,12 +103,25 @@ export function createRelayBilling(relay) {
 				try { revokeLocalWeb(relay.bridge, event.pairId, revocationTarget(event)) } catch { /* bridge may be tearing down */ }
 			}
 			if (event.type === 'entitlement' && event.current !== false) {
-				try {
-					if (event.snapshot?.canRelay === true) {
-						const record = relay.pairings?.paired?.(event.pairId)
-						if (record) relay.startDialer?.(record)
-					} else relay.dialer?.stop?.(event.pairId)
-				} catch { /* dialing is best-effort */ }
+				const applyDialerLifecycle = () => {
+					try {
+						if (event.snapshot?.canRelay === true) {
+							const record = relay.pairings?.paired?.(event.pairId)
+							if (record) relay.startDialer?.(record)
+						} else relay.dialer?.stop?.(event.pairId)
+					} catch { /* dialing is best-effort */ }
+				}
+				if (event.snapshot?.canRelay !== true) {
+					try { relay.dialer?.stop?.(event.pairId) } catch { /* dialing is best-effort */ }
+				}
+				if (typeof relay?.access?.update === 'function' && typeof relay?.access?.load === 'function') {
+					void runRouteSync(event.pairId, async () => {
+						await syncAccessRouteLifecycle(relay, event)
+						applyDialerLifecycle()
+					}).catch(() => { /* best-effort */ })
+				} else {
+					applyDialerLifecycle()
+				}
 			}
 			// 仅在 activated 后的权益/用量事件推送业务帧；rotation 只做旧代际撤销，绝不抢在 activated 之前发帧。
 			if (event.current !== false && event.type !== 'rotation') {

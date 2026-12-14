@@ -44,12 +44,12 @@ var import_react4 = __toESM(require("react"), 1);
 // ui/narwal/locale.js
 var en = {
   nav: "Narwal",
-  sectionDesc: "Pair the Narwal iOS app to drive this DeepSeek Harness from your phone.",
+  sectionDesc: "Pair the Narwal mobile app to drive this DeepSeek Harness from your phone.",
   addDevice: "Add device",
   emptyTitle: "No device paired yet",
   emptyDesc: "Generate a QR code, then scan it with Narwal on your phone.",
   emptyAction: "Generate pairing QR code",
-  downloadApp: "Download Narwal on the App Store",
+  downloadApp: "Download Narwal for your phone",
   devices: "Paired devices",
   pairingLimit: "All pairing slots are in use. Remove a device to pair another.",
   pairingFrozen: "Pairing service is still initializing, so new pairings are temporarily paused. Restart DSH to retry; existing devices stay connected.",
@@ -115,12 +115,12 @@ var en = {
 };
 var zh = {
   nav: "Narwal",
-  sectionDesc: "\u914D\u5BF9 Narwal iOS \u5BA2\u6237\u7AEF\uFF0C\u5728\u624B\u673A\u4E0A\u64CD\u63A7\u8FD9\u53F0 DeepSeek Harness\u3002",
+  sectionDesc: "\u914D\u5BF9 Narwal \u79FB\u52A8\u7AEF\uFF0C\u5728\u624B\u673A\u4E0A\u64CD\u63A7\u8FD9\u53F0 DeepSeek Harness\u3002",
   addDevice: "\u6DFB\u52A0\u8BBE\u5907",
   emptyTitle: "\u8FD8\u6CA1\u6709\u914D\u5BF9\u8BBE\u5907",
   emptyDesc: "\u751F\u6210\u4E8C\u7EF4\u7801\uFF0C\u7528\u624B\u673A\u4E0A\u7684 Narwal \u626B\u63CF\u5373\u53EF\u8FDE\u63A5\u3002",
   emptyAction: "\u751F\u6210\u914D\u5BF9\u4E8C\u7EF4\u7801",
-  downloadApp: "\u524D\u5F80 App Store \u4E0B\u8F7D Narwal",
+  downloadApp: "\u4E0B\u8F7D Narwal \u624B\u673A\u5BA2\u6237\u7AEF",
   devices: "\u5DF2\u914D\u5BF9\u8BBE\u5907",
   pairingLimit: "\u914D\u5BF9\u540D\u989D\u5DF2\u6EE1\u3002\u8BF7\u79FB\u9664\u4E00\u53F0\u8BBE\u5907\u540E\u518D\u6DFB\u52A0\u3002",
   pairingFrozen: "\u914D\u5BF9\u670D\u52A1\u6B63\u5728\u521D\u59CB\u5316\uFF0C\u6682\u65F6\u4E0D\u80FD\u65B0\u589E\u914D\u5BF9\u3002\u91CD\u542F DSH \u4F1A\u91CD\u8BD5\uFF1B\u5DF2\u914D\u5BF9\u8BBE\u5907\u4ECD\u53EF\u6B63\u5E38\u8FDE\u63A5\u3002",

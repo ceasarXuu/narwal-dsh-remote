@@ -147,7 +147,11 @@ export class RelayDialer {
 			const pairings = this.#pairings()
 			if (this.closed || entry.terminal || !pairings?.paired(record.id)) return
 			const target = this.#target(record)
-			if (!target || target.expiresAt <= this.now()) return
+			if (!target || target.expiresAt <= this.now()) {
+				entry.terminal = true
+				if (this.entries.get(record.id) === entry) this.entries.delete(record.id)
+				return
+			}
 			let socket
 			try {
 				socket = new this.bridge.deps.WS(target.url, {
