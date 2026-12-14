@@ -265,3 +265,326 @@ test('DSH <= 0.2.0 floor self-check: boots degraded upgrade-notice mode and retu
 	assert.equal(sent[0].error.details.currentDshVersion, '0.2.0-rc.2')
 	assert.equal(sent[0].error.details.minDshVersion, '0.2.1-rc.1')
 })
+
+test('DSH 0.3.0-rc.1 compatibility: manifest range, catalog shim, tools.getAll, and sessionProjections.getProjectionsFromCache', async () => {
+	const { readFileSync } = await import('node:fs')
+	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+	assert.equal(pkg.engines.dsh, '>=0.2.1-rc.1 <0.4.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.1-rc.1 <0.4.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-storage-domain'], '>=0.2.1-rc.1 <0.4.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-deepseek-auth'], '>=0.2.1-rc.1 <0.4.0-0')
+
+	const { isHostFloorCompatible, probeDshCapabilities } = await import('../dsh-compat.js')
+	const { handleDeviceFrame } = await import('../bridge-rpc.js')
+	const { attachTools, listAgentToolNames } = await import('../maid/host/tools.js')
+	const { createProjectEvidence } = await import('../maid/host/project-evidence.js')
+
+	const calls = []
+	const ctx030 = createMinimalCtx({
+		dshVersion: '0.3.0-rc.1',
+		hasModelController: true,
+		hasMaidServices: true,
+		invokeHandler: async req => {
+			calls.push(`${req.namespace}/${req.method}`)
+			return { providers: [{ id: 'dsh-030' }] }
+		},
+	})
+	assert.equal(isHostFloorCompatible(ctx030), true)
+	const caps = probeDshCapabilities(ctx030, { transport: 'direct', maidReady: true })
+	assert.equal(caps.modelCatalog, true)
+	assert.equal(caps.remoteTerminal, true)
+	assert.equal(caps.maid, true)
+
+	const { bridge, device, sent } = makeBridgeAndDevice(ctx030)
+	handleDeviceFrame(bridge, device, { id: 'r-030', ns: 'session', method: 'modelCatalog', args: {} })
+	await new Promise(resolve => setImmediate(resolve))
+	assert.deepEqual(calls, ['models/catalog'])
+	assert.equal(sent[0].ok, true)
+	assert.deepEqual(sent[0].value, { providers: [{ id: 'dsh-030' }] })
+
+	// DSH 0.3.0 removes ctx.tools.definitions(agent) and provides ctx.tools.getAll(agent)
+	assert.deepEqual(
+		listAgentToolNames({ getAll: () => [{ name: 'bash' }, { name: 'apply_patch' }, { name: 'bash' }] }, { id: 'a1' }),
+		['bash', 'apply_patch'],
+	)
+	assert.deepEqual(
+		listAgentToolNames({ definitions: () => [{ name: 'read' }] }, { id: 'a1' }),
+		['read'],
+	)
+	assert.deepEqual(
+		listAgentToolNames({ getAll: () => { throw new Error('TOOL_REGISTRY_UNAVAILABLE') } }, { id: 'a1' }),
+		[],
+	)
+
+	const registered = new Map()
+	const fakeAgent = {
+		id: 'sess-main',
+		session: { header: { cwd: '/tmp' }, snapshotEvents: () => [] },
+		ctx: {
+			tools: {
+				register: tool => { registered.set(tool.name, tool); return () => {} },
+				getAll: () => [{ name: 'bash' }, { name: 'apply_patch' }, { name: 'bash' }, { name: 'skill' }],
+			},
+			systemPrompt: { getSectionOrder: () => 10, section: () => () => {}, context: () => () => {} },
+			get: name => name === 'skills'
+				? { snapshot: async () => ({ complete: true, skills: [{ name: 'dsh-doc', invocation: { modelInvocable: true } }] }) }
+				: undefined,
+		},
+	}
+	const runtimeStub = {
+		main: 'sess-main',
+		settings: () => ({ sessionMessages: false }),
+		persona: { read: () => 'helpful' },
+		profile: { read: () => ({ name: 'Orica' }) },
+		workspaces: () => [],
+		memory: { search: async () => [] },
+		schedules: { available: () => false },
+		store: { root: '/tmp', read: () => ({ tasks: [], notes: [] }) },
+	}
+	const disposeTools = attachTools(fakeAgent, runtimeStub, { defineTool: def => def })
+	try {
+		const capTool = registered.get('maid_capabilities')
+		assert.ok(capTool, 'maid_capabilities should be registered')
+		const result = await capTool.execute({ query: '' }, { agent: fakeAgent })
+		assert.deepEqual(result.tools, ['apply_patch', 'bash', 'skill'])
+		assert.deepEqual(result.skills, ['dsh-doc'])
+	} finally {
+		await disposeTools()
+	}
+
+	// DSH 0.3.0 sessionProjections.getProjectionsFromCache supersedes sessionProjectionCache.cachedSnapshot
+	const ctxEvidence030 = {
+		workspaceRegistry: { list: () => [{ id: 'w1', title: 'W1', path: '/tmp', sessionIds: ['s1'] }] },
+		sessions: { get: () => undefined },
+		sessionPersistence: { stat: async () => ({ header: { id: 's1' }, revision: 'rev1', eventCount: undefined }) },
+		get: name => name === 'sessionProjections'
+			? { getProjectionsFromCache: () => ({ values: { title: 'Title 030' }, asOfSeq: 9 }) }
+			: undefined,
+	}
+	const ev030 = createProjectEvidence(ctxEvidence030, { read: () => ({ sessionId: 'main', tasks: [] }) })
+	const projects030 = await ev030.scan()
+	assert.equal(projects030[0].sources[0].title, 'Title 030')
+	assert.equal(projects030[0].sources[0].seq, 10)
+
+	// DSH 0.3.0 sessionProjections.getProjectionsFromCache falls back to lower-format title records
+	const ctxEvidence030Legacy = {
+		workspaceRegistry: { list: () => [{ id: 'w1', title: 'W1', path: '/tmp', sessionIds: ['s1b'] }] },
+		sessions: { get: () => undefined },
+		sessionPersistence: { stat: async () => ({ header: { id: 's1b' }, revision: 'rev1b', eventCount: undefined }) },
+		get: name => name === 'sessionProjections'
+			? {
+				getProjectionsFromCache: (_header, keys, options) => {
+					if (options?.acceptLowerFormatVersion === true && Array.isArray(keys) && keys.includes('title')) {
+						return { values: { title: 'Legacy 02x Title' }, asOfSeq: 3 }
+					}
+					return undefined
+				},
+			}
+			: undefined,
+	}
+	const ev030Legacy = createProjectEvidence(ctxEvidence030Legacy, { read: () => ({ sessionId: 'main', tasks: [] }) })
+	const projects030Legacy = await ev030Legacy.scan()
+	assert.equal(projects030Legacy[0].sources[0].title, 'Legacy 02x Title')
+	assert.equal(projects030Legacy[0].sources[0].seq, 4)
+
+	// DSH 0.2.x fallback to sessionProjectionCache.cachedSnapshot remains intact
+	const ctxEvidence02x = {
+		workspaceRegistry: { list: () => [{ id: 'w1', title: 'W1', path: '/tmp', sessionIds: ['s2'] }] },
+		sessions: { get: () => undefined },
+		sessionPersistence: { stat: async () => ({ header: { id: 's2' }, revision: 'rev2', eventCount: undefined }) },
+		get: name => name === 'sessionProjectionCache'
+			? { cachedSnapshot: () => ({ values: { title: 'Title 02x' }, asOfSeq: 4 }) }
+			: undefined,
+	}
+	const ev02x = createProjectEvidence(ctxEvidence02x, { read: () => ({ sessionId: 'main', tasks: [] }) })
+	const projects02x = await ev02x.scan()
+	assert.equal(projects02x[0].sources[0].title, 'Title 02x')
+
+	// Embedded agent-team handles ctx.tools.getAll without ctx.tools.definitions
+	const { registerHooks } = await import('node:module')
+	const stubUrl = 'data:text/javascript,' + encodeURIComponent(
+		'export const defineDomain = spec => spec; export const domainTable = schema => schema;',
+	)
+	const storageHook = registerHooks({
+		resolve(specifier, context, nextResolve) {
+			if (specifier === '@deepseek-ai/dsh-storage-domain') {
+				return { shortCircuit: true, url: stubUrl }
+			}
+			return nextResolve(specifier, context)
+		},
+	})
+	let teamMod
+	try {
+		teamMod = await import('../agent-team/lib/index.js')
+	} finally {
+		storageHook.deregister?.()
+	}
+	const { Context } = await import('@deepseek-ai/cordis')
+	const TeamPlugin = teamMod.default
+	const makeTable = initial => {
+		const map = new Map(initial)
+		return {
+			entries: () => map.entries(),
+			get: key => map.get(key),
+			put: async (key, value) => { map.set(key, value) },
+			delete: async key => { map.delete(key) },
+			update: async (key, updater) => { map.set(key, updater(map.get(key))) },
+		}
+	}
+	const snapshot = {
+		team: {
+			id: 'team-1',
+			revision: 1,
+			name: 'T1',
+			roles: [{
+				id: 'worker-1',
+				name: 'Worker',
+				kind: 'worker',
+				description: 'Worker role',
+				models: [],
+				maxInstances: 1,
+				promptOverride: null,
+				preferredSkills: [],
+			}],
+		},
+		generation: 'gen-1',
+		prompts: {},
+	}
+	const tables = {
+		teams: makeTable(),
+		snapshots: makeTable([['team-root-1', snapshot], ['gen-1', snapshot]]),
+		bindings: makeTable([['team-worker-1', { rootId: 'team-root-1', roleId: 'worker-1', generation: 'gen-1' }]]),
+	}
+	const root = new Context()
+	root.provide('agents', { list: () => [], get: () => undefined })
+	root.provide('agentPresets', { acquireScope: async () => ({ key: 'team', [Symbol.asyncDispose]: async () => {} }) })
+	root.provide('agentTeams', { setEnabled: async () => {}, isEnabled: () => true, listTasks: () => [] })
+	root.provide('llm', {})
+	root.provide('sessionController', {})
+	root.provide('skills', { list: async () => [] })
+	root.provide('sessions', { get: () => undefined, flush: async () => {} })
+	root.provide('storageDomain', { open: async () => ({ table: name => tables[name], close: async () => {} }) })
+	root.provide('subagents', {})
+	root.provide('systemPrompt', { getSectionOrder: () => 10, section: () => () => {} })
+	root.provide('tools', { register: () => () => {} })
+	root.provide('typert', {})
+	root.provide('workspaceRegistry', { get: () => undefined })
+	const teamFork = root.plugin(TeamPlugin)
+	await teamFork.await()
+	try {
+		const pluginInstance = root.get('teamConfig')
+		assert.ok(pluginInstance?.runtime, 'AgentTeamConfig runtime should initialize on Cordis context')
+		const restrictedTo = []
+		const guarded = []
+		const teamAgent = {
+			id: 'team-worker-1',
+			model: { current: () => undefined, select: () => {} },
+			ctx: {
+				tools: {
+					getAll: () => [{ name: 'bash' }, { name: 'apply_patch' }, { name: 'team_spawn' }, { name: 'list_agents' }, { name: 'team_spawn' }],
+					restrict: opts => { restrictedTo.push(opts); return () => {} },
+					guard: fn => { guarded.push(fn); return () => {} },
+				},
+				systemPrompt: { getSectionOrder: () => 10, section: () => () => {} },
+				on: () => () => {},
+			},
+		}
+		await pluginInstance.runtime.attach(teamAgent, false)
+		assert.equal(restrictedTo.length, 1)
+		assert.deepEqual(restrictedTo[0].allow, ['bash', 'apply_patch', 'list_agents'])
+		assert.equal(guarded.length, 1)
+	} finally {
+		await teamFork.dispose()
+	}
+})
+
+test('DSH 0.3.0 staggered boot: Maid waits for sessionController and injects all MAID_SESSION_SERVICES', async t => {
+	const { mkdtempSync: mkdtemp } = await import('node:fs')
+	const { Context } = await import('@deepseek-ai/cordis')
+	const ws = await import('ws')
+	const { start } = await import('../impl.js')
+
+	const prevProfileHome = process.env.NARWAL_PROFILE_HOME
+	const staggeredHome = mkdtemp(join(PROFILE_HOME, 'staggered-'))
+	process.env.NARWAL_PROFILE_HOME = staggeredHome
+	const port = await freePort()
+
+	const ctx = new Context()
+	ctx.provide('dshVersion', '0.3.0-rc.1')
+	ctx.provide('profileContext', { dir: staggeredHome })
+	ctx.provide('webServer', { register: () => () => {}, port: 3000 })
+	ctx.provide('connection', {
+		createPeer: () => ({ dispose() {} }),
+		createSharedFetchHandler: () => async () => ({ ok: true }),
+	})
+	ctx.provide('typertGateway', {
+		invoke: async () => ({ ok: true }),
+		getPendingRemoteEvents: () => [],
+		onRemoteEvent: () => () => {},
+	})
+
+	const handle = await start(ctx, { port }, {
+		ws,
+		maid: { defineTool: d => d },
+		version: '0.6.6',
+		updates: null,
+	})
+	t.after(async () => {
+		try {
+			await handle.stop()
+		} finally {
+			await ctx.stop?.()
+			process.env.NARWAL_PROFILE_HOME = prevProfileHome
+		}
+	})
+
+	assert.equal(ctx.get('maidConversation'), undefined)
+	assert.equal(handle.bridge.maidIncompatible, true)
+
+	// Stage 2: provide workspaceRegistry & remaining session services, intentionally omitting sessionController
+	const liveSessions = new Map()
+	ctx.provide('agents', { list: () => [], get: () => undefined })
+	ctx.provide('workspaceRegistry', { list: () => [], get: () => undefined, archivedSessionIds: [], unarchiveSession: async () => {} })
+	ctx.provide('sessions', { get: id => liveSessions.get(id), flush: async () => true })
+	ctx.provide('sessionPersistence', { stat: async id => (liveSessions.has(id) ? { header: { id } } : undefined) })
+	ctx.provide('sessionQuery', { observeSession: async () => ({ events: [], [Symbol.dispose]() {} }) })
+
+	for (let i = 0; i < 10; i += 1) {
+		await new Promise(resolve => setImmediate(resolve))
+	}
+	assert.equal(ctx.get('maidConversation'), undefined, 'Maid must wait for sessionController before mounting')
+	assert.equal(handle.bridge.maidIncompatible, true)
+
+	// Stage 3: sessionController arrives later (mirrors DSH 0.3.0-rc.1 boot order)
+	ctx.provide('sessionController', {
+		create: async ({ sessionId }) => {
+			liveSessions.set(sessionId, { id: sessionId, header: {}, snapshotEvents: () => [] })
+			return { sessionId }
+		},
+		resolveAgent: async sessionId => ({
+			agent: { id: sessionId, session: { header: {} } },
+		}),
+		list: async () => ({ items: [] }),
+		prompt: async () => ({ accepted: true }),
+		cancel: async () => {},
+	})
+
+	const deadline = Date.now() + 5000
+	while ((!ctx.get('maidConversation') || handle.bridge.maidIncompatible !== false) && Date.now() < deadline) {
+		await new Promise(resolve => setTimeout(resolve, 20))
+	}
+
+	const maid = ctx.get('maidConversation')
+	assert.ok(maid, 'maidConversation should be provided once sessionController is available')
+	assert.equal(handle.bridge.maidIncompatible, false)
+
+	const res = await fetch(`http://127.0.0.1:${port}/stats`)
+	assert.equal(res.status, 200)
+	const stats = await res.json()
+	assert.equal(stats.compat.capabilities.maid, true)
+	assert.equal(stats.compat.degradedFeatures.includes('maid'), false)
+
+	const prepared = await maid.prepare()
+	assert.equal(typeof prepared.sessionId, 'string')
+	assert.ok(prepared.sessionId.length > 0)
+})

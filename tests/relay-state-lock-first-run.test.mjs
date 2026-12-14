@@ -7,6 +7,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { KERNEL_GUARD_SUPPORTED } from '../relay-lock.js'
 import { acquireFileLockSync, FileLockTimeoutError, withStateLock } from '../relay-pairing-store.js'
 import { RelayAccessStore } from '../relay-access-store.js'
 import { preparePairingUpgrade } from '../relay-pairing-migration.js'
@@ -17,6 +18,7 @@ import {
 } from './helpers/relay-state-fixtures.mjs'
 
 test('共享锁：空锁/半写协调文件都不再永久阻塞，接管进程硬崩后可重入', async t => {
+	if (!KERNEL_GUARD_SUPPORTED) { t.skip('kernel takeover guard unavailable on this platform'); return }
 	const { dir } = await fixture(t)
 	const lockPath = join(dir, 'state.lock')
 
@@ -143,6 +145,7 @@ test('待领材料：锁内用新时钟复核过期，请求时有效但拿锁�
  * 3. 双进程争用时只有一个进入临界区。
  */
 test('锁互斥：接管后必须重新发布，持锁期间锁文件存在，双进程只有一个进入临界区', async t => {
+	if (!KERNEL_GUARD_SUPPORTED) { t.skip('kernel takeover guard unavailable on this platform'); return }
 	const { dir } = await fixture(t)
 	const lockPath = join(dir, 'state.lock')
 
@@ -189,6 +192,7 @@ await withStateLock(M.lockPath, async () => {
 })
 
 test('锁接手：SIGKILL 命中真实接管窗口（删旧锁前/后）都不出现双持', async t => {
+	if (!KERNEL_GUARD_SUPPORTED) { t.skip('kernel takeover guard unavailable on this platform'); return }
 	for (const point of ['beforeLockRemove', 'afterLockRemove']) {
 		const { dir } = await fixture(t)
 		const lockPath = join(dir, 'state.lock')
@@ -217,6 +221,7 @@ acquireFileLockSync(M.lockPath, { waitMs: 500, hooks: { [M.point]: () => process
 })
 
 test('锁争用：4 个子进程同时抢一把 SIGKILL 死锁，零双持且互斥进入', async t => {
+	if (!KERNEL_GUARD_SUPPORTED) { t.skip('kernel takeover guard unavailable on this platform'); return }
 	const { dir } = await fixture(t)
 	const lockPath = join(dir, 'state.lock')
 	const counter = join(dir, 'entered.log')

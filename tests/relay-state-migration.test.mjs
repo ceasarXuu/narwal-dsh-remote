@@ -7,6 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { KERNEL_GUARD_SUPPORTED } from '../relay-lock.js'
 import { RelayPairingStore, withStateLock, writeFileDurableSync, acquireFileLockSync, FileLockTimeoutError } from '../relay-pairing-store.js'
 import { ACCESS_STATES, RelayAccessStore, canonicalOrigin, emptyAccessState, emptyWatermark, newAuthorityId, validateAccessState } from '../relay-access-store.js'
 import { BACKUP_FILE, commitPairingUpgrade, preparePairingUpgrade, readDesktopRelayState, readLegacyPendingPhone } from '../relay-pairing-migration.js'
@@ -81,7 +82,7 @@ test('access-v1：0700/0600、format 1、水位同事务、revision 串行与防
 	}
 	const saved = readJson(accessFile(profile))
 	assert.deepEqual([Object.keys(saved).sort(), saved.format, saved.migration, saved.policy, saved.targetOrigin],
-	[['accessRoutes', 'accountsByOrigin', 'devices', 'format', 'migration', 'pendingOps', 'policy', 'receipts', 'revocations', 'targetOrigin'], 1, null, { enabled: false, defaultAllowRelay: false }, null])
+	[['accessRoutes', 'accountsByOrigin', 'devices', 'format', 'migration', 'pendingOps', 'policy', 'receipts', 'revocations', 'targetOrigin'], 1, null, { enabled: true, defaultAllowRelay: true }, null])
 	const watermark = readJson(watermarkFile(profile))
 	assert.deepEqual([watermark.commitSeq, watermark.accessSha256, store.verify().format, emptyWatermark()], [1, sha256(readFileSync(accessFile(profile))), 1,
 		{ format: 1, commitSeq: 0, transactionId: null, accessSha256: null, bindings: {} }])
@@ -108,7 +109,7 @@ test('access-v1：0700/0600、format 1、水位同事务、revision 串行与防
 	await rejectsCode(replace({ ...current, revision: 1 }), 'ACCESS_REVISION_CONFLICT')
 	await rejectsCode(replace({ ...current, authorityId: newAuthorityId() }), 'ACCESS_AUTHORITY_CONFLICT')
 	assert.equal(read().authorityId, current.authorityId)
-	writeFileSync(accessFile(profile), JSON.stringify({ ...saved, policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: ORIGIN }), { mode: 0o600 })
+	writeFileSync(accessFile(profile), JSON.stringify({ ...saved, policy: { enabled: false, defaultAllowRelay: false }, targetOrigin: ORIGIN }), { mode: 0o600 })
 	throwsCode(() => store.verify(), 'ACCESS_RESET_REQUIRED')
 	await rejectsCode(store.update(() => store.load(), state => ({ state: { ...state } })), 'ACCESS_RESET_REQUIRED')
 	rmSync(watermarkFile(profile))
@@ -256,14 +257,17 @@ test('落盘边界：逐写点崩溃不丢内容，软链接/越权路径被拒�
 	writeFileSync(lockPath, `${process.pid}\n`, { mode: 0o600 })
 	assert.throws(() => acquireFileLockSync(lockPath, { waitMs: 50 }), FileLockTimeoutError)
 	assert.equal(readText(lockPath), `${process.pid}\n`)
-	// 空锁是「wx 建文件后写 PID 前」的崩溃残留，按无主接管而不是永久阻塞。
-	writeFileSync(lockPath, '', { mode: 0o600 })
-	acquireFileLockSync(lockPath, { waitMs: 50 })()
-	assert.equal(existsSync(lockPath), false)
-	writeFileSync(lockPath, '999999\n', { mode: 0o600 })
-	acquireFileLockSync(lockPath, { waitMs: 50 })()
-	// 内核守卫文件是持久的（只释放锁、不删文件）：它不得被当成锁名本身。
-	assert.deepEqual([existsSync(lockPath), readdirSync(dir).some(name => name.endsWith('.tmp'))], [false, false])
+	// 空锁/死锁接管仅在具备内核级接管互斥的平台启用（Linux 无 BSD O_EXLOCK 保护，拒绝自动强删）。
+	if (KERNEL_GUARD_SUPPORTED) {
+		// 空锁是「wx 建文件后写 PID 前」的崩溃残留，按无主接管而不是永久阻塞。
+		writeFileSync(lockPath, '', { mode: 0o600 })
+		acquireFileLockSync(lockPath, { waitMs: 50 })()
+		assert.equal(existsSync(lockPath), false)
+		writeFileSync(lockPath, '999999\n', { mode: 0o600 })
+		acquireFileLockSync(lockPath, { waitMs: 50 })()
+		// 内核守卫文件是持久的（只释放锁、不删文件）：它不得被当成锁名本身。
+		assert.deepEqual([existsSync(lockPath), readdirSync(dir).some(name => name.endsWith('.tmp'))], [false, false])
+	}
 	const linked = await fixture(t)
 	const elsewhere = join(linked.profile, 'elsewhere.json')
 	writeFileSync(elsewhere, JSON.stringify(format2State()), { mode: 0o600 })
@@ -350,7 +354,9 @@ test('崩溃窗口：迁移备份/提交点与 access 发布事务逐写点崩�
 		{ name: 'publishAfterWatermark', target: accessFile, expect: 'frontRoll' }, { name: 'publishAfterRename', target: accessFile, expect: 'published' },
 		{ name: 'publishAfterDirSync', target: accessFile, expect: 'published' }]
 	for (const { name, target, expect } of windows) {
-		const { profile } = await accessProfile(t)
+		const { profile, store: initStore } = await accessProfile(t)
+		await initStore.update(() => initStore.load(), current => ({ state: { ...current, policy: { enabled: false, defaultAllowRelay: false } } }))
+		const baseSeq = readJson(watermarkFile(profile)).commitSeq
 		const before = sha256(readFileSync(accessFile(profile)))
 		const hooks = crashHooks(target, name)
 		const store = new RelayAccessStore(profile, { hooks })
@@ -358,17 +364,18 @@ test('崩溃窗口：迁移备份/提交点与 access 发布事务逐写点崩�
 		assert.ok(hooks.hits.some(hit => hit.startsWith(`${name}:`)), `钩子必须命中 ${name}`)
 		const watermark = readJson(watermarkFile(profile))
 		if (expect === 'published') { // rename 已生效：提交点属于新内容，水位与之吻合。
-			assert.deepEqual([watermark.commitSeq, watermark.accessSha256, store.verify().policy.enabled], [2, sha256(readFileSync(accessFile(profile))), true])
+			assert.deepEqual([watermark.commitSeq, watermark.accessSha256, store.verify().policy.enabled], [baseSeq + 1, sha256(readFileSync(accessFile(profile))), true])
 		} else if (expect === 'frontRoll') { // 水位已 durable、rename 未完成：verify 只读不得 rename，只有 repair() 持锁前滚。
 			assert.deepEqual([sha256(readFileSync(accessFile(profile))), store.verify().policy.enabled], [before, true], 'verify 不得在锁外前滚')
 			await store.repair()
-			assert.deepEqual([watermark.commitSeq, store.verify().policy.enabled, sha256(readFileSync(accessFile(profile)))], [2, true, watermark.accessSha256])
+			assert.deepEqual([watermark.commitSeq, store.verify().policy.enabled, sha256(readFileSync(accessFile(profile)))], [baseSeq + 1, true, watermark.accessSha256])
 		} else { // 水位尚未提交：不得凭候选对外宣称已启用。
-			assert.deepEqual([watermark.commitSeq, sha256(readFileSync(accessFile(profile))), store.verify().policy.enabled], [1, before, false])
+			assert.deepEqual([watermark.commitSeq, sha256(readFileSync(accessFile(profile))), store.verify().policy.enabled], [baseSeq, before, false])
 		}
 	}
 })
 test('硬崩：独立进程被 SIGKILL 后重开只前滚精确匹配的候选/账号 journal', async t => {
+	if (!KERNEL_GUARD_SUPPORTED) { t.skip('kernel takeover guard unavailable on this platform'); return }
 	const publish = await tempProfile(t)
 	crashProcess(publish, 'crash-writer.mjs', SCRIPT_PUBLISH)
 	const watermark = readJson(watermarkFile(publish))

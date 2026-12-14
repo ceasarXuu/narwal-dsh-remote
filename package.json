@@ -18,7 +18,7 @@
     "ios"
   ],
   "engines": {
-    "dsh": ">=0.2.1-rc.1 <0.3.0-0",
+    "dsh": ">=0.2.1-rc.1 <0.4.0-0",
     "node": "^24.22.3 || >=26.13.1"
   },
   "dependencies": {
@@ -35,9 +35,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=3.0.0",
-    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.1-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-storage-domain": ">=0.2.1-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-deepseek-auth": ">=0.2.1-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-storage-domain": ">=0.2.1-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-typert-protocol": ">=0.1.0"
   },
   "peerDependenciesMeta": {

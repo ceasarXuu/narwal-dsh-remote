@@ -640,9 +640,15 @@ export async function start(ctx, config, runtime) {
 					}
 				})
 			}
-			try {
-				ctx.logger?.('narwal-server')?.warn?.('Narwal assistant services unavailable on this DSH version; continuing with core bridge only')
-			} catch { /* ignore */ }
+			if (maidInjectDispose) {
+				try {
+					ctx.logger?.('narwal-server')?.info?.('Deferring Narwal assistant mount until DSH session services are ready')
+				} catch { /* ignore */ }
+			} else {
+				try {
+					ctx.logger?.('narwal-server')?.warn?.('Narwal assistant services unavailable on this DSH version; continuing with core bridge only')
+				} catch { /* ignore */ }
+			}
 		}
 		bridge = await build(ctx, config, runtime)
 		// 同时交出运行时句柄：诊断与集成测试需要只读地看 relay/配对状态。

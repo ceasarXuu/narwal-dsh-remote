@@ -127,6 +127,7 @@ function routeCall(server, path) { return server.state.calls.filter(call => call
 test('兑换 → 建路 → 暂停（先停 socket）→ 恢复沿用同一路由 → 三种换密', async t => {
 	const server = await startR3(t)
 	const { store, controller, dialer, dir } = await controllerFixture(t, server)
+	await controller.setEnabled(false)
 	const redeemed = await controller.redeem(server.state.invite, { origin: server.url })
 	assert.deepEqual([redeemed.ok, redeemed.targetOrigin, redeemed.account.ownerId, redeemed.account.verificationState], [true, server.url, 'owner_1', 'verified'])
 	// R3 的 active 只映射为本地 reachable；quota 投影不含上游 reason。
@@ -194,6 +195,7 @@ test('兑换 → 建路 → 暂停（先停 socket）→ 恢复沿用同一路�
 test('丢回包：兑换走 accounts/recover，建路走 operations/recover，结果仍按当前绑定发布', async t => {
 	const server = await startR3(t)
 	const { store, controller } = await controllerFixture(t, server)
+	await controller.setEnabled(false)
 	server.control.drop.add('/v3/accounts/redeem')
 	const redeemed = await controller.redeem(server.state.invite, { origin: server.url })
 	assert.equal(redeemed.ok, true)

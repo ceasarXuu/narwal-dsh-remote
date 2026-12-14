@@ -64,8 +64,8 @@ export const TOOL_DISPLAY_NAMES = Object.freeze({
 	'command-code': 'Command Code',
 })
 
-const SPINNER_CHARS_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷✳⠐⠂⠄⡀⢀⠠]/
-const LEADING_SPINNER_RE = /^[\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷✳⠐⠂⠄⡀⢀⠠•·▶▷▸►✦✧]+/
+const SPINNER_CHARS_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷⠁⠂⠄⡀⢀⠠⠐⠈]/
+const LEADING_SPINNER_RE = /^[\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒⣾⣽⣻⢿⡿⣟⣯⣷⠁⠂⠄⡀⢀⠠⠐⠈✳•·▶▷▸►✦✧]+/
 const REQUEST_RE = /(permission|approval|approve|authorize|needs? input|waiting for|confirm|question|blocked)/i
 const ERROR_RE = /(error|failed|failure)/i
 const OSC99_ID_RE = /^[a-zA-Z0-9_+.-]+$/
@@ -76,6 +76,15 @@ const LONG_RUNNING_THRESHOLD_MS = 50
 const AGENT_OUTPUT_QUIET_MS = 2400
 const AGENT_STARTUP_GRACE_MS = 750
 const INPUT_ECHO_GRACE_MS = 220
+const RESIZE_GRACE_MS = 450
+const TITLE_SPINNER_COMPLETE_MIN_MS = 500
+const FALLBACK_BURST_WINDOW_MS = 1500
+const FALLBACK_BURST_SINGLE_CHARS = 80
+const FALLBACK_BURST_MULTI_MIN_CHARS = 16
+const FALLBACK_BURST_MULTI_TOTAL_CHARS = 40
+const MAX_PROGRAM_STATES = 32
+const OSC_7501_CAPABILITIES = '?:states=idle,working,done,blocked,error:kinds=permission,question,auth'
+const VALID_PROGRAM_STATES = new Set(['idle', 'working', 'done', 'blocked', 'error', 'clear'])
 
 function decodeB64Utf8(raw) {
 	if (typeof raw !== 'string') return ''
@@ -209,6 +218,7 @@ export class TerminalSignals {
 		onUpdate,
 		onBootReady,
 		onAgentEvent,
+		onProtocolReply,
 	} = {}) {
 		this.windowsPaths = windowsPaths
 		this.workingDirectory = initialCwd
@@ -217,6 +227,7 @@ export class TerminalSignals {
 		this.onUpdate = typeof onUpdate === 'function' ? onUpdate : null
 		this.onBootReady = typeof onBootReady === 'function' ? onBootReady : null
 		this.onAgentEvent = typeof onAgentEvent === 'function' ? onAgentEvent : null
+		this.onProtocolReply = typeof onProtocolReply === 'function' ? onProtocolReply : null
 
 		this.terminalTitle = ''
 		this.lastCompletedCommand = null
@@ -233,10 +244,20 @@ export class TerminalSignals {
 		this._listenerAgent = null
 		this._programAgent = null
 		this._programState = null
+		this._osc7501Active = false
+		this._programStates = new Map()
+		this._programStateSeq = 0
+		this._progressState = null
 		this._titleInferredTool = null
 		this._titleSpinnerActive = false
+		this._titleSpinnerStartedAt = null
 		this._outputBurstActive = false
 		this._lastInputAt = 0
+		this._lastResizeAt = 0
+		this._lastFallbackVisible = ''
+		this._fallbackBurstHits = 0
+		this._fallbackBurstChars = 0
+		this._fallbackBurstWindowStart = 0
 		this._rich = false
 		this._blocked = false
 		this._notificationState = null
@@ -286,6 +307,10 @@ export class TerminalSignals {
 	}
 
 	get turnRunning() {
+		if (this._rich || this._osc7501Active || this._progressState !== null) {
+			return this.activityState === 'running'
+		}
+		if (this._blocked || this._notificationState === 'request') return false
 		return this._turnStartedAt !== null || this._titleSpinnerActive || this._outputBurstActive
 	}
 
@@ -326,20 +351,27 @@ export class TerminalSignals {
 	}
 
 	get activityState() {
-		const tool = this.currentTool
-		if (this._blocked || this._programState === 'blocked' || this._notificationState === 'request') {
+		if (
+			this._blocked ||
+			this._programState === 'blocked' ||
+			this._progressState === 'blocked' ||
+			this._notificationState === 'request'
+		) {
 			return 'waiting'
 		}
-		if (this._programState === 'error' || this._notificationState === 'error') {
+		if (this._programState === 'error' || this._progressState === 'error' || this._notificationState === 'error') {
 			return 'error'
 		}
-		if (tool) {
-			// Known Agent CLI running inside terminal
-			if (this._rich || this._programState !== null) {
-				if (this._turnStartedAt !== null || this._programState === 'working') return 'running'
-				return 'idle'
-			}
-			// Fallback for Agent CLIs without OSC 7501 / Warp protocol (e.g. pi, omp, opencode, agy, gemini)
+		if (this._rich || this._osc7501Active) {
+			return (this._programState === 'working' || (this._rich && this._turnStartedAt !== null))
+				? 'running'
+				: 'idle'
+		}
+		if (this._progressState !== null) {
+			return this._progressState === 'working' ? 'running' : 'idle'
+		}
+		if (this.currentTool) {
+			// Fallback for Agent CLIs without OSC 7501 / Warp / OSC 9;4 protocol
 			if (this._titleSpinnerActive || this._outputBurstActive) return 'running'
 			return 'idle'
 		}
@@ -398,6 +430,10 @@ export class TerminalSignals {
 		return dirBase || shellBase || 'Terminal'
 	}
 
+	noteResize() {
+		this._lastResizeAt = Date.now()
+	}
+
 	noteUserInput() {
 		this._lastInputAt = Date.now()
 		let changed = false
@@ -405,7 +441,13 @@ export class TerminalSignals {
 			this._attentionEvent = null
 			changed = true
 		}
-		if (this._blocked && !this._rich && this._programState !== 'blocked') {
+		if (
+			this._blocked &&
+			!this._rich &&
+			!this._osc7501Active &&
+			this._programState !== 'blocked' &&
+			this._progressState !== 'blocked'
+		) {
 			this._blocked = false
 			if (this._notificationState === 'request') this._notificationState = null
 			changed = true
@@ -429,9 +471,19 @@ export class TerminalSignals {
 		this.#clearNotification()
 		this._programAgent = null
 		this._programState = null
+		this._osc7501Active = false
+		this._programStates.clear()
+		this._programStateSeq = 0
+		this._progressState = null
 		this._titleInferredTool = null
 		this._titleSpinnerActive = false
+		this._titleSpinnerStartedAt = null
 		this._outputBurstActive = false
+		this._lastResizeAt = 0
+		this._lastFallbackVisible = ''
+		this._fallbackBurstHits = 0
+		this._fallbackBurstChars = 0
+		this._fallbackBurstWindowStart = 0
 		if (this._quietTimer) {
 			clearTimeout(this._quietTimer)
 			this._quietTimer = null
@@ -488,7 +540,7 @@ export class TerminalSignals {
 			}
 			if (this._state === 3) {
 				if (unit === 92) {
-					this.#finishOsc()
+					this.#finishOsc('\x1b\\')
 					continue
 				}
 				if (unit === 93) {
@@ -500,7 +552,7 @@ export class TerminalSignals {
 				this._state = 2
 			}
 			if (unit === 7) {
-				this.#finishOsc()
+				this.#finishOsc('\x07')
 			} else if (unit === 27) {
 				this._state = 3
 			} else {
@@ -517,23 +569,48 @@ export class TerminalSignals {
 			}
 		}
 
-		// Universal TUI activity fallback for Agent CLIs that don't emit OSC 7501 or Warp rich events
-		if (this.currentTool && !this._rich && this._programState === null) {
+		// Tier 4 fallback: burst-filtered activity detection for Agent CLIs without OSC 7501 / hooks / OSC 9;4 / title spinners
+		if (this.currentTool && !this._rich && !this._osc7501Active && this._progressState === null && !this._titleSpinnerActive) {
 			const now = Date.now()
 			const startedLongEnough = this._commandStartedAt !== null && (now - this._commandStartedAt > AGENT_STARTUP_GRACE_MS)
 			const pastEcho = (now - this._lastInputAt) > INPUT_ECHO_GRACE_MS
-			if (startedLongEnough && pastEcho) {
+			const pastResize = (now - this._lastResizeAt) > RESIZE_GRACE_MS
+			if (startedLongEnough && pastEcho && pastResize) {
 				const visible = chunk.replace(ANSI_STRIP_RE, '').trim()
-				if (visible.length >= 12) {
-					this._outputBurstActive = true
-					if (this._quietTimer) clearTimeout(this._quietTimer)
-					this._quietTimer = setTimeout(() => {
-						this._quietTimer = null
-						if (this._outputBurstActive) {
-							this._outputBurstActive = false
-							this.#emitIfChanged()
+				if (visible && visible !== this._lastFallbackVisible) {
+					this._lastFallbackVisible = visible
+					let triggered = false
+					if (this._outputBurstActive) {
+						if (visible.length >= 12) triggered = true
+					} else if (visible.length >= FALLBACK_BURST_SINGLE_CHARS) {
+						triggered = true
+					} else if (visible.length >= FALLBACK_BURST_MULTI_MIN_CHARS) {
+						if (this._fallbackBurstWindowStart === 0 || (now - this._fallbackBurstWindowStart) > FALLBACK_BURST_WINDOW_MS) {
+							this._fallbackBurstWindowStart = now
+							this._fallbackBurstHits = 1
+							this._fallbackBurstChars = visible.length
+						} else {
+							this._fallbackBurstHits += 1
+							this._fallbackBurstChars += visible.length
 						}
-					}, AGENT_OUTPUT_QUIET_MS)
+						if (this._fallbackBurstHits >= 2 && this._fallbackBurstChars >= FALLBACK_BURST_MULTI_TOTAL_CHARS) {
+							triggered = true
+						}
+					}
+					if (triggered) {
+						this._outputBurstActive = true
+						if (this._quietTimer) clearTimeout(this._quietTimer)
+						this._quietTimer = setTimeout(() => {
+							this._quietTimer = null
+							this._fallbackBurstHits = 0
+							this._fallbackBurstChars = 0
+							this._fallbackBurstWindowStart = 0
+							if (this._outputBurstActive) {
+								this._outputBurstActive = false
+								this.#emitIfChanged()
+							}
+						}, AGENT_OUTPUT_QUIET_MS)
+					}
 				}
 			}
 		}
@@ -587,7 +664,6 @@ export class TerminalSignals {
 			this.#clearNotification()
 			this._notificationState = 'working'
 		}
-		this._programState = 'working'
 		this._blocked = false
 		if (this._turnStartedAt === null) {
 			this._turnStartedAt = Date.now()
@@ -670,11 +746,15 @@ export class TerminalSignals {
 		this._body = ''
 	}
 
-	#finishOsc() {
+	#finishOsc(terminator = '\x07') {
 		const body = this._discard ? '' : this._body
 		this.#resetOsc()
 		if (!body) return
 
+		if (body === '7501;?') {
+			this.onProtocolReply?.(`\x1b]7501;${OSC_7501_CAPABILITIES}${terminator}`)
+			return
+		}
 		if (body.startsWith('7501;')) {
 			this.#handleProgramStatus(body.slice(5))
 			return
@@ -683,8 +763,12 @@ export class TerminalSignals {
 			this.#handleShellLifecycle(body)
 			return
 		}
+		if (body.startsWith('9;4;')) {
+			this.#handleOsc94Progress(body.slice(4))
+			return
+		}
 		if (body.startsWith('9;')) {
-			if (!body.startsWith('9;4;')) this.#notifyTerminalMessage(body.slice(2))
+			this.#notifyTerminalMessage(body.slice(2))
 			if ((this._listenerAgent === 'codex' || this._listenerAgent === 'grok') && !this._rich) {
 				const query = body.slice(2).trim()
 				if (query) {
@@ -701,11 +785,31 @@ export class TerminalSignals {
 		}
 		if (body.startsWith('0;') || body.startsWith('2;')) {
 			const nextTitle = body.slice(2)
+			const prevSpinner = this._titleSpinnerActive
 			this.terminalTitle = nextTitle
-			this._titleSpinnerActive = SPINNER_CHARS_RE.test(nextTitle)
+			const nextSpinner = SPINNER_CHARS_RE.test(nextTitle)
+			this._titleSpinnerActive = nextSpinner
 			if (this.commandActive && !this._agent && !this._programAgent) {
 				const inferred = inferToolFromTitle(nextTitle)
 				if (inferred) this._titleInferredTool = inferred
+			}
+			if (!this._rich && !this._osc7501Active && this._progressState === null && this.currentTool) {
+				if (!prevSpinner && nextSpinner) {
+					this._titleSpinnerStartedAt = Date.now()
+					this.#beginTurn()
+				} else if (prevSpinner && !nextSpinner) {
+					const ranMs = this._titleSpinnerStartedAt !== null ? Math.max(0, Date.now() - this._titleSpinnerStartedAt) : 0
+					this._titleSpinnerStartedAt = null
+					this._outputBurstActive = false
+					if (this._quietTimer) {
+						clearTimeout(this._quietTimer)
+						this._quietTimer = null
+					}
+					this.#endTurn()
+					if (ranMs >= TITLE_SPINNER_COMPLETE_MIN_MS) {
+						this.#notify('complete', null)
+					}
+				}
 			}
 			return
 		}
@@ -751,9 +855,19 @@ export class TerminalSignals {
 				this.#clearNotification()
 				this._programAgent = null
 				this._programState = null
+				this._osc7501Active = false
+				this._programStates.clear()
+				this._programStateSeq = 0
+				this._progressState = null
 				this._titleInferredTool = null
 				this._titleSpinnerActive = false
+				this._titleSpinnerStartedAt = null
 				this._outputBurstActive = false
+				this._lastResizeAt = 0
+				this._lastFallbackVisible = ''
+				this._fallbackBurstHits = 0
+				this._fallbackBurstChars = 0
+				this._fallbackBurstWindowStart = 0
 				if (this._quietTimer) { clearTimeout(this._quietTimer); this._quietTimer = null }
 				this._command = command
 				this._rawExecutable = rawAgent
@@ -805,8 +919,14 @@ export class TerminalSignals {
 					const event = typeof value.event === 'string' ? value.event : ''
 					const summary = typeof value.summary === 'string' ? value.summary : null
 					if (event === 'working' || event === 'start') {
+						this._rich = true
+						this._programState = null
+						this._programStates.clear()
 						this.#beginTurn()
 					} else if (event === 'complete' || event === 'request' || event === 'error') {
+						this._rich = true
+						this._programState = null
+						this._programStates.clear()
 						if (event !== 'request') this.#endTurn()
 						else this._blocked = true
 						this.#notify(event, summary)
@@ -814,6 +934,43 @@ export class TerminalSignals {
 				}
 			}
 		} catch { /* ignore malformed base64/json */ }
+	}
+
+	#handleOsc94Progress(payload) {
+		if (this._rich || this._osc7501Active) return
+		const stateCode = typeof payload === 'string' ? payload.split(';')[0]?.trim() : ''
+		switch (stateCode) {
+			case '1':
+			case '3':
+				this._progressState = 'working'
+				this.#beginTurn()
+				break
+			case '4':
+				this._progressState = 'blocked'
+				this._blocked = true
+				this.#notify('request', null)
+				break
+			case '2':
+				this._progressState = 'error'
+				this._blocked = false
+				this.#endTurn()
+				this.#notify('error', null)
+				break
+			case '0': {
+				const wasWorking = this._progressState === 'working'
+				this._progressState = null
+				this._blocked = false
+				if (wasWorking) {
+					this.#endTurn()
+					this.#notify('complete', null)
+				} else {
+					this.#clearNotification()
+				}
+				break
+			}
+			default:
+				break
+		}
 	}
 
 	#handleProgramStatus(body) {
@@ -824,52 +981,117 @@ export class TerminalSignals {
 			pairs[part.slice(0, sep)] = part.slice(sep + 1)
 		}
 		const state = pairs.state
-		if (!state) return
+		if (!state || !VALID_PROGRAM_STATES.has(state)) return
 		if (pairs.app) {
 			const mapped = canonicalToolFromName(pairs.app, this._usesPosixAliases)
 			if (mapped) this._programAgent = mapped
 		}
 		if (this._rich) return
-		let message = null
+
+		this._osc7501Active = true
+		this._outputBurstActive = false
+		this._titleSpinnerActive = false
+		this._titleSpinnerStartedAt = null
+		if (this._quietTimer) {
+			clearTimeout(this._quietTimer)
+			this._quietTimer = null
+		}
+
+		const id = typeof pairs.id === 'string' ? pairs.id.trim().slice(0, 128) : ''
+		let msg = null
 		if (pairs.msg) {
-			try { message = decodeB64Utf8(pairs.msg) } catch { message = null }
+			try { msg = decodeB64Utf8(pairs.msg) || null } catch { msg = null }
 		}
 		const previous = this._programState
-		switch (state) {
+
+		if (state === 'clear') {
+			if (id) {
+				const prefix = `${id}/`
+				for (const key of Array.from(this._programStates.keys())) {
+					if (key === id || key.startsWith(prefix)) this._programStates.delete(key)
+				}
+			} else {
+				this._programStates.clear()
+			}
+		} else {
+			if (this._programStates.has(id)) this._programStates.delete(id)
+			if (this._programStates.size >= MAX_PROGRAM_STATES) {
+				const oldestKey = this._programStates.keys().next().value
+				if (oldestKey !== undefined) this._programStates.delete(oldestKey)
+			}
+			this._programStates.set(id, {
+				state,
+				kind: typeof pairs.kind === 'string' ? pairs.kind : null,
+				msg,
+				order: ++this._programStateSeq,
+			})
+		}
+
+		let nextState = 'idle'
+		let nextMsg = msg
+		if (this._programStates.size > 0) {
+			let bestBlocked = null
+			let bestError = null
+			let hasWorking = false
+			let bestDone = null
+			for (const entry of this._programStates.values()) {
+				if (entry.state === 'blocked' && (!bestBlocked || entry.order > bestBlocked.order)) {
+					bestBlocked = entry
+				} else if (entry.state === 'error' && (!bestError || entry.order > bestError.order)) {
+					bestError = entry
+				} else if (entry.state === 'working') {
+					hasWorking = true
+				} else if (entry.state === 'done' && (!bestDone || entry.order > bestDone.order)) {
+					bestDone = entry
+				}
+			}
+			if (bestBlocked) {
+				nextState = 'blocked'
+				nextMsg = bestBlocked.msg
+			} else if (bestError) {
+				nextState = 'error'
+				nextMsg = bestError.msg
+			} else if (hasWorking) {
+				nextState = 'working'
+			} else if (bestDone) {
+				nextState = 'done'
+				nextMsg = bestDone.msg
+			}
+		}
+
+		this._programState = nextState
+		switch (nextState) {
 			case 'working':
 				this.#beginTurn()
 				break
 			case 'blocked':
-				this._programState = state
 				this._blocked = true
-				this.#notify('request', message)
+				this.#notify('request', nextMsg)
 				break
 			case 'error':
-				this._programState = state
 				this._blocked = false
 				this.#endTurn()
-				this.#notify('error', message)
+				this.#notify('error', nextMsg)
 				break
 			case 'done':
-				this._programState = state
 				this._blocked = false
 				this.#endTurn()
-				this.#notify('complete', message)
+				this.#notify('complete', nextMsg)
 				break
 			case 'idle':
-				this._programState = state
 				this._blocked = false
-				if (previous === 'working' || previous === 'blocked') {
+				if (state === 'clear') {
+					if (previous === 'blocked' || previous === 'error') {
+						this.#clearNotification()
+						this.#resetTurn()
+					} else if (previous === 'working') {
+						this.#endTurn()
+						this.#clearNotification()
+					}
+				} else if (previous === 'working' || previous === 'blocked') {
 					this.#endTurn()
-					this.#notify('complete', message)
+					this.#notify('complete', msg)
 				}
-				break
-			case 'clear':
-				this.#clearNotification()
-				this._programState = null
-				this._programAgent = null
-				this._blocked = false
-				this.#resetTurn()
 				break
 			default:
 				break

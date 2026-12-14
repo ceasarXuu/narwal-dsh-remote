@@ -13,7 +13,12 @@ export async function maidHostFixture(t) {
 	const services = {
 		profileContext: { dir }, webServer: { register: () => () => {} },
 		connection: { createSharedFetchHandler: () => null }, typertGateway: {},
-		agents: { list: () => [], get: () => undefined }, workspaceRegistry: { list: () => [] },
+		agents: { list: () => [], get: () => undefined },
+		workspaceRegistry: { list: () => [], get: () => undefined, archivedSessionIds: [] },
+		sessions: { get: () => undefined, flush: async () => true },
+		sessionController: {},
+		sessionPersistence: { stat: async () => false },
+		sessionQuery: {},
 	}
 	for (const [name, service] of Object.entries(services)) ctx.provide(name, service)
 	return { ctx, config: {}, runtime: { version: '0.6.5', maid: {} } }

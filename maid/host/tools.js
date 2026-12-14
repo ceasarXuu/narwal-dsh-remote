@@ -1,6 +1,30 @@
 import { registerChromeTools } from './chrome.js'
 import { InputError } from './store.js'
 
+export function listAgentToolNames(toolsService, agent) {
+  if (!toolsService) return []
+  let list
+  try {
+    if (typeof toolsService.getAll === 'function') {
+      list = toolsService.getAll(agent)
+    } else if (typeof toolsService.definitions === 'function') {
+      list = toolsService.definitions(agent)
+    }
+  } catch {
+    return []
+  }
+  if (!Array.isArray(list)) return []
+  const names = []
+  const seen = new Set()
+  for (const item of list) {
+    const name = typeof item === 'string' ? item : item?.name
+    if (typeof name !== 'string' || !name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+}
+
 const field = (description, required = true) => ({ type: 'string', description, ...(required ? { required: true } : {}) })
 const capabilityWorkflow = '工具和技能会在当前会话中更新。能力刚安装、发生变化或暂时找不到时，先用 maid_capabilities 查询实时目录。'
   + '匹配到工具就用它的完整名称调用，匹配到技能就用 DSH 的 skill 工具加载。'
@@ -64,7 +88,7 @@ export function attachTools(agent, runtime, dependencies) {
     }, async ({ query = '' }, exec) => {
       const term = query.trim().toLowerCase()
       const matches = name => name.toLowerCase().includes(term)
-      const tools = agent.ctx.tools.definitions(agent).map(tool => tool.name)
+      const tools = listAgentToolNames(agent.ctx.tools, agent)
       const skills = tools.includes('skill') ? agent.ctx.get('skills') : undefined
       let catalog = { skills: [], complete: true }
       if (skills) {

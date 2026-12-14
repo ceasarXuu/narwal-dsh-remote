@@ -535,6 +535,10 @@ test('R2 P0 #1: real Cordis sibling-provided agents mounts Maid cleanly under mi
 		apply(inner) {
 			inner.provide('agents', { list: () => [], get: () => undefined })
 			inner.provide('workspaceRegistry', { list: () => [], get: () => undefined, archivedSessionIds: [] })
+			inner.provide('sessions', { get: () => undefined, flush: async () => true })
+			inner.provide('sessionController', {})
+			inner.provide('sessionPersistence', { stat: async () => false })
+			inner.provide('sessionQuery', {})
 		},
 	})
 	await sibling.await()

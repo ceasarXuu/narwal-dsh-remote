@@ -73,7 +73,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   for (const minify of [false, true]) {
     const first = await buildClient({ minify })
     assert.equal((await buildClient({ minify })).source, first.source, 'client build must be deterministic')
-    if (!minify) assert.equal(await readFile(output, 'utf8'), first.source, 'client.js is generated; run npm run build')
+    if (!minify) assert.equal((await readFile(output, 'utf8')).replace(/\r\n/g, '\n'), first.source.replace(/\r\n/g, '\n'), 'client.js is generated; run npm run build')
     await checkArtifact(first)
   }
   console.log(`client.js self-check OK (id=${manifest.name}; dev and release)`)

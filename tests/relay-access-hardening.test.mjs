@@ -191,10 +191,16 @@ test('origin 冲突先于代际比较；撤销目标同 routeId 异源直接拒�
 		expectedDesktopEpoch: 1, expectedRouteEpoch: 99, requestHash: op.requestHash,
 		route: { origin: 'https://other.example', routeId: PAIR, routeEpoch: 99, state: 'paused', expiresAt: Date.now() + 60_000 } }),
 	error => error?.code === 'ACCESS_ORIGIN_MISMATCH')
-	const state = stateWith({ accessRoutes: { [PAIR]: route({ pairId: PAIR }) }, devices: { [PAIR]: device({ selectedRoute: 'none' }) },
+	const stateRevokedConflict = stateWith({ accessRoutes: { [PAIR]: route({ pairId: PAIR }) }, devices: { [PAIR]: device({ selectedRoute: 'none' }) },
 		pendingOps: [{ kind: 'route-state', opOrigin: 'https://other.example', routeId: PAIR, expectedRouteEpoch: 1,
-			subject: { pairId: PAIR }, operationId: '5'.repeat(32), state: 'paused' }] })
-	assert.throws(() => revocationTargets(state, PAIR), error => error?.code === 'ACCESS_ORIGIN_MISMATCH')
+			subject: { pairId: PAIR }, operationId: '5'.repeat(32), state: 'revoked' }] })
+	assert.throws(() => revocationTargets(stateRevokedConflict, PAIR), error => error?.code === 'ACCESS_ORIGIN_MISMATCH')
+	const stateStalePaused = stateWith({ accessRoutes: { [PAIR]: route({ pairId: PAIR }) }, devices: { [PAIR]: device({ selectedRoute: 'none' }) },
+		pendingOps: [{ kind: 'route-state', opOrigin: 'https://other.example', routeId: PAIR, expectedRouteEpoch: 1,
+			subject: { pairId: PAIR }, operationId: '6'.repeat(32), state: 'paused' }] })
+	const targets = revocationTargets(stateStalePaused, PAIR)
+	assert.equal(targets.length, 1)
+	assert.equal(targets[0].origin, ORIGIN)
 })
 
 test('needsReconcile 之前先报 origin 冲突，且不消费待办', async t => {
@@ -411,6 +417,7 @@ test('待撤销待办遇 401 墓碑用原 operationId 幂等重放确认', async
 test('待确认建路先恢复真实 epoch 再撤销，不用 0 直接写撤销', async t => {
 	const server = await startR3(t)
 	const { store, controller } = await controllerFixture(t, server)
+	await controller.setEnabled(false)
 	await controller.redeem(server.state.invite, { origin: server.url })
 	await controller.setDeviceRelay(PAIR, true)
 	server.control.dropPrefix.add('PUT /v3/routes')

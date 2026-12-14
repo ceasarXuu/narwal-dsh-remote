@@ -23,6 +23,38 @@ export const TEAM_PRESET = 'standard'
 const SPAWN_TOOL = 'team_spawn'
 const busyMessage = 'Wait for this conversation and its teammates to finish before switching teams.'
 
+function listAgentToolNames(toolsService: unknown, agent: Agent): string[] {
+  const svc = toolsService as {
+    getAll?: (scope?: Agent) => unknown
+    definitions?: (scope?: Agent) => unknown
+  } | null | undefined
+  if (!svc) return []
+  let list: unknown
+  try {
+    if (typeof svc.getAll === 'function') {
+      list = svc.getAll(agent)
+    } else if (typeof svc.definitions === 'function') {
+      list = svc.definitions(agent)
+    }
+  } catch {
+    return []
+  }
+  if (!Array.isArray(list)) return []
+  const names: string[] = []
+  const seen = new Set<string>()
+  for (const item of list) {
+    const name = typeof item === 'string'
+      ? item
+      : item && typeof item === 'object' && 'name' in item
+        ? (item as { name?: unknown }).name
+        : undefined
+    if (typeof name !== 'string' || !name || seen.has(name)) continue
+    seen.add(name)
+    names.push(name)
+  }
+  return names
+}
+
 export class TeamRuntime {
   private readonly seats = new SeatAdmission()
   private readonly installed = new Map<Agent, () => void>()
@@ -140,11 +172,12 @@ export class TeamRuntime {
     }
     try {
       // The mask applies to inherited definitions. The guard also covers local tools and late registrations.
-      const allowed = agent.ctx.tools.definitions(agent)
-        .map(tool => tool.name)
-        .filter(name => roleToolAllowed(role.kind, name))
+      const allToolNames = listAgentToolNames(agent.ctx.tools, agent)
+      const allowed = allToolNames.filter(name => roleToolAllowed(role.kind, name))
+      if (allToolNames.length > 0) {
+        disposers.push(agent.ctx.tools.restrict({ allow: allowed }))
+      }
       disposers.push(
-        agent.ctx.tools.restrict({ allow: allowed }),
         agent.ctx.tools.guard(exec => roleToolAllowed(role.kind, exec.name)
           ? undefined : `Team role ${role.name} cannot use ${exec.name}`),
       )

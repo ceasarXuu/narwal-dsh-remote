@@ -161,8 +161,16 @@ export function createProjectEvidence(ctx, store) {
 
   function projectionHint(header, keys) {
     if (!header) return undefined
-    try { return ctx.get?.('sessionProjectionCache')?.cachedSnapshot?.(header, keys) }
-    catch { return undefined }
+    try {
+      const projections = ctx.get?.('sessionProjections')
+      if (typeof projections?.getProjectionsFromCache === 'function') {
+        return projections.getProjectionsFromCache(header, keys)
+          ?? projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
+      }
+      return ctx.get?.('sessionProjectionCache')?.cachedSnapshot?.(header, keys)
+    } catch {
+      return undefined
+    }
   }
 
   async function sessionSource(sessionId, signal) {

@@ -256,6 +256,7 @@ class HeadlessTerminal {
 			shellName: baseInfo.shellName || baseInfo.title,
 			windowsPaths: process.platform === 'win32',
 			onUpdate: () => {
+				if (this.closed) return
 				this.updatedAt = Date.now()
 				this.onMeta?.({ kind: 'updated', terminal: this.info })
 			},
@@ -264,6 +265,9 @@ class HeadlessTerminal {
 			},
 			onAgentEvent: event => {
 				this.#handleAgentEvent(event)
+			},
+			onProtocolReply: reply => {
+				void this.writeProtocolReply(reply).catch(() => {})
 			},
 		})
 
@@ -298,7 +302,7 @@ class HeadlessTerminal {
 	}
 
 	#updateLastAgentResume(nextRecord) {
-		if (!nextRecord) return
+		if (this.closed || !nextRecord) return
 		const prev = this.lastAgentResume
 		const same = prev &&
 			prev.agentTool === nextRecord.agentTool &&
@@ -457,6 +461,7 @@ class HeadlessTerminal {
 	}
 
 	#record(data) {
+		if (this.closed) return
 		const parts = splitByMaxJsonBytes(data, MAX_CHUNK_JSON_BYTES)
 		if (parts.length === 0) return
 		this.updatedAt = Date.now()
@@ -502,11 +507,15 @@ class HeadlessTerminal {
 		} catch {
 			this.baseInfo = { ...this.baseInfo, state: 'failed', exitCode: null }
 		}
+		if (this._discoveryTimer) { clearTimeout(this._discoveryTimer); this._discoveryTimer = null }
+		if (this._startupFallbackTimer) { clearTimeout(this._startupFallbackTimer); this._startupFallbackTimer = null }
+		if (this.closed) {
+			this.signals.dispose()
+			return
+		}
 		this.signals.finishCommand()
 		this.signals.dispose()
 		this.flushHistoryNow()
-		if (this._discoveryTimer) { clearTimeout(this._discoveryTimer); this._discoveryTimer = null }
-		if (this._startupFallbackTimer) { clearTimeout(this._startupFallbackTimer); this._startupFallbackTimer = null }
 		this.updatedAt = Date.now()
 		const snapshot = this.info
 		this.onOutput({
@@ -585,10 +594,20 @@ class HeadlessTerminal {
 		})
 	}
 
+	writeProtocolReply(data) {
+		if (typeof data !== 'string' || !data) return Promise.resolve({ ok: false })
+		return this.#enqueue(async () => {
+			if (this.closed || this.baseInfo.state !== 'running') return { ok: false }
+			await this.handle.write(data)
+			return { ok: true }
+		})
+	}
+
 	resize(cols, rows) {
 		return this.#enqueue(async () => {
 			if (this.closed || this.baseInfo.state !== 'running') return { terminal: this.info, resized: false }
 			if (cols !== this.baseInfo.cols || rows !== this.baseInfo.rows) {
+				this.signals.noteResize()
 				await this.handle.resize(cols, rows)
 				this.baseInfo = { ...this.baseInfo, cols, rows }
 			}

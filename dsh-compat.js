@@ -2,14 +2,15 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
 export const MIN_DSH_VERSION = '0.2.1-rc.1'
-export const MAID_REQUIRED_SERVICES = [
-	'profileContext', 'webServer', 'agents', 'workspaceRegistry',
-]
 export const MAID_SESSION_SERVICES = [
 	'sessions', 'sessionController', 'sessionPersistence', 'sessionQuery',
 ]
+export const MAID_REQUIRED_SERVICES = [
+	'profileContext', 'webServer', 'agents', 'workspaceRegistry',
+	...MAID_SESSION_SERVICES,
+]
 export const MAID_OPTIONAL_SERVICES = [
-	...MAID_SESSION_SERVICES, 'tools', 'systemPrompt',
+	'tools', 'systemPrompt',
 ]
 
 export function hasMaidSessionServices(ctx) {

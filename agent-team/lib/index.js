@@ -730,9 +730,12 @@ var TeamRuntime = class {
       for (const release of disposers.splice(0).reverse()) release();
     };
     try {
-      const allowed = agent.ctx.tools.definitions(agent).map((tool) => tool.name).filter((name) => roleToolAllowed(role.kind, name));
+      const allToolNames = listAgentToolNames(agent.ctx.tools, agent);
+      const allowed = allToolNames.filter((name) => roleToolAllowed(role.kind, name));
+      if (allToolNames.length > 0) {
+        disposers.push(agent.ctx.tools.restrict({ allow: allowed }));
+      }
       disposers.push(
-        agent.ctx.tools.restrict({ allow: allowed }),
         agent.ctx.tools.guard((exec) => roleToolAllowed(role.kind, exec.name) ? void 0 : `Team role ${role.name} cannot use ${exec.name}`)
       );
       if (model !== void 0) {
@@ -869,6 +872,29 @@ function defaultModel(agent) {
 }
 function selectionOf(model) {
   return model.reasoningEffort === void 0 ? { provider: model.provider, model: model.model } : { provider: model.provider, model: model.model, reasoningEffort: model.reasoningEffort };
+}
+function listAgentToolNames(toolsService, agent) {
+  if (!toolsService) return [];
+  let list;
+  try {
+    if (typeof toolsService.getAll === "function") {
+      list = toolsService.getAll(agent);
+    } else if (typeof toolsService.definitions === "function") {
+      list = toolsService.definitions(agent);
+    }
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  const names = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of list) {
+    const name = typeof item === "string" ? item : item?.name;
+    if (typeof name !== "string" || !name || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
 }
 function promptFor(snapshot, role) {
   const identity = `Managed DSH team ${JSON.stringify(snapshot.team.name)}. Your configured role is ${JSON.stringify(role.name)} (${role.kind}).`;

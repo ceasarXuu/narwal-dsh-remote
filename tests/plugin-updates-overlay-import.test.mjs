@@ -166,8 +166,8 @@ test('the staged overlay can actually listen and stop (real socket)', async t =>
 	const module = await import(pathToFileURL(staged.entry).href)
 	const maid = await maidHostFixture(t)
 	const handle = await module.start(maid.ctx, { ...maid.config, port }, { ...maid.runtime, ws, version: VERSION })
-	assert.ok(maid.ctx.get('maidConversation'), 'the overlay must also start Maid from the staged closure')
 	t.after(() => handle?.stop?.())
+	assert.ok(maid.ctx.get('maidConversation'), 'the overlay must also start Maid from the staged closure')
 
 	const status = await new Promise((resolve, reject) => {
 		const req = request({ host: '127.0.0.1', port, path: '/stats', method: 'GET' }, (res) => {

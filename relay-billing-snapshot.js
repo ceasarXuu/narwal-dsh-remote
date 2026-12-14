@@ -51,7 +51,7 @@ export function billingUpdateRequired(reason = 'capability-missing') {
 
 export function localWebProRequired() {
 	return new BillingError(BILLING_CODES.LOCAL_WEB_PRO_REQUIRED,
-		'远程网页预览为 Pro 专属；同 Wi-Fi 或 Tailscale 下可免费直连预览。')
+		'外网远程网页预览需要 Narwal Plus 或 Pro；同 Wi-Fi 或 Tailscale 下可免费直连预览。')
 }
 
 const quotaDetails = (details = {}) => {

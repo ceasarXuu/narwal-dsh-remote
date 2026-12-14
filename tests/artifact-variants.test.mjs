@@ -22,6 +22,7 @@ import {
 import { createArtifactDownloads, invokeArtifactDownload } from '../artifact-downloads.js'
 import { png } from './helpers/image-fixtures.mjs'
 import { helloCapabilities } from '../impl.js'
+import { MIN_DSH_VERSION } from '../dsh-compat.js'
 
 const SHA = bytes => createHash('sha256').update(bytes).digest('hex')
 const tick = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms))
@@ -93,6 +94,10 @@ function collectBase64(chunks) {
 	return Buffer.concat(chunks.map(chunk => Buffer.from(chunk.data, 'base64')))
 }
 test('hello advertises variants and fidelity uploads only when their backends exist', () => {
+	const dshMeta = {
+		minDshVersion: MIN_DSH_VERSION,
+		dshCapabilities: { remoteTerminal: false, modelCatalog: false, maid: false, workspaceCreate: false, userQuestions: false },
+	}
 	const bridge = uploads => ({
 		ctx: {},
 		artifacts: { supports: () => true, imageVariants: true },
@@ -104,15 +109,17 @@ test('hello advertises variants and fidelity uploads only when their backends ex
 		resumableUploads: true,
 		binaryUploads: true,
 		originalImageUploads: 1,
+		...dshMeta,
 	})
-	assert.deepEqual(helloCapabilities(bridge(false), 'secure'), { artifactDownloads: true, imageVariants: 1 })
-	assert.deepEqual(helloCapabilities(bridge(true), undefined), { artifactDownloads: false })
+	assert.deepEqual(helloCapabilities(bridge(false), 'secure'), { artifactDownloads: true, imageVariants: 1, ...dshMeta })
+	assert.deepEqual(helloCapabilities(bridge(true), undefined), { artifactDownloads: false, ...dshMeta })
 	const noBackend = { ...bridge(true), artifacts: { supports: () => true, imageVariants: false } }
 	assert.deepEqual(helloCapabilities(noBackend, 'secure'), {
 		artifactDownloads: true,
 		resumableUploads: true,
 		binaryUploads: true,
 		originalImageUploads: 1,
+		...dshMeta,
 	})
 })
 test('variant omitted keeps the original metadata and byte-for-byte SHA-256 semantics', async t => {
