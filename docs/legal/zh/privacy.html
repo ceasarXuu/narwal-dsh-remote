@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="zh-CN" data-region="china">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>隐私政策 | Narwal</title>
+  <style>
+    :root { color-scheme: light dark; --ground:#0a0d14; --surface:#151e30; --ink:#eef3fa; --muted:#a9b7cc; --accent:#a9c9ff; --line:rgb(148 163 184 / .28); }
+    @media (prefers-color-scheme: light) {
+      :root { --ground:#f8fafc; --surface:#eef2f7; --ink:#0f172a; --muted:#475569; --accent:#1d4ed8; --line:rgb(100 116 139 / .24); }
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--ground); color:var(--ink); font:16px/1.68 system-ui,-apple-system,"PingFang SC","Segoe UI",sans-serif; }
+    main { max-width:860px; margin:auto; padding:2rem 1.2rem 4rem; overflow-wrap:anywhere; }
+    nav.top { display:flex; gap:1rem; flex-wrap:wrap; align-items:center; font-size:.92rem; margin-bottom:1.6rem; }
+    .region-picker { margin-inline-start:auto; display:inline-flex; align-items:center; gap:.45rem; color:var(--muted); font-size:.86rem; }
+    .region-picker select { background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:.22rem .5rem; font:inherit; cursor:pointer; }
+    html[data-region="global"] [data-region-only="china"] { display:none !important; }
+    html[data-region="china"] [data-region-only="global"] { display:none !important; }
+    h1 { font-size:clamp(1.9rem,5vw,2.6rem); line-height:1.15; letter-spacing:-.02em; margin:0 0 .5rem; }
+    h2 { font-size:1.26rem; line-height:1.35; margin:2.2rem 0 .65rem; }
+    h3 { font-size:1.03rem; line-height:1.4; margin:1.4rem 0 .45rem; }
+    p { margin:0; } p + p { margin-top:.8rem; }
+    ul { padding-inline-start:1.25rem; margin:.5rem 0 0; } li + li { margin-top:.4rem; }
+    a { color:var(--accent); }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.88em; background:var(--surface); padding:.1em .35em; border-radius:4px; }
+    .updated, .operator { color:var(--muted); font-size:.88rem; }
+    .toc { background:var(--surface); padding:1rem 1.2rem; margin:1.3rem 0 0; font-size:.92rem; border-radius:8px; }
+    .toc ol { margin:0; padding-inline-start:1.25rem; } .toc li + li { margin-top:.25rem; }
+    .toc a { text-decoration:none; } .toc a:hover { text-decoration:underline; }
+    .table-wrap { width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; margin-top:.8rem; border:1px solid var(--line); border-radius:8px; }
+    table { width:100%; min-width:600px; border-collapse:collapse; font-size:.89rem; }
+    th, td { text-align:start; vertical-align:top; padding:.6rem .7rem; border-bottom:1px solid var(--line); }
+    tbody tr:last-child td { border-bottom:0; }
+    th { color:var(--accent); font-weight:700; background:var(--surface); }
+    .note { margin-top:1rem; padding:.85rem 1rem; border-inline-start:3px solid var(--accent); background:var(--surface); border-radius:0 8px 8px 0; }
+    footer { margin-top:2.6rem; padding-top:1.2rem; border-top:1px solid var(--line); color:var(--muted); font-size:.88rem; line-height:1.8; }
+  </style>
+</head>
+<body>
+<main>
+  <nav class="top"><a href="../index.html">Narwal</a><a href="privacy.html">隐私政策</a><a href="terms.html">服务条款</a><a href="../en/privacy.html" lang="en">English</a><label class="region-picker"><span>地区</span><select id="region-select" aria-label="选择地区"><option value="china" selected>中国大陆</option><option value="global">全球</option></select></label></nav>
+  <h1>隐私政策</h1>
+  <p class="updated">版本 3.1 · 更新日期与生效日期：2026 年 12 月 13 日</p>
+  <p class="operator">个人信息处理者 / 运营者：张旭（个人开发者） · 联系邮箱：<a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a><span data-region-only="china"> · 备案号：<a href="https://beian.miit.gov.cn/">浙ICP备2026014812号-5A</a></span></p>
+  <nav class="toc" aria-label="目录"><ol>
+    <li><a href="#who">一、我们是谁与本政策适用范围</a></li>
+    <li><a href="#data">二、我们如何收集与处理个人信息</a></li>
+    <li><a href="#bases">三、处理目的与分地区合法性基础</a></li>
+    <li><a href="#not">四、我们坚持不做的事</a></li>
+    <li><a href="#sdk">五、第三方 SDK 目录与信息流向</a></li>
+    <li><a href="#transfers">六、数据存储地点、节点路由与跨境传输</a></li>
+    <li><a href="#retention">七、数据保存期限与删除机制</a></li>
+    <li><a href="#security">八、安全保护措施</a></li>
+    <li><a href="#rights">九、你的隐私权利与行使方式</a></li>
+    <li><a href="#children">十、未成年人保护</a></li>
+    <li><a href="#cookies">十一、Cookie 与本网站</a></li>
+    <li><a href="#ai">十二、自动化决策与 AI 生成内容</a></li>
+    <li><a href="#changes">十三、本政策的更新与通知</a></li>
+    <li><a href="#contact">十四、联系我们与投诉渠道</a></li>
+  </ol></nav>
+
+  <p data-region-only="china" style="margin-top:1.1rem;">本隐私政策依据《中华人民共和国个人信息保护法》（PIPL）、《中华人民共和国网络安全法》、《中华人民共和国数据安全法》、工信部与网信办关于 App 个人信息保护的相关规范以及 Apple App Store 审核指南（含第 3.1.2 与第 5.1.1 条）制定，向你清晰说明 Narwal 处理哪些信息、为何处理、数据流向何处、保存多久以及你享有的权利。</p>
+  <p data-region-only="global" style="margin-top:1.1rem;">本隐私政策依据欧盟《通用数据保护条例》（GDPR）、英国 GDPR、瑞士联邦数据保护法（FADP）、美国加州《消费者隐私法案》（CCPA/CPRA）、Apple App Store 审核指南（含第 3.1.2 与第 5.1.1 条）及 Google Play 政策制定，向你清晰说明 Narwal 处理哪些信息、为何处理、数据流向何处、保存多久以及你享有的权利。</p>
+
+  <section id="who">
+    <h2>一、我们是谁与本政策适用范围</h2>
+    <p>Narwal 是 DeepSeek Harness（以下简称 <strong>DSH</strong>）的独立第三方客户端产品，由移动端 App（iPhone、iPad 及受支持的 Android 版本）、运行在你本人桌面设备（macOS / Windows / Linux）DSH 实例内的 Narwal 桌面插件、可选的端到端加密中继与订阅计费/推送服务，以及本法律说明网站组成。</p>
+    <p>Narwal 由个人开发者<strong>张旭</strong>开发并运营<span data-region-only="china">（位于中华人民共和国境内，ICP 备案号：<a href="https://beian.miit.gov.cn/">浙ICP备2026014812号-5A</a>）</span>。本政策中的「Narwal」「我们」均指该运营者，即本政策所述处理活动的个人信息处理者（Controller）。</p>
+    <p><strong>隐私与个人信息保护联系邮箱：</strong><a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a>。你有关查阅、复制、更正、删除、撤回同意、注销/删除服务端假名化记录或投诉的任何请求，均请发送至该邮箱，我们将以简体中文或英文答复。</p>
+    <p>本政策不适用于 DSH 软件本身、你在 DSH 中自行配置的第三方 AI 模型服务商、GitHub 账户服务、Tailscale 私网服务或 Apple 平台服务，这些服务适用其各自的隐私政策。</p>
+    <div class="note">
+      <p><strong>核心摘要：</strong>我们<strong>不要求注册手机号、邮箱或密码账号</strong>；所有现代 <strong>v2 配对连接</strong>（局域网/Tailscale 直连及付费中继）均采用 <strong>Noise 协议端到端加密（E2EE）</strong>，中继服务器仅转发不可解密的密文帧，无法阅读你的业务内容（注：早期历史遗留的 v1 局域网配对使用明文 <code>ws://</code>，建议旧版用户重新扫码升级至 v2 Noise 加密配对）。第三方诊断与统计默认关闭，仅在获得你明确同意后才按地区启用，并可随时在「设置」中关闭撤回。我们绝不出售个人信息、不投放广告、也不使用你的内容训练任何 AI 模型。</p>
+    </div>
+  </section>
+
+  <section id="data">
+    <h2>二、我们如何收集与处理个人信息</h2>
+    <p>以下按 Narwal 各项实际功能，逐一说明涉及的数据类型、处理位置与用途：</p>
+
+    <h3>2.1 设备配对、直连网络与端到端加密远程中继（Relay）</h3>
+    <ul>
+      <li><strong>本地配对与直连信息：</strong>配对无需手机号或邮箱账号。为识别设备、完成身份校验并在网络切换后重连，App 与桌面插件会在你的设备间交换并保存桌面设备名称、局域网/Tailscale 地址与端口、随机生成的设备与配对标识（<code>desktopId</code> / <code>pairId</code>）、公钥及配对凭据。App 将配对凭据存储在系统安全存储区（iOS 钥匙串 Keychain / Android 安全存储）；插件将配对记录及管理日志保存在你自己的电脑本地。</li>
+      <li><strong>加密范围说明（v2 vs 历史 v1）：</strong>所有现代 <strong>v2 配对</strong>（扫码配对）无论在局域网/Tailscale 直连还是经中继转发时，均执行绑定配对公钥的 <strong>Noise 协议端到端加密（E2EE）</strong>。极少数升级前遗留的旧版 <strong>v1 局域网配对</strong>曾使用未加密的本地 <code>ws://</code> 传输，不具备端到端加密保障；如你仍在使用历史 v1 配对，请移除旧连接并重新扫码以升级为 v2 Noise 加密连接。</li>
+      <li><strong>端到端加密远程中继（Plus / Pro 订阅功能）：</strong>当你在局域网或 Tailscale 之外启用离网远程连接时，你的手机与已配对电脑先完成 Noise 端到端加密握手，再经由 Narwal 中继服务器转发密文帧。中继服务器仅处理建连、鉴权与防滥用所需的最小元数据（假名化路由标识、连接状态、源 IP、密文字节计数），<strong>无法解密也绝不持久化存储你的消息正文、指令、代码、终端输出、文件或网页内容</strong>。</li>
+    </ul>
+
+    <h3>2.2 假名化（去标识化）安装标识、订阅计费与邀请奖励记录</h3>
+    <p>为支持 Narwal Plus / Narwal Pro 自动续期订阅、恢复购买、设备席位控制（Free 1 台 / Plus 1 台 / Pro 10 台）、月度中继流量计量及可选的邀请奖励功能，我们的计费服务在不要求手机号或邮箱的前提下，会生成并关联以下<strong>假名化（可跨记录关联但不含真实姓名/手机号）</strong>服务端记录：</p>
+    <ul>
+      <li>随机生成的安装标识（<code>installId</code>）、安装令牌（<code>installToken</code>）、假名化用户标识（<code>userId</code>）、Apple <code>appAccountToken</code>，以及在 App「设置 → 账户」中展示的 <strong>Narwal ID</strong>（8 位十六进制短标识，格式为 <code>NW-CN-XXXX-XXXX</code> 或 <code>NW-GL-XXXX-XXXX</code>，对应服务端按地区签发的邀请/奖励码，或在未签发前由本地 <code>userId</code> 派生的客服辅助标识）；</li>
+      <li>由 Apple StoreKit 2 / App Store Server Notifications<span data-region-only="global"> 或 Google Play Billing</span> 提供的签名交易凭据（如 JWS / 购买令牌）、交易 ID / 原始交易 ID、所购产品标识、订阅状态（试用中、有效、宽限期、重试中、已过期或已撤销）、续费/到期时间与区域前缀（我们<strong>绝不获取你的 Apple ID / Google 账号邮箱、姓名或银行卡/支付明细</strong>）；</li>
+      <li>已绑定桌面设备的稳定标识（<code>hostId</code> / <code>desktopId</code>，用于核算设备席位）以及当前计费周期的业务字节与中继总字节计数（仅统计字节数，不含内容）；</li>
+      <li>如你主动参与邀请奖励或兑换优惠券，服务端还会记录你的邀请码、邀请人与被邀请人 <code>userId</code> 绑定关系、首台配对奖励状态以及优惠券/促销优惠的预占与核销记录。</li>
+    </ul>
+
+    <h3>2.3 远程对话、远程终端、Web Dev（LocalWeb 预览）、GitHub 联动与远程文件传输</h3>
+    <ul>
+      <li><strong>远程对话与远程文件传输：</strong>你查看会话、发送文字提示词、回复 Agent 提问、上传附件、传输原图或预览工作区文件时，内容仅在你的手机与已配对电脑之间传输。App 仅在本地缓存必要的图片缩略图与已下载的预览文件；完整会话历史由 DSH 保存在你自己的电脑上。</li>
+      <li><strong>远程终端：</strong>交互式 Shell / PTY 进程完全运行在你自己的桌面设备上，终端会话历史、滚动缓冲及 Agent 自动恢复元数据仅存储在你自己的桌面端本地。经中继访问时，终端输入输出包裹在 Noise 端到端加密隧道内传输，并计入中继业务流量额度。</li>
+      <li><strong>GitHub 联动与分支徽章：</strong>工作区本地 Git 分支徽章与 GitHub Projects/Issues 看板数据均由你的桌面插件直接调用你本机已配置的 Git 或 GitHub CLI（<code>gh</code>）本地凭据拉取，再直接回传给你的手机。Narwal 服务器<strong>从不接收、经手或存储你的 GitHub 令牌或仓库认证凭据</strong>。</li>
+      <li><strong>Web Dev（LocalWeb 本地网页预览）：</strong>用于将运行在你自己电脑回环地址（<code>localhost</code> / <code>127.0.0.1</code>）上的本地开发服务安全隧道转发至你的手机预览视图（同 Wi-Fi / Tailscale 直连全档位免费不限；离网经中继远程预览适用于 Plus 与 Pro 订阅并全程 Noise 端到端加密）。</li>
+    </ul>
+
+    <h3>2.4 自定义 Bot（助手形象）与头像</h3>
+    <p>你在 Narwal 中设置的自定义 Bot / 助手名称、交互外观及自定义头像（静态图片或动态 GIF）均保存在你自己的桌面设备中，并在手机端本地缓存以便展示，<strong>不会上传至 Narwal 云端服务器托管或对外公开</strong>。若在离网中继环境下同步头像，相关数据经 Noise 端到端加密隧道传输。</p>
+
+    <h3>2.5 应用锁（App Lock）本地密码</h3>
+    <p>若你在设置中启用应用锁，你的 6 位数字 PIN 密码加盐哈希校验记录<strong>仅保存在手机本地安全存储（iOS Keychain / Android Keystore，经由 SecureStore）</strong>中，永不上传服务器。当前发布版本未启用面容 ID 或触控 ID 等生物识别解锁功能，Narwal 绝不采集或传输任何生物特征数据。</p>
+
+    <h3>2.6 任务提醒与推送网关服务</h3>
+    <p>通知推送完全可选，且受<strong>系统通知权限与 App 内通知开关</strong>控制（与可选诊断与使用统计同意相互独立）。Narwal 仅在你开启通知后才向我们的推送网关注册设备推送令牌并派发后台任务提醒。请注意：在打包了 Firebase Messaging 凭据的 Android 构建版本中，所链接的 Google FCM SDK 可能在 App 启动时独立于运行时系统地区执行原生 FCM 注册/令牌初始化，而 Narwal 自身仅在系统通知权限与 App 内通知开关启用后才将该推送令牌注册至 Narwal 推送网关。开启后，除基于当前连接的本地提醒（含小组件与 Apple Watch）外，当 App 处于后台时，为投递 AI 回合完成、Agent 提问、终端提醒及 iOS 实时活动（Live Activities）状态更新，推送网关会按平台处理推送设备令牌（iOS 为 Apple APNs Token 及 Live Activity Token；中国大陆 Android 版本为友盟+ U-Push 基础 SDK 令牌；非中国大陆 Android 版本为 Google FCM Token）、加密封装的推送信封（sealed envelope）、投递状态记录，以及在你启用通知预览时的最小化脱敏提示文本。你可随时在 App 或系统设置中关闭通知。</p>
+
+    <h3>2.7 可选诊断与使用统计（先同意后采集、运行时按地区互斥）</h3>
+    <p>iOS 客户端二进制包同时链接了友盟+（CN）与 Google Firebase（Non-CN）两套诊断与统计组件，但<strong>严格遵循「默认关闭、先同意后初始化、运行时按地区互斥」原则</strong>：</p>
+    <ul>
+      <li><strong>首次启动同意门禁：</strong>在你未明确点击「同意」之前，App <strong>不会初始化任何第三方统计或崩溃 SDK</strong>，也不会发送任何埋点或历史崩溃日志；你点击「仅基础功能 / 拒绝」后可照常使用全部核心功能。</li>
+      <li><strong>随时开启或撤回：</strong>你可随时前往 App 的<strong>「设置 → 设置 → 诊断与使用统计」</strong>开关开启或关闭。撤回诊断同意后，App 会立即停止应用层事件与页面转发、停用 Firebase Analytics 与 Firebase Crashlytics 对后续事件的自动采集（如当期已启用），并在本地持久化保存 <code>denied</code>（拒绝）状态。已初始化的原生监控（如友盟+ UMAPM 监控或当前已激活的 Crashlytics 会话）的完全停止将于<strong>下次重启 App 时生效</strong>；在下一次非中国大陆地区处于拒绝状态的冷启动时，App 会（在关闭自动采集的前提下）调用 Firebase Crashlytics 一次以请求异步清除此前任何尚未发送的崩溃报告，此后处于拒绝状态的冷启动不再初始化遥测 SDK。</li>
+      <li><strong>运行时地区互斥：</strong>在获得你明确同意后，App 按启动期设备系统地区最多初始化其中一套：中国大陆地区（CN）仅初始化友盟+（不初始化 Firebase）；非中国大陆地区（Non-CN）仅初始化 Google Firebase（不初始化友盟+）；无法识别地区时两套均不初始化。所有诊断与统计均严禁包含你的聊天正文、提示词、代码、文件路径、终端命令或配对密钥，且<strong>绝不采集 iOS 广告标识符（IDFA）</strong>。</li>
+    </ul>
+
+    <h3>2.8 本网站与支持邮件</h3>
+    <p>本法律文档网站托管于 GitHub Pages，GitHub 按其隐私声明处理访问所需的 IP 地址与标准 HTTP 请求头；本网站自身不设置 Cookie、不加载追踪脚本。当你向 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a> 发送邮件时，我们会处理你的发件邮箱、邮件正文、附件及你主动提供的 Narwal ID，仅用于核验身份与答复请求。</p>
+  </section>
+
+  <section id="bases">
+    <h2>三、处理目的与合法性基础</h2>
+    <p data-region-only="china">下表列明我们在<strong>《中华人民共和国个人信息保护法》（PIPL）第 13 条</strong>项下就各项处理活动所依据的合法性基础：</p>
+    <p data-region-only="global">下表列明我们在<strong>欧洲经济区 / 英国《通用数据保护条例》（GDPR / UK GDPR）第 6 条</strong>项下就各项处理活动所依据的合法性基础（鉴于中国内地 PIPL 不设「正当利益」条款，切换至中国大陆地区视图可查看对应 PIPL 基础）：</p>
+    <div class="table-wrap" role="region" aria-label="处理目的与合法性基础表" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th>处理目的</th>
+            <th>涉及信息</th>
+            <th data-region-only="china">中国内地合法性基础（PIPL 第 13 条）</th>
+            <th data-region-only="global">欧洲经济区 / 英国合法性基础（GDPR 第 6 条）</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>设备配对、直连传输及付费端到端加密中继转发</td>
+            <td>本地配对凭据；假名化路由标识、<code>installId</code> / <code>userId</code>、源 IP（连接防滥用）</td>
+            <td data-region-only="china">订立、履行个人作为一方当事人的合同所必需（第 13 条第 2 项）</td>
+            <td data-region-only="global">履行合同所必需（Art. 6(1)(b)）</td>
+          </tr>
+          <tr>
+            <td>订阅核验、恢复购买、席位管控、流量计量与邀请奖励</td>
+            <td>Narwal ID / 假名化标识、Apple <code>appAccountToken</code>、StoreKit / Play 交易凭据、席位标识、字节计数、邀请/兑换记录</td>
+            <td data-region-only="china">订立、履行合同所必需及履行法定职责/法定义务（第 13 条第 2、3 项）</td>
+            <td data-region-only="global">履行合同及法定义务（Art. 6(1)(b)、(c)）</td>
+          </tr>
+          <tr>
+            <td>发送你开启的本地与远程任务推送（含实时活动）</td>
+            <td>APNs / U-Push / FCM 推送令牌、加密推送信封、投递状态与脱敏预览文案（注：在打包了 Firebase 凭据的 Android 构建中，所链接的 FCM SDK 可能在启动时独立于系统地区初始化原生令牌，早于 Narwal 推送网关注册）</td>
+            <td data-region-only="china">取得你的明确同意（第 13 条第 1 项），由系统通知权限与 App 内通知开关独立控制（与诊断统计同意相互独立），可随时关闭撤回</td>
+            <td data-region-only="global">明确同意（Art. 6(1)(a)），由系统通知权限与 App 内通知开关独立控制（与诊断统计同意相互独立），可随时撤回</td>
+          </tr>
+          <tr>
+            <td>可选的崩溃诊断、性能监控与去标识化使用统计</td>
+            <td>设备型号、系统版本、崩溃堆栈、性能指标、去标识化实例 ID 及基础交互事件</td>
+            <td data-region-only="china"><strong>取得你的明确同意（第 13 条第 1 项）</strong>，默认关闭，随时可在「设置」撤回</td>
+            <td data-region-only="global">明确同意（Art. 6(1)(a)），默认关闭，随时可在「设置」撤回</td>
+          </tr>
+          <tr>
+            <td>答复支持邮件、处理隐私权利请求与应对法律主张</td>
+            <td>你的邮箱、来信内容、附件及主动提供的 Narwal ID</td>
+            <td data-region-only="china">履行合同或履行法定职责、法定义务（第 13 条第 2、3 项）</td>
+            <td data-region-only="global">履行合同、法定义务及正当利益（Art. 6(1)(b)/(c)/(f)）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p style="margin-top:.8rem;">拒绝可选诊断统计或通知权限均不影响 Narwal 核心功能的使用。基于同意的处理，你可以随时撤回，撤回不影响此前基于同意已进行的处理效力。</p>
+  </section>
+
+  <section id="not">
+    <h2>四、我们坚持不做的事</h2>
+    <ul>
+      <li>我们<strong>不要求注册</strong>手机号、电子邮箱、真实姓名或密码账号。</li>
+      <li>对于所有 v2 Noise 加密连接，我们<strong>绝不解密、阅读、存储或检索</strong>你的聊天对话、提示词、AI 回复、代码、工作区路径、远程终端 I/O、附件原件、LocalWeb 页面或配对私钥。</li>
+      <li>我们<strong>不出售</strong>个人信息，<strong>不投放</strong>任何广告，不进行跨应用跟踪，也不收集 iOS 广告标识符（IDFA）。</li>
+      <li>我们<strong>不使用</strong>你的任何内容训练或微调 AI 模型，也不对你进行个性化推荐画像或自动化营销。</li>
+      <li>未经你明确点击同意，我们<strong>绝不在冷启动阶段初始化或上报</strong>友盟+ 或 Google Firebase 遥测数据。</li>
+    </ul>
+  </section>
+
+  <section id="sdk">
+    <span id="flow"></span>
+    <h2>五、第三方 SDK 目录与信息流向</h2>
+    <h3>5.1 第三方 SDK 与平台服务接入清单</h3>
+    <p>下表逐项披露 Narwal 集成的全部第三方 SDK 与平台服务组件。统计与诊断 SDK 须经你明确诊断同意且按地区运行时互斥激活；推送投递服务（APNs、非中国大陆 Android 端的 FCM 及中国大陆 Android 端的友盟+ U-Push 基础 SDK）则由系统通知权限与 App 内通知开关独立控制：</p>
+    <div class="table-wrap" role="region" aria-label="第三方 SDK 接入清单" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th>第三方公司主体</th>
+            <th>SDK / 服务名称</th>
+            <th>收集的个人信息字段与触发时机</th>
+            <th>使用目的</th>
+            <th>适用平台、区域与控制方式</th>
+            <th>官方隐私政策</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-region-only="china">
+            <td>友盟同欣（北京）科技有限公司、北京锐讯灵通科技有限公司（友盟+）</td>
+            <td>友盟+ U-App 统计分析 SDK（<code>UMCommon</code>）</td>
+            <td>设备型号、操作系统版本、网络类型、语言/地区、匿名设备标识（IDFV 等，不采集 IDFA）、应用启动与基础功能事件日志；仅在用户明确同意后触发</td>
+            <td>统计应用活跃度与基础功能使用情况，改进产品体验</td>
+            <td>仅中国大陆地区（CN），与 Firebase 运行时互斥；可在「设置 → 诊断与使用统计」随时关闭（立即停止新事件转发，且下次冷启动不再初始化）</td>
+            <td><a href="https://www.umeng.com/page/policy">友盟+ 隐私政策</a> · <a href="https://www.umeng.com/page/tube/privacypolicy">合规声明</a></td>
+          </tr>
+          <tr data-region-only="china">
+            <td>友盟同欣（北京）科技有限公司、北京锐讯灵通科技有限公司（友盟+）</td>
+            <td>友盟+ U-APM 应用性能监控 SDK（<code>UMAPM</code>）</td>
+            <td>崩溃与卡顿（Crash/Block）堆栈、启动耗时、内存与 OOM 指标、网络请求性能监控数据、WebView JS Bridge 与页面性能监控、诊断日志（不含聊天与终端正文）以及设备型号/系统/App 版本；仅在用户明确同意后触发</td>
+            <td>崩溃监测、卡顿与内存性能分析及故障排查</td>
+            <td>仅中国大陆地区（CN），与 Firebase 运行时互斥；可在「设置 → 诊断与使用统计」随时关闭（已初始化的原生 UMAPM 监控将在下次重启 App 时完全停止）</td>
+            <td><a href="https://www.umeng.com/page/policy">友盟+ 隐私政策</a> · <a href="https://www.umeng.com/page/tube/privacypolicy">合规声明</a></td>
+          </tr>
+          <tr data-region-only="china">
+            <td>友盟同欣（北京）科技有限公司、北京锐讯灵通科技有限公司（友盟+）</td>
+            <td>友盟+ U-Push 基础推送 SDK</td>
+            <td>U-Push 推送设备令牌（Device Token）、设备型号、操作系统版本、网络状态及消息到达/点击状态；Narwal 仅在用户开启通知后向推送网关注册令牌</td>
+            <td>向中国大陆 Android 设备投递后台任务提醒通知</td>
+            <td>仅中国大陆地区 Android 版本（仅集成 U-Push 基础 SDK；iOS 全部使用 Apple APNs，非 CN Android 使用 FCM）；受系统通知权限与 App 内通知开关独立控制（与诊断统计同意相互独立），可随时关闭；令牌与投递记录保存期限遵循友盟+ 公开发布的隐私政策</td>
+            <td><a href="https://www.umeng.com/page/policy">友盟+ 隐私政策</a> · <a href="https://www.umeng.com/page/tube/privacypolicy">合规声明</a></td>
+          </tr>
+          <tr data-region-only="global">
+            <td>Google LLC</td>
+            <td>Firebase Analytics（Google Analytics for Firebase）</td>
+            <td>假名化应用实例标识（App Instance ID）、设备型号、操作系统版本、语言/地区及去标识化基础交互事件参数；仅在用户明确同意后触发</td>
+            <td>统计分析海外版本使用趋势与功能表现，优化产品体验</td>
+            <td>仅非中国大陆地区（Non-CN），与友盟+ 运行时互斥；可在「设置 → 诊断与使用统计」随时关闭</td>
+            <td><a href="https://policies.google.com/privacy">Google 隐私权政策</a> · <a href="https://firebase.google.com/support/privacy">Firebase 隐私说明</a></td>
+          </tr>
+          <tr data-region-only="global">
+            <td>Google LLC</td>
+            <td>Firebase Crashlytics</td>
+            <td>崩溃堆栈跟踪、Crashlytics 安装 UUID、设备硬件与系统状态、崩溃前诊断面包屑（不含会话或代码内容）；仅在用户明确同意后触发</td>
+            <td>崩溃收集、异常诊断与稳定性修复</td>
+            <td>仅非中国大陆地区（Non-CN），与友盟+ 运行时互斥；撤回同意后立即停止应用层转发并停用后续事件的自动采集，已激活会话监控的完全停止在下次重启 App 时生效，且下一次非中国大陆拒绝态冷启动会请求 Crashlytics 一次以清除此前未发送的崩溃报告（此后拒绝态冷启动不再初始化遥测 SDK）</td>
+            <td><a href="https://firebase.google.com/support/privacy">Firebase 隐私说明</a></td>
+          </tr>
+          <tr data-region-only="global">
+            <td>Google LLC</td>
+            <td>Firebase Cloud Messaging（FCM）</td>
+            <td>FCM 推送设备令牌、Firebase 安装/配置元数据及消息投递状态；在打包了 Firebase Messaging 凭据的 Android 构建版本中，所链接的 FCM SDK 可能在 App 启动时独立于运行时地区执行原生 FCM 注册/令牌初始化，而 Narwal 自身仅在你开启通知后才向 Narwal 推送网关注册该令牌并派发任务提醒</td>
+            <td>向非中国大陆 Android 设备投递后台任务提醒</td>
+            <td>打包了 Firebase Messaging 凭据的 Android 构建版本（原生 SDK 启动初始化取决于构建凭据且独立于运行时系统地区；Narwal 仅将非中国大陆 Android 推送路由至 FCM，iOS 使用 Apple APNs）；Narwal 推送网关注册与提醒派发受系统通知权限与 App 内通知开关独立控制（与诊断统计同意相互独立）</td>
+            <td><a href="https://firebase.google.com/support/privacy">Firebase 隐私说明</a></td>
+          </tr>
+          <tr data-region-only="global">
+            <td>Google LLC</td>
+            <td>Google Cloud BigQuery（可选；仅在项目设置中启用 Firebase 导出时适用）</td>
+            <td>如在 Google Analytics / Firebase 项目设置中启用了 BigQuery 关联导出，则包含假名化的事件级（event-level）Firebase Analytics 导出记录（App Instance ID、设备/系统元数据与脱敏事件参数，不含聊天、代码、终端输出或明文身份信息）</td>
+            <td>可选的海外版本长期指标与留存分析</td>
+            <td>仅非中国大陆地区（Non-CN）且在 Google Analytics / Firebase 项目设置中启用导出时适用；受用户诊断同意开关控制；数据集存储区域与保留窗口遵循该项目的实际配置</td>
+            <td><a href="https://cloud.google.com/terms/cloud-privacy-notice">Google Cloud 隐私声明</a></td>
+          </tr>
+          <tr data-region-only="global">
+            <td>Google LLC</td>
+            <td>Google Play Billing（Android 应用内购买与订阅）</td>
+            <td>购买令牌（Purchase Token）、订单号、产品 ID、订阅状态与试用/续费资格（不向 Narwal 提供你的 Google 账号邮箱或银行卡信息）</td>
+            <td>处理海外 Android 端 Narwal Plus / Pro 订阅购买、试用校验与权益同步</td>
+            <td>海外 Android（Google Play）平台订阅与内购场景</td>
+            <td><a href="https://policies.google.com/privacy">Google 隐私权政策</a></td>
+          </tr>
+          <tr>
+            <td>Apple Inc.</td>
+            <td>Apple Push Notification service（APNs）</td>
+            <td>APNs 推送令牌、Live Activity 令牌及最小化通知载荷；仅在用户授权通知权限后触发</td>
+            <td>向 iOS / iPadOS / watchOS 设备投递任务提醒与实时活动更新</td>
+            <td>全球 Apple 平台；受系统通知权限与 App 内通知开关独立控制（与诊断统计同意相互独立）；可在 iOS 系统设置或 App 通知开关随时关闭</td>
+            <td><a href="https://www.apple.com/legal/privacy/">Apple 隐私政策</a></td>
+          </tr>
+          <tr>
+            <td>Apple Inc.</td>
+            <td>Apple StoreKit（应用内购买与订阅）</td>
+            <td>签名交易凭据（JWS）、产品 ID、<code>appAccountToken</code>、订阅状态与试用/续费资格（不向 Narwal 提供 Apple ID 邮箱或银行卡信息）</td>
+            <td>处理 Narwal Plus / Pro 订阅购买、试用校验、恢复购买与状态同步</td>
+            <td>全球 Apple 平台订阅与内购场景</td>
+            <td><a href="https://www.apple.com/legal/privacy/">Apple 隐私政策</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>5.2 基础设施与你自行连接的其他外部服务</h3>
+    <div class="table-wrap" role="region" aria-label="基础设施与其他外部服务" tabindex="0">
+      <table>
+        <thead><tr><th>接收方 / 服务商</th><th>接收内容</th><th>目的与控制关系</th></tr></thead>
+        <tbody>
+          <tr data-region-only="china"><td>中国内地中继与计费节点（默认域名 <code>astropath.work</code>）</td><td>不可解密的 Noise E2EE 密文帧及假名化订阅/席位/奖励/字节计数元数据</td><td>为接入 CN 节点的连接提供加密中继与计费同步</td></tr>
+          <tr data-region-only="global"><td>海外中继与计费节点（默认域名 <code>relay-us.astropath.work</code>）</td><td>不可解密的 Noise E2EE 密文帧及假名化订阅/席位/奖励/字节计数元数据</td><td>为接入海外 GL 节点的连接提供加密中继与计费同步</td></tr>
+          <tr><td>Narwal 推送网关服务（按 App 构建/地区配置独立选择，独立于中继与计费节点）</td><td>平台推送令牌（APNs / FCM / U-Push）、加密推送信封、投递状态记录及可选的脱敏预览文本</td><td>独立于中继/计费路由，向已开启通知的设备投递后台任务提醒与 iOS 实时活动更新</td></tr>
+          <tr><td>GitHub（Pages、Issues 及你本机调用的 GitHub API）</td><td>本网站访问数据；你公开发布的 Issue；由你桌面端本地凭据发起的 Projects/Issues 请求</td><td>托管本法律页面、公开问题反馈区及由你主动启用的 GitHub 看板同步</td></tr>
+          <tr><td>npm 注册表</td><td>软件包下载请求与常规网络元数据</td><td>安装与更新 Narwal 桌面插件</td></tr>
+          <tr><td>DeepSeek API 及你自选的模型服务商</td><td>你主动查询余额时的 API 请求，以及 DSH 按你本地配置发送的提示词与工具调用内容</td><td>余额展示、AI 回复与工具执行（直接发生于你与所选服务商之间）</td></tr>
+          <tr><td>Tailscale（如你自行配置）</td><td>你私网的设备与组网元数据</td><td>经由你自己的 Tailscale 私网直连桌面设备</td></tr>
+          <tr><td>Microsoft Outlook</td><td>你发送至客服/隐私邮箱的邮件与附件</td><td>接收并答复你的支持与隐私权利请求</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>5.3 法律要求与权利保护</h3>
+    <p>如法律法规、有效法院判决或有约束力的主管机关要求披露信息，或为调查滥用、防范欺诈、保护人身与财产安全所必需，我们可能在必要范围内配合。对于采用 v2 Noise 端到端加密的连接，我们不持有任何明文业务内容可供披露。在法律允许范围内，我们会及时通知受影响的你。</p>
+
+    <h3>5.4 业务变更</h3>
+    <p>如 Narwal 未来因运营主体变更、合并或转让而涉及相关假名化计费或支持记录转移，新运营者仍须严格遵守本政策承诺，且我们将在变更生效前通过 App 或本页提前公告通知。</p>
+  </section>
+
+  <section id="transfers">
+    <h2>六、数据存储地点、节点路由与跨境传输</h2>
+    <ul>
+      <li><strong>计费 API、v2 加密中继与推送网关三者独立路由：</strong>Narwal 分别决定计费接口、v2 加密中继与推送网关的接入地址：
+        <ul>
+          <li><em>计费与订阅 API 地址路由：</em>按以下顺序选择接口域名：(1) 显式构建/环境配置覆盖地址（如有）；(2) 当前已配对桌面端的中继域名（如已配置）；(3) 其余情形按设备系统地区默认路由——已识别的中国大陆地区默认接入境内节点 <code>astropath.work</code>（归类为 <code>CN</code>），非中国大陆或无法识别地区默认回退至海外节点 <code>relay-us.astropath.work</code>（归类为 <code>GL</code>）。你在「设置 → 账户」中看到的 <strong>Narwal ID</strong> 区域前缀（<code>NW-CN-</code> 或 <code>NW-GL-</code>）反映的是上述计费域名的归类结果。</li>
+          <li><em>v2 加密中继流量：</em>离网连接时，v2 中继实际拨号连接的是为该次桌面配对<strong>独立签发并本地保存的中继访问授权（Relay access grant）</strong>所指向的中继节点，而非单纯依赖设备系统地区。</li>
+          <li><em>推送网关路由：</em>Narwal 推送网关地址按 App 地区与构建配置<strong>独立于中继和计费节点</strong>选择。开启通知后，设备向所配置的推送网关注册推送令牌，并经由 Apple APNs（全球 Apple 平台）、Google FCM（非中国大陆 Android 版本）或友盟+ U-Push 基础 SDK（中国大陆 Android 版本）转发提醒。</li>
+          <li><em>加密边界说明（Noise E2EE 与 TLS）：</em><strong>Noise 协议端到端加密（E2EE）</strong>保护的是桌面与移动端之间的隧道业务负载（消息、指令、代码、终端 I/O、文件、LocalWeb 预览），使中继服务器无法解密内容，但<strong>并不对服务器隐藏计费、账户、路由或推送控制元数据</strong>；与我们服务器交互的计费、路由和推送控制元数据通过 <strong>HTTPS/TLS</strong> 进行传输层加密保护。</li>
+        </ul>
+      </li>
+      <li><strong>推送通知投递（与诊断统计同意相互独立）：</strong>Narwal 推送网关注册与任务提醒派发（全球 Apple 平台的 Apple APNs、非中国大陆 Android 端的 Google FCM，以及中国大陆 Android 端的友盟+ U-Push 基础 SDK）受<strong>系统通知权限与 App 内通知开关</strong>控制，与可选诊断与使用统计同意完全独立。在打包了 Firebase Messaging 凭据的 Android 构建版本中，所链接的 Google FCM SDK 可能在 App 启动时独立于运行时系统地区向 Firebase 执行原生 FCM 注册/令牌初始化，早于 Narwal 推送网关注册。</li>
+      <li data-region-only="china"><strong>中国大陆用户与跨境路由说明（PIPL）：</strong>在系统地区识别为中国大陆且计费 API 路由与桌面配对的 v2 中继授权均指向境内节点（<code>astropath.work</code>，<code>NW-CN-*</code>）时，计费与中继元数据在中华人民共和国境内处理，同意开启诊断后仅启用境内友盟+ SDK（绝不启用 Firebase/BigQuery），中国大陆 Android 通知使用境内友盟+ U-Push 基础 SDK。但我们不承诺在所有配置下均仅限境内路由，亦未就地区回退或桌面授权路由设置额外的前置连接同意弹窗：若你配对的桌面端 v2 中继授权或显式覆盖地址指向海外节点，或设备运行于无法识别/非中国大陆系统地区，则 Noise 加密密文帧、假名化计费/路由元数据或推送请求可能传输至境外节点（<code>relay-us.astropath.work</code>，由运营者张旭运营以提供离网加密转发与订阅核验）或境外推送网关；同时，在 iOS 上开启通知会经由 Apple Inc. 的 APNs 投递，打包了 Firebase Messaging 凭据的 Android 构建亦可能在启动时独立于运行时地区触发原生 FCM SDK 向 Google LLC 注册。就用户主动发起的跨境远程连接、海外桌面端中继授权以及地区回退计费路由，我们在适用范围内依据履行合同 / 用户主动请求提供服务，并遵守中国内地适用法律法规的跨境传输义务（含《个人信息保护法》第 38–39 条），不作一揽子豁免承诺；你可随时联系 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a> 行使跨境传输相关权利，或仅通过局域网/Tailscale 直连使用。你在桌面 DSH 中自行配置的境外模型服务、GitHub 或 Tailscale 属你本人直接发起的连接。</li>
+      <li data-region-only="global"><strong>中国大陆以外用户（EEA、英国、瑞士、美国及其他地区）：</strong>默认接入海外节点 <code>relay-us.astropath.work</code> 进行计费与中继。另行区分：<strong>仅在你主动同意开启「诊断与使用统计」后</strong>，Narwal 才使用 Google LLC 的 Firebase Analytics、Firebase Crashlytics 以及（如在 Google Analytics / Firebase 项目设置中启用）可选的 Google Cloud BigQuery 导出（可能在美国或其他 Google Cloud 区域处理）；Narwal <strong>仅在你开启通知后</strong>才向 Narwal 推送网关注册推送令牌（Apple 平台经由 Apple Inc. 的 APNs，非中国大陆 Android 端经由 Google LLC 的 FCM；注：打包了 Firebase 凭据的 Android 构建可能在启动时执行原生 FCM SDK 初始化）。对于欧洲经济区、英国与瑞士用户，适用的跨境传输法律分别包括 <strong>GDPR / UK GDPR</strong> 以及<strong>《瑞士联邦数据保护法》（Swiss FADP，第 16–17 条）</strong>（瑞士独立于 GDPR / UK GDPR）。用户主动发起的跨境远程连接、海外桌面中继授权及回退计费路由在适用范围内依据履行合同 / 用户主动请求提供服务（不对全部持续传输主张一揽子豁免）；当上述列明的第三方子处理方/服务商（如 Google LLC 或 Apple Inc.）在其自身服务中开展跨境传输时，适用其各自公布的跨境传输保障机制（例如欧盟标准合同条款 SCCs、英国国际数据传输附录 UK IDTA、瑞士 FADP 附录及适用的数据隐私框架 DPF 认证）。</li>
+    </ul>
+  </section>
+
+  <section id="retention">
+    <h2>七、数据保存期限与删除机制</h2>
+    <p>我们仅在实现本政策所述目的及遵守适用法律所需的期限内保存信息，超期或经核验收到删除请求后将删除或不可逆匿名化处理：</p>
+    <div class="table-wrap" role="region" aria-label="数据保存期限表" tabindex="0">
+      <table>
+        <thead><tr><th>信息类型</th><th>保存位置</th><th>保存期限与清理方式</th></tr></thead>
+        <tbody>
+          <tr><td>配对凭据、桌面日志、远程终端历史、Maid 配置与头像</td><td>你的手机本地存储与桌面电脑</td><td>完全由你本地控制，直至你在桌面撤销配对、清除数据或卸载 App 与插件（iOS 钥匙串项可能在卸载后保留，重置或重配可覆盖）</td></tr>
+          <tr><td>应用锁密码记录</td><td>手机本地安全存储（Keychain / SecureStore）</td><td>直至你在设置中关闭应用锁或完成「忘记密码」清空重置</td></tr>
+          <tr><td>假名化计费、席位、流量计数及邀请奖励记录</td><td>所属区域（CN 或 GL）中继计费服务</td><td>在维持有效订阅、恢复购买、防滥用与反欺诈、优惠券/邀请对账及适用法定留存义务所需期限内保存。目前不提供服务端记录的自动化自助擦除通道；你可按第九部分通过邮件提出申请，我们将在确认归属权后依据适用法律处理可核验的请求（若服务端记录与 Apple 交易标识或区域编码绑定，可能需要补充核验信息，且依法须留存的最小财务对账或反滥用记录除外）</td></tr>
+          <tr><td>中继传输密文帧</td><td>中继节点内存</td><td>实时转发后立即丢弃，<strong>不做任何落盘存储</strong></td></tr>
+          <tr><td>推送令牌、加密推送信封与投递记录</td><td>推送网关服务（及下游 APNs / FCM / U-Push 服务商）</td><td>网关侧推送令牌留存至关闭通知、取消配对、令牌失效或经核验申请删除；加密推送信封与投递状态记录仅在送达重试与防重放期间短暂留存，在投递完成或过期后自动清理。下游平台推送服务商侧的留存期限遵循各平台公开发布的留存政策</td></tr>
+          <tr data-region-only="china"><td>友盟+ 统计、性能及 U-Push 基础 SDK（仅 CN）</td><td>友盟+ 中国境内服务器</td><td>依友盟+ 官方隐私政策与平台保留周期执行，期满自动删除或聚合匿名化</td></tr>
+          <tr data-region-only="global"><td>Firebase Analytics、Crashlytics 与可选 BigQuery（仅 Non-CN）</td><td>Google LLC / Google Cloud</td><td>Firebase Analytics（GA4）数据保留周期按项目控制台配置执行（最长 14 个月）；Crashlytics 崩溃报告由 Google 保留 90 天；如在 Google Analytics / Firebase 项目设置中启用了 BigQuery 导出，假名化事件级导出遵循该项目所配置的数据集区域与保留窗口</td></tr>
+          <tr><td>支持与隐私权利邮件</td><td>支持邮箱服务商</td><td>仅在合理必要范围内保存，用于处理和跟进你的支持或隐私权利请求并履行适用法律及合规记录义务</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="security">
+    <h2>八、安全保护措施</h2>
+    <ul>
+      <li><strong>端到端认证加密（Noise 协议）与 TLS 传输安全：</strong>所有 v2 配对均通过绑定配对公钥的 Noise 握手相互认证，并对桌面与移动端之间的隧道业务负载实施端到端加密，中继服务器无法解密或篡改内容；与我们服务器交互的计费、路由及推送控制元数据通过 HTTPS/TLS 加密传输。</li>
+      <li><strong>应用锁故障关闭（Fail-Closed）保护：</strong>启用应用锁后，冷启动在钥匙串校验完成前不渲染受保护路由；钥匙串异常时保持锁定；忘记密码重置须二次确认持久化配对清单已完全清空后才解除锁定。</li>
+      <li><strong>遥测先同意后初始化与地区互斥：</strong>未获明确同意前不初始化任何第三方遥测 SDK；同意后运行时按地区严格互斥加载。</li>
+      <li><strong>安全事件响应：</strong>如发生影响你个人信息安全的事件，我们将按 PIPL、GDPR 及其他适用法律及时向监管机关报告并通知受影响的你。</li>
+    </ul>
+  </section>
+
+  <section id="rights">
+    <h2>九、你的隐私权利与行使方式</h2>
+    <p>依据你所在地区的适用法律，你享有知情权、决定权、查阅权、复制权、更正补充权、删除权、撤回同意权、限制或反对处理权、数据可携带权及要求解释处理规则的权利。请发送邮件至 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a> 行使权利。</p>
+    <p data-region-only="china">我们将在法定时限内完成核验与答复：<strong>中国内地 PIPL 项下不超过 15 个工作日</strong>。</p>
+    <p data-region-only="global">我们将在法定时限内完成核验与答复：<strong>GDPR / UK GDPR 项下不超过 1 个月</strong>；美国加州 CCPA/CPRA 项下不超过 45 天。</p>
+
+    <h3>9.1 自助管理、撤回同意与申请删除服务端记录</h3>
+    <ul>
+      <li><strong>撤回诊断与统计同意：</strong>随时在 App<strong>「设置 → 设置 → 诊断与使用统计」</strong>关闭开关，立即停止应用层事件与页面转发、停用 Firebase Analytics/Crashlytics 对后续事件的自动采集，并在本地持久化保存 <code>denied</code> 状态。已初始化的原生监控（如友盟+ UMAPM 或当前激活的 Crashlytics 会话）的完全停止将于下次重启 App 时生效；在下一次非中国大陆拒绝态冷启动时，App 会（在关闭自动采集的前提下）请求 Firebase Crashlytics 一次以清除此前未发送的崩溃报告，此后拒绝态冷启动不再初始化遥测 SDK。</li>
+      <li><strong>撤回系统权限：</strong>随时在设备系统「设置 → Narwal」关闭通知、相机（扫码）、本地网络或照片权限。</li>
+      <li><strong>删除本地数据与撤销配对：</strong>在桌面插件中撤销配对即可立即切断远程访问；在手机端移除设备、关闭应用锁并卸载 App 即可清理本地缓存。</li>
+      <li><strong>申请删除服务端假名化记录：</strong>目前 Narwal 不提供服务端记录的自动化自助擦除流程。如需申请查阅或删除服务端关联的计费、席位、推送绑定或流量记录，请在 App<strong>「设置 → 账户」</strong>复制展示的 <strong>Narwal ID</strong>（<code>NW-CN-XXXX-XXXX</code> 或 <code>NW-GL-XXXX-XXXX</code>，对应服务端签发的邀请/奖励码或本地由 <code>userId</code> 派生的客服辅助标识）并发送邮件至 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a>。我们将在确认归属权后依据适用法律处理可核验的请求；由于服务端记录可能与 Apple App Store 交易标识或区域编码绑定（且 8 位十六进制展示码本身不足以单独证明归属权），可能需要你提供补充核验信息（如 Apple 交易/收据信息或客服确认信息）以便定位并核实符合条件的记录，依法须留存的最小财务对账或反滥用记录除外。（注：删除服务端记录不会自动取消你在 Apple App Store 的续期订阅，请先在 Apple ID 订阅设置中取消。）</li>
+    </ul>
+
+    <h3>9.2 监管投诉渠道</h3>
+    <ul>
+      <li data-region-only="china"><strong>中国内地：</strong>国家网信部门、工信部门或其他履行个人信息保护职责的监管机构。</li>
+      <li data-region-only="global"><strong>欧洲经济区、英国与瑞士：</strong><a href="https://edpb.europa.eu/about-edpb/about-edpb/members_en">EDPB 成员监管机构</a> 或英国 <a href="https://ico.org.uk/make-a-complaint/">ICO</a>。</li>
+      <li data-region-only="global"><strong>美国加州：</strong><a href="https://cppa.ca.gov/">加州隐私保护局（CPPA）</a>（我们不出售个人信息，也不为跨情境行为广告共享个人信息）。</li>
+      <li data-region-only="global"><strong>日本、韩国、澳大利亚、新西兰、新加坡与巴西：</strong>我们全面尊重 APPI、PIPA、Privacy Act、PDPA 与 LGPD 赋予的法定隐私权利。</li>
+    </ul>
+  </section>
+
+  <section id="children">
+    <h2>十、未成年人保护</h2>
+    <p data-region-only="china">Narwal 是面向软件开发者的生产力工具，不面向儿童提供服务。<strong>在中国内地，未满 14 周岁的儿童不得在未经父母或其他监护人明确同意的情况下使用本产品或购买订阅</strong>（未满 18 周岁付费订阅须经监护人同意）。如监护人发现未成年人未经同意使用了 Narwal，请联系 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a>，核实后我们将立即删除相关记录。</p>
+    <p data-region-only="global">Narwal 是面向软件开发者的生产力工具，不面向儿童提供服务。在欧洲经济区和英国须年满 <strong>16 周岁</strong>；在美国及其他适用地区须年满 <strong>13 周岁</strong>（或当地法律规定的更高数字同意年龄）。如监护人发现未成年人未经同意使用了 Narwal，请联系 <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a>，核实后我们将立即删除相关记录。</p>
+  </section>
+
+  <section id="cookies">
+    <h2>十一、Cookie 与本网站</h2>
+    <p>本法律文档网站自身不设置 Cookie、不加载广告或第三方追踪像素，也不嵌入外部跟踪脚本。GitHub Pages 按其政策处理基础静态文件访问日志。由于我们不跨站追踪或出售个人信息，自然尊重「Do Not Track」与全局隐私控制（GPC）信号。</p>
+  </section>
+
+  <section id="ai">
+    <h2>十二、自动化决策与 AI 生成内容</h2>
+    <p>Narwal 自身不作出对你产生法律效力或重大影响的自动化决策或差异化定价。你在 App 中看到的 AI 回复与工具操作来自你本地运行的 DSH 及你自行配置的模型服务，请务必在执行前自行复核。</p>
+  </section>
+
+  <section id="changes">
+    <h2>十三、本政策的更新与通知</h2>
+    <p>当产品功能、第三方 SDK 目录或法律法规发生变化时，我们会及时修订本政策并在顶部更新版本号与生效日期。对实质性变更或扩大收集范围，我们将在生效前通过 App 内提示或本页公告，依法需要重新征得同意的将主动向你征求同意。</p>
+    <p>本政策以简体中文与英文发布。如有歧义，在法律允许范围内，面向中国内地用户以简体中文版为准，面向中国内地以外用户以英文版为准；强制性法定权利不受影响。</p>
+  </section>
+
+  <section id="contact">
+    <h2>十四、联系我们与投诉渠道</h2>
+    <ul>
+      <li><strong>运营者：</strong>张旭（个人开发者）</li>
+      <li><strong>隐私与客服邮箱：</strong><a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a></li>
+      <li data-region-only="china"><strong>ICP 备案号：</strong><a href="https://beian.miit.gov.cn/">浙ICP备2026014812号-5A</a></li>
+      <li><strong>公开技术反馈：</strong><a href="https://github.com/ceasarXuu/narwal-dsh-remote/issues">GitHub Issues</a>（请勿公开发布隐私信息、配对二维码、密钥或 Narwal ID）</li>
+    </ul>
+    <p>你可随时在 Narwal App 的「设置 → 关于」、首次启动隐私弹窗以及订阅购买页底部查阅本隐私政策。</p>
+  </section>
+
+  <footer>
+    Narwal · <a href="privacy.html">隐私政策</a> · <a href="terms.html">服务条款</a> · <a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a><span data-region-only="china"><br>
+    运营者：张旭（个人开发者） · 备案号：<a href="https://beian.miit.gov.cn/">浙ICP备2026014812号-5A</a></span>
+  </footer>
+</main>
+<script>
+(() => {
+  const html = document.documentElement;
+  const select = document.getElementById('region-select');
+  if (!select) return;
+  const valid = v => v === 'china' || v === 'global';
+  const params = new URLSearchParams(location.search);
+  const paramRegion = params.get('region');
+  const syncNav = r => {
+    document.querySelectorAll('nav.top a[href], footer a[href]').forEach(a => {
+      const raw = a.getAttribute('href') || '';
+      if (!raw.endsWith('.html') && !raw.includes('.html?')) return;
+      const base = raw.split('?')[0];
+      if (base.endsWith('index.html')) return;
+      a.setAttribute('href', `${base}?region=${r}`);
+    });
+  };
+  const apply = (r, pushUrl) => {
+    if (!valid(r)) return;
+    html.dataset.region = r;
+    select.value = r;
+    syncNav(r);
+    if (pushUrl) {
+      const next = new URL(location.href);
+      next.searchParams.set('region', r);
+      history.replaceState(null, '', next.toString());
+    }
+  };
+  if (valid(paramRegion)) apply(paramRegion, false);
+  else syncNav(html.dataset.region || select.value);
+  select.addEventListener('change', () => apply(select.value, true));
+})();
+</script>
+</body>
+</html>
