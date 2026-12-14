@@ -873,3 +873,161 @@ test('R4 P0 #1 & #2 & P1 #2: 100 KB emoji split finishes <50ms without surrogate
 	)
 	assert.equal(protoSent[0]?.event, 'narwal/protocol')
 })
+
+test('Round 2 fixes: lifecycle revision bump, multi-device relayDesktopId, coalesced seqStart, dialer expiry retire, renewal waitSync', async () => {
+	const { createRelayBilling } = await import('../relay-billing-sync.js')
+	const { deliverTerminalOutputWithPump } = await import('../relay-billing-route.js')
+	const { RelayDialer } = await import('../relay-dialer.js')
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { RelayAccessController } = await import('../relay-access-controller.js')
+	const { mkdtempSync, rmSync } = await import('node:fs')
+	const { tmpdir } = await import('node:os')
+	const { join } = await import('node:path')
+
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-r2-sync-'))
+	try {
+		const store = new RelayAccessStore(dir)
+		const origin = 'https://astropath.work'
+		const route1 = 'a'.repeat(32)
+		const route2 = 'b'.repeat(32)
+		const pair1 = '1'.repeat(32)
+		const pair2 = '2'.repeat(32)
+		const now = Date.now()
+		await store.update(() => store.load(), () => ({
+			format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: origin,
+			accountsByOrigin: {
+				[origin]: {
+					ownerId: 'u1', relayDesktopId: 'desk-1', accountToken: 'c'.repeat(64), desktopToken: 'd'.repeat(64),
+					accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+				},
+			},
+			accessRoutes: {
+				[route1]: {
+					routeId: route1, origin, ownerId: 'u1', relayDesktopId: 'desk-1', routeEpoch: 1,
+					expiresAt: now - 1_000, remoteState: 'paused', phoneToken: 'e'.repeat(64), pairId: pair1,
+				},
+			},
+			devices: {
+				[pair1]: { phoneKey: 'f'.repeat(64), allowRelay: true, authorityState: 'paused', revision: 1, selectedRoute: { kind: 'access', origin, routeId: route1 } },
+				[pair2]: { phoneKey: '9'.repeat(64), allowRelay: true, authorityState: 'unconfigured', revision: 1 },
+			},
+			pendingOps: [], receipts: [],
+		}))
+
+		// 1. R2-01: bind entitlement -> syncAccessRouteLifecycle bumps device revision
+		const relayStub = {
+			access: store,
+			pairings: { paired: id => ({ id, phoneKey: id === pair1 ? 'f'.repeat(64) : '9'.repeat(64) }) },
+			http: { billingEntitlement: async () => ({ userId: 'u1', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 5, entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: false, maxPairedHosts: 3, allowedHostIds: ['desk-1'], usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 } }) },
+			bridge: {},
+			active: new Map(),
+		}
+		const billing = createRelayBilling(relayStub)
+		billing.bind(pair1, {
+			userId: 'u1', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2,
+			entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: false,
+			maxPairedHosts: 3, allowedHostIds: ['desk-1'],
+			usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+		}, { routeId: route1, connectionGen: 1 })
+		await billing.flushLifecycle(pair1)
+		assert.equal(store.verify().accessRoutes[route1].remoteState, 'active')
+		assert.equal(store.verify().devices[pair1].revision, 2, 'lifecycle unlock must bump device authority revision')
+
+		// 2. R2-04: prepareBillingRoute on 2nd device preserves accountsByOrigin[origin].relayDesktopId
+		const { prepareBillingRoute } = await import('../relay-billing-route.js')
+		let sentRouteId = 'UNSET'
+		await prepareBillingRoute({
+			access: store,
+			pairings: relayStub.pairings,
+			http: {
+				billingAttach: async req => {
+					sentRouteId = req.routeId
+					return {
+						routeId: route2, mobileToken: '7'.repeat(64), userId: 'u1', relayDesktopId: 'desk-other',
+						entitlement: { userId: 'u1', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 3, entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: false, maxPairedHosts: 3, allowedHostIds: ['desk-1'], usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 } },
+					}
+				},
+			},
+			billing: { connection: () => ({ routeId: route2, connectionGen: 1 }), beginConnection: () => {}, bind: () => {} },
+			bridge: { store: { getDesktopId: () => 'desk-other' } },
+		}, pair2, { claimToken: '1'.repeat(64), relayUrl: origin, hostId: 'desk-1' })
+		assert.equal(sentRouteId, undefined)
+		assert.equal(store.verify().accountsByOrigin[origin].relayDesktopId, 'desk-1', '2nd device must preserve relayDesktopId')
+
+		// 3. R2-02: commercial route with expired route.expiresAt refreshes billing before rotating phoneToken
+		await store.update(() => store.load(), cur => ({
+			state: { ...cur, accessRoutes: { ...cur.accessRoutes, [route1]: { ...cur.accessRoutes[route1], expiresAt: now - 10_000, remoteState: 'active' } } },
+		}))
+		let rotateCalled = false
+		const ctrl = new RelayAccessController({
+			store,
+			http: { upsertRoute: async () => { rotateCalled = true; throw new Error('must not rotate') } },
+			pairings: () => relayStub.pairings,
+			dialer: () => null,
+			bridge: { billing },
+			now: () => now,
+		})
+		await ctrl.boot()
+		assert.equal(rotateCalled, false, 'commercial renewal must sync rather than rotate phoneToken')
+		assert.ok(store.verify().accessRoutes[route1].expiresAt > now)
+		await ctrl.stop()
+
+		// 4. R2-03: RelayDialer retry() retires expired entry so start() dials again after renewal
+		let expiresAt = now + 5_000
+		let virtualNow = now
+		const pending = []
+		let nextTimer = 1
+		let dialed = 0
+		class FakeWs {
+			constructor() { dialed += 1 }
+			on() {}
+			once(ev, fn) { if (ev === 'close') this.onClose = fn }
+			terminate() { this.onClose?.(1006) }
+		}
+		const dialer = new RelayDialer({
+			bridge: { deps: { WS: FakeWs } },
+			pairings: () => ({ paired: id => ({ id, phoneKey: 'f'.repeat(64) }) }),
+			readAccess: () => ({
+				policy: { enabled: true },
+				accountsByOrigin: { [origin]: { desktopToken: 'd'.repeat(64), verificationState: 'verified' } },
+				accessRoutes: { [route1]: { routeId: route1, origin, routeEpoch: 1, remoteState: 'active', expiresAt, phoneToken: 'e'.repeat(64) } },
+				devices: { [pair1]: { phoneKey: 'f'.repeat(64), allowRelay: true, selectedRoute: { kind: 'access', origin, routeId: route1 } } },
+			}),
+			accept: () => {},
+			now: () => virtualNow,
+			schedule: fn => { pending.push(fn); return nextTimer++ },
+			cancel: () => {},
+		})
+		dialer.start({ id: pair1, phoneKey: 'f'.repeat(64) })
+		assert.equal(dialed, 1)
+		virtualNow += 10_000
+		dialer.entries.get(pair1).socket.terminate()
+		assert.equal(dialer.entries.has(pair1), false, 'retry() on expired target must remove stale non-terminal entry')
+		expiresAt = virtualNow + 60_000
+		dialer.start({ id: pair1, phoneKey: 'f'.repeat(64) })
+		assert.equal(dialed, 2, 'subsequent start() after renewal must redial')
+		dialer.stopAll()
+
+		// 5. R2-08: coalesced terminal output preserves seqStart while socket has backpressure
+		const sentFrames = []
+		const dev = { tokenId: pair1, transport: 'relay', active: true, disposed: false, socket: { outboundBytes: 2_000_000, outgoing: [] } }
+		deliverTerminalOutputWithPump({
+			bridge: { stopping: false, billing: { connection: () => ({ routeId: route1, connectionGen: 1 }) }, send: (_d, f) => sentFrames.push(f) },
+			device: dev, payload: { terminalId: 't1', seq: 10, data: 'hello ' }, bytes: 6,
+			chargeStrict: async () => {}, assertAccess: async () => {},
+		})
+		deliverTerminalOutputWithPump({
+			bridge: { stopping: false, billing: { connection: () => ({ routeId: route1, connectionGen: 1 }) }, send: (_d, f) => sentFrames.push(f) },
+			device: dev, payload: { terminalId: 't1', seq: 11, data: 'world' }, bytes: 5,
+			chargeStrict: async () => {}, assertAccess: async () => {},
+		})
+		dev.socket.outboundBytes = 0
+		await new Promise(r => setTimeout(r, 60))
+		assert.equal(sentFrames.length, 1)
+		assert.equal(sentFrames[0].payload.seqStart, 10)
+		assert.equal(sentFrames[0].payload.seq, 11)
+		assert.equal(sentFrames[0].payload.data, 'hello world')
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})

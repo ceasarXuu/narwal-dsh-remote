@@ -24,8 +24,15 @@ async function syncAccessRouteLifecycle(relay, event) {
 		if (!route) return current
 		const effectiveExpiresAt = nextExpiresAt !== null ? nextExpiresAt : route.expiresAt
 		if (route.remoteState === nextRemoteState && route.expiresAt === effectiveExpiresAt) return current
+		const devices = current?.devices ? { ...current.devices } : {}
+		for (const [pairId, device] of Object.entries(devices)) {
+			if (device?.selectedRoute?.kind === 'access' && device.selectedRoute.routeId === routeId) {
+				devices[pairId] = { ...device, revision: (Number.isSafeInteger(device.revision) ? device.revision : 0) + 1 }
+			}
+		}
 		return {
 			...current,
+			devices,
 			accessRoutes: {
 				...current.accessRoutes,
 				[routeId]: { ...route, remoteState: nextRemoteState, expiresAt: effectiveExpiresAt },
@@ -130,6 +137,7 @@ export function createRelayBilling(relay) {
 		},
 	})
 	// 传输入口只认 `bridge.billing`：未装配时为 null，既有直连行为不变。
+	billing.flushLifecycle = pairId => lifecycleChains.get(pairId) ?? Promise.resolve()
 	if (relay.bridge) relay.bridge.billing = billing
 	return billing
 }

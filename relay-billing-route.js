@@ -98,8 +98,9 @@ async function persistRoute(relay, pairId, material) {
 		if (existing && material.expectedDesktopEpoch !== null && existing.desktopEpoch !== material.expectedDesktopEpoch) {
 			throw billingUnavailable('desktop-rotated')
 		}
+		const effectiveRelayDesktopId = existing?.relayDesktopId ?? relayDesktopId
 		const built = routeRecord(current, pairId, {
-			...material, relayDesktopId, desktopToken: material.desktopToken,
+			...material, relayDesktopId: effectiveRelayDesktopId, desktopToken: material.desktopToken,
 			mobileToken: material.mobileToken ?? record?.phoneToken, now,
 		})
 		const devices = { ...current.devices }
@@ -226,7 +227,14 @@ function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
 			(state.items.length >= MAX_RELAY_TERMINAL_QUEUE && last.bytes + chunkBytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES)),
 	)
 	if (canCoalesce) {
-		last.payload = { ...payload, data: last.payload.data + payload.data }
+		const seqStart = typeof last.payload.seqStart === 'number'
+			? last.payload.seqStart
+			: (typeof last.payload.seq === 'number' ? last.payload.seq : undefined)
+		last.payload = {
+			...payload,
+			data: last.payload.data + payload.data,
+			...(seqStart !== undefined ? { seqStart } : {}),
+		}
 		last.bytes += chunkBytes
 		return
 	}
@@ -234,7 +242,16 @@ function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
 		const dropped = state.items.shift()
 		if (dropped && sameTerminalFrameMeta(dropped.payload, state.items[0]?.payload) &&
 			state.items[0].bytes + dropped.bytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES) {
-			state.items[0].payload = { ...state.items[0].payload, data: dropped.payload.data + state.items[0].payload.data }
+			const seqStart = typeof dropped.payload.seqStart === 'number'
+				? dropped.payload.seqStart
+				: (typeof dropped.payload.seq === 'number'
+					? dropped.payload.seq
+					: (typeof state.items[0].payload.seq === 'number' ? state.items[0].payload.seq : undefined))
+			state.items[0].payload = {
+				...state.items[0].payload,
+				data: dropped.payload.data + state.items[0].payload.data,
+				...(seqStart !== undefined ? { seqStart } : {}),
+			}
 			state.items[0].bytes += dropped.bytes
 		}
 	}

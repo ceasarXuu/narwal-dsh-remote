@@ -367,10 +367,16 @@ export class RelayAccessController {
 		const state = this.#state(), device = state.devices[pairId]
 		if (!device || state.policy.enabled !== true || device.allowRelay !== true) { this.#syncDialer(pairId); return }
 		if (!this.#pairing(pairId)) return
-		const route = routeForDevice(state, pairId)
+		let route = routeForDevice(state, pairId)
 		if (route) {
-			// revoked 是硬闸门；商业 Free paused 在确认付费权益前不自动激活。
 			if (route.remoteState === 'revoked' || isBillingPausedBlocked(this.bridge, pairId, route)) { this.#syncDialer(pairId); return }
+			if (route.expiresAt <= this.now() && this.bridge?.billing?.sync) {
+				await this.bridge.billing.sync(pairId).catch(() => {})
+				await this.bridge.billing.flushLifecycle?.(pairId).catch(() => {})
+				route = routeForDevice(this.#state(), pairId)
+				if (!route || route.remoteState === 'revoked' || isBillingPausedBlocked(this.bridge, pairId, route)) { this.#syncDialer(pairId); return }
+				if (route.expiresAt <= this.now() && this.bridge.billing.activation?.(pairId) && !this.bridge.billing.isLegacy?.(pairId)) { this.#syncDialer(pairId); return }
+			}
 			if (route.expiresAt <= this.now()) await this.#createRoute(pairId, { rotate: true })
 			else if (route.remoteState !== 'active') await this.#setRouteState(pairId, 'active')
 			else this.#syncDialer(pairId)

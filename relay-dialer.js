@@ -131,7 +131,11 @@ export class RelayDialer {
 		this.entries.set(record.id, entry)
 		const retry = ({ quick = false, retryAfterMs = 0 } = {}) => {
 			if (this.closed || entry.terminal || entry.timer) return
-			if (!this.#target(record)) return
+			if (!this.#target(record)) {
+				entry.terminal = true
+				if (this.entries.get(record.id) === entry) this.entries.delete(record.id)
+				return
+			}
 			const ceiling = quick ? 250 : Math.min(1_000 * 2 ** Math.min(entry.attempts++, 6), 60_000)
 			const backoff = Math.random() * ceiling
 			const delay = retryAfterMs ? Math.max(backoff, retryAfterMs + Math.random() * 150) : backoff
