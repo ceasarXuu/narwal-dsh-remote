@@ -22,9 +22,6 @@ const MAX_PATH_LENGTH = 4096
 const WEBSOCKET_RESPONSE_HEADERS = ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']
 const CONTROL = /[\u0000-\u001f\u007f]/u
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?=[/?#]|$)/i
-const SESSION_ID = /^[\w.:-]{1,512}$/
-const LINK_IN_TEXT = /(?:^|[\s([<"'`，。！？、；：])[*_]*(http:\/\/[^\s<>"'`，。！？、；：）】》〉」』〗]+)/gi
-const LINK_END = /[).,!?;\]}*_]+$/
 
 const WEBSOCKET_METHODS = new Set(['localWebSocketOpen', 'localWebSocketRead', 'localWebSocketWrite', 'localWebSocketClose'])
 export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebClose', ...WEBSOCKET_METHODS])
@@ -70,45 +67,6 @@ function parseService(url) {
 	const host = match[1].toLowerCase()
 	const { pathname, search, hash } = new URL(url)
 	return { port, origin: new URL(`http://${host}:${port}`).origin, path: `${safePath(pathname + search)}${hash}` }
-}
-
-function containsServiceLink(text, target) {
-	if (typeof text !== 'string') return false
-	for (const [match, candidate] of text.matchAll(LINK_IN_TEXT)) {
-		try {
-			// A Markdown link can display the same URL it opens.
-			const separator = match.startsWith('[') ? candidate.indexOf('](') : -1
-			const label = separator === -1 ? '' : candidate.slice(0, separator)
-			const href = label && candidate.slice(separator + 2).startsWith(`${label})`) ? label : candidate
-			const content = href.replace(LINK_END, '')
-			const link = parseService(content)
-			// Ignore delimiters surrounding the URL while preserving punctuation in the tapped path.
-			const ending = href.slice(content.length)
-			if (link.origin === target.origin && target.path.startsWith(link.path) &&
-				ending.startsWith(target.path.slice(link.path.length))) return true
-		} catch { /* Ignore links to anything other than a valid local service. */ }
-	}
-	return false
-}
-
-async function hasPublishedLink(bridge, sessionId, target, signal) {
-	if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || sessionId === '.' || sessionId === '..') return false
-	if (sessionId.startsWith('terminal:')) {
-		const plain = bridge.remoteTerminal?.getPlainOutput?.(sessionId.slice('terminal:'.length)) ?? ''
-		return containsServiceLink(plain, target)
-	}
-	const query = bridge.ctx.get('sessionQuery')
-	if (typeof query?.observeSession !== 'function') throw unavailable()
-	const observation = await query.observeSession(sessionId, { signal, projectionMode: 'none' })
-	try {
-		return observation.events.some(({ type, data }) => {
-			const content = data?.message?.content
-			return type === 'assistant/message' && Array.isArray(content) &&
-				content.some(block => block?.type === 'text' && containsServiceLink(block.text, target))
-		})
-	} finally {
-		observation[Symbol.dispose]()
-	}
 }
 
 function grantStore(bridge) {
@@ -411,32 +369,19 @@ async function invokeWebSocket(bridge, grant, device, method, args, rid) {
 async function openLocalWeb(bridge, device, args, grant) {
 	const target = parseService(args.url)
 	ensureUserPort(bridge, target.port)
-	device.localWebOpening?.abort()
-	const opening = new AbortController()
-	const connection = device.transport === 'relay' ? bridge.billing?.connection?.(device.tokenId) : null
-	opening.routeId = connection?.routeId
-	opening.connectionGen = connection?.connectionGen
-	device.localWebOpening = opening
-	try {
-		if (grant?.port !== target.port || grant.fromLink) {
-			const signal = AbortSignal.any([opening.signal, AbortSignal.timeout(8000)])
-			const published = await hasPublishedLink(bridge, args.sessionId, target, signal)
-			if (signal.aborted || device.disposed || !device.active) throw unavailable()
-			if (!published) throw error('link-required', '只能直接预览桌面会话提供的本地网页。')
-			grant = sharePort(bridge, device.tokenId, target.port, true)
-		}
-		/* 记录本次打开的实际路径：Relay 撤销不会误关已切到 LAN/Tailscale 的预览。 */
-		bindGrantRoute(bridge, grant, device)
-		closeExchanges(grant)
-		grant.origin = target.origin
-		grant.id = randomUUID()
-		const wire = args.wire === 1
-		grant.wire = wire ? 1 : 0
-		grant.wireDevice = wire ? device : undefined
-		return { id: grant.id, path: target.path, ...(wire ? { wire: 1 } : {}) }
-	} finally {
-		if (device.localWebOpening === opening) delete device.localWebOpening
+	/* 默认允许全部非 DSH 控制端口的 localhost/127.0.0.1 服务，无需桌面端预先手动授权或回溯会话链接。 */
+	if (grant?.port !== target.port) {
+		grant = sharePort(bridge, device.tokenId, target.port, false)
 	}
+	/* 记录本次打开的实际路径：Relay 撤销不会误关已切到 LAN/Tailscale 的预览。 */
+	bindGrantRoute(bridge, grant, device)
+	closeExchanges(grant)
+	grant.origin = target.origin
+	grant.id = randomUUID()
+	const wire = args.wire === 1
+	grant.wire = wire ? 1 : 0
+	grant.wireDevice = wire ? device : undefined
+	return { id: grant.id, path: target.path, ...(wire ? { wire: 1 } : {}) }
 }
 
 export async function invokeLocalWeb(bridge, device, method, args, rid) {

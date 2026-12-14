@@ -52,6 +52,21 @@ export { DEFAULT_RELAY_URL, configuredRelayUrl, strictRelayOrigin } from './rela
  */
 const REFRESH_READ_TIMEOUT_MS = 10_000
 const MAX_CANDIDATES = 32
+const MAX_CLIENT_LABEL_LENGTH = 64
+const DEFAULT_PAIRING_LABEL = /^(?:device-\d+|(?:device|设备|裝置|デバイス|기기)\(\d+\))$/i
+
+export function isDefaultPairingLabel(label) {
+	const trimmed = typeof label === 'string' ? label.trim() : ''
+	return !trimmed || DEFAULT_PAIRING_LABEL.test(trimmed)
+}
+
+export function sanitizeClientDeviceName(value) {
+	if (typeof value !== 'string') return null
+	const cleaned = value.replace(/[\u0000-\u001F\u007F]+/g, ' ').trim()
+	if (!cleaned) return null
+	const chars = Array.from(cleaned)
+	return (chars.length > MAX_CLIENT_LABEL_LENGTH ? chars.slice(0, MAX_CLIENT_LABEL_LENGTH).join('').trim() : cleaned) || null
+}
 
 /**
  * `options` 只用于测试注入（写点钩子、只读装配）；生产路径不传，行为完全一致。
@@ -389,6 +404,14 @@ export class RelayV2 {
 				} catch (error) {
 					if (error?.message === 'Pairing is revoked') throw error
 				}
+				let effectiveLabel = latest.label
+				const clientDeviceName = sanitizeClientDeviceName(activation.deviceName)
+				if (clientDeviceName && isDefaultPairingLabel(latest.label) && this.converged) {
+					try {
+						const relabeled = this.pairings.relabel(id, clientDeviceName)
+						if (relabeled?.label) effectiveLabel = relabeled.label
+					} catch { /* frozen/readonly store: keep existing label */ }
+				}
 				const relayAccess = echoedRelayAccess(activation) ? this.authorization(id, candidateKey) : null
 				if (transport === 'relay') this.billing?.beginConnection(id, { connectionGen: offered })
 				const relayBilling = transport === 'relay' && echoedRelayBilling(activation) ? this.billing?.activation(id) : null
@@ -398,7 +421,7 @@ export class RelayV2 {
 				if (transport === 'relay') this.controller?.markReachable(id)
 				onReady?.()
 				void this.bridge.attach(adapter, {
-					id, label: current.label, transport,
+					id, label: effectiveLabel, transport,
 					pushForeground: activation.pushForeground, pushTaskActions: activation.pushTaskActions,
 				}, false)
 					.catch(() => adapter.terminate())

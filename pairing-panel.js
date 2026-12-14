@@ -6,7 +6,7 @@
 //    一次，兑换后立即从内存丢弃，绝不落盘（store 只保存候选账户/桌面秘密）。
 import { MAX_PAIRINGS } from './token-store.js?device-pairing'
 import { pairHosts, relaySummary, replyJson } from './bridge-pairing.js'
-import { localWebStatus, revokeLocalWeb } from './local-web.js?websocket-preview'
+import { revokeLocalWeb } from './local-web.js?websocket-preview'
 import { PAIR_ID, publicPairing } from './relay-pairing-store.js'
 import { configuredRelayUrl } from './relay-v2.js'
 
@@ -43,7 +43,6 @@ export async function handleTokens(bridge, req, res, { corsHeaders, localPanel, 
 			...(relayOrigin ? { relayUrl: relayOrigin } : {}),
 			tokens: [...bridge.store.list().map(panelToken), ...(v2?.pairings.list().map(record => ({
 				...publicPairing(record, v2?.converged ? relaySummary(v2, record) : null),
-				...(localWebPanel && record.phoneKey ? { localWeb: localWebStatus(bridge, record.id) } : {}),
 			})) ?? [])],
 			maxPairings: MAX_PAIRINGS,
 		})

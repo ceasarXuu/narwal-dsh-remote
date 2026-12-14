@@ -33,45 +33,43 @@ function DeviceName(props) {
 		if (next && next !== name) onRename(token.id, next)
 	}
 	if (draft !== null) {
-		return React.createElement('input', {
-			autoFocus: true, value: draft, maxLength: 24,
-			style: { ...title, width: '100%', boxSizing: 'border-box', padding: '1px 6px', margin: '-2px -7px', border: '1px solid var(--dsw-alias-border-l2, #ccc)', borderRadius: 6, background: 'transparent', color: 'inherit', outline: 'none' },
+		return React.createElement('form', {
+			style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', width: '100%' },
+			onSubmit: (e) => { e.preventDefault(); commit() },
+		},
+		React.createElement('input', {
+			autoFocus: true,
+			value: draft,
+			maxLength: 64,
+			'aria-label': t('rename'),
+			style: {
+				...title, flex: '1 1 140px', minWidth: 0, boxSizing: 'border-box',
+				padding: '2px 8px', border: '1px solid var(--dsw-alias-border-l2, #ccc)',
+				borderRadius: 6, background: 'transparent', color: 'inherit', outline: 'none',
+			},
 			onChange: (e) => setDraft(e.target.value),
-			onBlur: commit,
-			onKeyDown: (e) => { if (e.key === 'Enter') commit(); else if (e.key === 'Escape') setDraft(null) }
-		})
+			onKeyDown: (e) => { if (e.key === 'Escape') setDraft(null) },
+		}),
+		React.createElement('button', { type: 'submit', style: btn }, t('deviceNameSave')),
+		React.createElement('button', { type: 'button', style: btn, onClick: () => setDraft(null) }, t('cancel')))
 	}
-	return React.createElement('div', { style: { ...title, cursor: 'text', display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' }, title: t('rename'), onClick: () => setDraft(name) },
-		React.createElement('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, name),
-		React.createElement('span', { style: { ...sub, fontWeight: 400, flex: 'none' } }, '\u270E'))
-}
-
-function LocalWebSharing({ token, onUpdate, t }) {
-	const [draft, setDraft] = useState(null)
-	const [busy, setBusy] = useState(false)
-	const port = Number(draft)
-	const change = async (action) => {
-		setBusy(true)
-		try { if (await onUpdate({ action, id: token.id, ...(action === 'grant' ? { port } : {}) })) setDraft(null) }
-		finally { setBusy(false) }
-	}
-	const style = { display: 'flex', alignItems: 'center', gap: 8, padding: '0 16px 12px 36px', flexWrap: 'wrap' }
-	if (token.localWeb) return React.createElement('div', { style },
-		React.createElement('span', { style: sub }, `localhost:${token.localWeb.port} · ${t('webUntil')} ${new Date(token.localWeb.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`),
-		React.createElement('button', { type: 'button', style: btn, disabled: busy, onClick: () => void change('revoke') }, t('webRevoke')))
-	if (draft === null) return React.createElement('div', { style },
-		React.createElement('button', { type: 'button', style: btn, onClick: () => setDraft('') }, t('shareWeb')))
-	return React.createElement('form', { style, onSubmit: event => { event.preventDefault(); void change('grant') } },
-		React.createElement('label', { style: sub }, t('webPort'), ' ', React.createElement('input', {
-			type: 'number', min: 1, max: 65535, required: true, value: draft, autoFocus: true, style: { ...btn, width: 64 },
-			onChange: event => setDraft(event.target.value),
-		})),
-		React.createElement('button', { type: 'submit', style: btn, disabled: busy }, t('webConfirm')),
-		React.createElement('button', { type: 'button', style: btn, disabled: busy, onClick: () => setDraft(null) }, t('cancel')))
+	return React.createElement('div', { style: { ...title, display: 'inline-flex', alignItems: 'center', gap: 6, maxWidth: '100%' } },
+		React.createElement('span', {
+			style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', cursor: 'text' },
+			title: t('rename'),
+			onClick: () => setDraft(name),
+		}, name),
+		React.createElement('button', {
+			type: 'button',
+			title: t('rename'),
+			'aria-label': t('rename'),
+			style: { ...sub, fontWeight: 400, flex: 'none', border: 'none', background: 'transparent', padding: '0 2px', cursor: 'pointer', lineHeight: 1 },
+			onClick: () => setDraft(name),
+		}, '\u270E'))
 }
 
 function DeviceRow(props) {
-	const { token, online, open, first, port, t, onToggle, onRemove, onRename, onWebUpdate } = props
+	const { token, online, open, first, port, t, onToggle, onRemove, onRename } = props
 	return React.createElement('div', { style: first ? null : { borderTop: border } },
 		React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 12, padding: '12px 16px', flexWrap: 'wrap' } },
 			React.createElement('span', { style: { width: 8, height: 8, borderRadius: 4, flex: 'none', background: online ? '#2f9e5e' : '#c4c4c4' } }),
@@ -82,8 +80,7 @@ function DeviceRow(props) {
 			React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 'none', marginInlineStart: 'auto' } },
 				(token.protocol !== 2 || token.expiresAt) ? React.createElement('button', { style: btn, onClick: onToggle }, open ? t('hideQr') : t('showQr')) : null,
 				React.createElement('button', { style: btnDanger, onClick: onRemove }, t('remove')))),
-		open && (token.protocol !== 2 || token.expiresAt) ? React.createElement(QrBlock, { token, port, t }) : null,
-		Object.hasOwn(token, 'localWeb') ? React.createElement(LocalWebSharing, { token, onUpdate: onWebUpdate, t }) : null)
+		open && (token.protocol !== 2 || token.expiresAt) ? React.createElement(QrBlock, { token, port, t }) : null)
 }
 
 function formatTemplate(template, vars) {
@@ -329,11 +326,6 @@ export function NarwalPairings({ t, port }) {
 		if (openId === token.id) setOpenId(null)
 		await refresh()
 	}
-	const updateWeb = async (payload) => {
-		const result = await post(payload, '/local-web')
-		if (result) await refresh()
-		return result
-	}
 	const saveDeviceName = async (name) => {
 		const qs = secretRef.current ? `?token=${encodeURIComponent(secretRef.current)}` : ''
 		try {
@@ -387,7 +379,7 @@ export function NarwalPairings({ t, port }) {
 							open: openId === tok.id,
 							onToggle: () => setOpenId(openId === tok.id ? null : tok.id),
 							onRemove: () => { void remove(tok) },
-							onRename: (id, label) => { void rename(id, label) }, onWebUpdate: updateWeb,
+							onRename: (id, label) => { void rename(id, label) },
 						})))),
 		failed && !(full && failed === 'pairingLimit') ? React.createElement('div', { style: { ...sub, color: '#e5484d', marginTop: 10 } }, t(failed)) : null,
 		React.createElement(UpdateSection, { port, t })
