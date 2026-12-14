@@ -1031,3 +1031,112 @@ test('Round 2 fixes: lifecycle revision bump, multi-device relayDesktopId, coale
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+test('Round 3 plugin fixes: cross-user lower revision, 2nd independent user route, and stale-id localWebClose', async () => {
+	const { RelayBilling } = await import('../relay-billing.js')
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { invokeLocalWeb, openLocalWebGrant } = await import('../local-web.js').catch(async () => ({
+		...(await import('../local-web.js')),
+	}))
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { mkdtempSync, rmSync } = await import('node:fs')
+	const { tmpdir } = await import('node:os')
+	const { join } = await import('node:path')
+	void openLocalWebGrant
+
+	// 1. R3-01: Restoring Plus with lower revision under a different userId must be accepted and emit event
+	const now = Date.now()
+	const emitted = []
+	const pair1 = '1'.repeat(32)
+	const route1 = 'a'.repeat(32)
+	const billing = new RelayBilling({
+		onChange: ev => emitted.push(ev),
+	})
+	billing.bind(pair1, {
+		userId: 'user-free', plan: 'free', subscriptionState: 'NONE', entitlementRevision: 10,
+		entitlementEndsAt: null, willRenew: false, nextPlan: null, canRelay: false, canRelayLocalWeb: false,
+		maxPairedHosts: 1, allowedHostIds: [],
+		usage: { usedBytes: 0, limitBytes: 0, windowId: 'free', resetsAt: now + 86_400_000, threshold: 0 },
+	}, { routeId: route1, connectionGen: 1 })
+	const restored = billing.bind(pair1, {
+		userId: 'user-plus', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 3,
+		entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: false,
+		maxPairedHosts: 3, allowedHostIds: ['desk-1'],
+		usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+	}, { routeId: route1, connectionGen: 1 })
+	assert.equal(restored.userId, 'user-plus')
+	assert.equal(restored.canRelay, true)
+	assert.equal(emitted.length, 2)
+
+	// 2. R3-03: 2nd independently billed user shares Mac without route-owner-mismatch while preserving account.ownerId
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-r3-plug-'))
+	try {
+		const store = new RelayAccessStore(dir)
+		const origin = 'https://astropath.work'
+		const route2 = 'b'.repeat(32)
+		const pair2 = '2'.repeat(32)
+		await store.update(() => store.load(), () => ({
+			format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: origin,
+			accountsByOrigin: {
+				[origin]: {
+					ownerId: 'user-1', relayDesktopId: 'desk-1', accountToken: 'c'.repeat(64), desktopToken: 'd'.repeat(64),
+					accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+				},
+			},
+			accessRoutes: {
+				[route1]: {
+					routeId: route1, origin, ownerId: 'user-1', relayDesktopId: 'desk-1', routeEpoch: 1,
+					expiresAt: now + 86_400_000, remoteState: 'active', phoneToken: 'e'.repeat(64), pairId: pair1,
+				},
+			},
+			devices: {
+				[pair1]: { phoneKey: 'f'.repeat(64), allowRelay: true, authorityState: 'granted', revision: 1, selectedRoute: { kind: 'access', origin, routeId: route1 } },
+				[pair2]: { phoneKey: '9'.repeat(64), allowRelay: true, authorityState: 'unconfigured', revision: 1 },
+			},
+			pendingOps: [], receipts: [],
+		}))
+		await prepareBillingRoute({
+			access: store,
+			pairings: { paired: id => ({ id, phoneKey: '9'.repeat(64) }) },
+			http: {
+				billingAttach: async () => ({
+					routeId: route2, mobileToken: '7'.repeat(64), userId: 'user-2', relayDesktopId: 'desk-1',
+					entitlement: {
+						userId: 'user-2', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+						entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true,
+						canRelayLocalWeb: false, maxPairedHosts: 3, allowedHostIds: ['desk-1'],
+						usage: { usedBytes: 0, limitBytes: 500_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+					},
+				}),
+			},
+			billing: { connection: () => ({ routeId: route2, connectionGen: 1 }), beginConnection: () => {}, bind: () => {} },
+			bridge: { store: { getDesktopId: () => 'desk-1' } },
+		}, pair2, { claimToken: '1'.repeat(64), relayUrl: origin, hostId: 'desk-1' })
+		assert.equal(store.verify().accountsByOrigin[origin].ownerId, 'user-1')
+		assert.equal(store.verify().accessRoutes[route2].ownerId, 'user-1')
+
+		// 3. R3-10: stale-ID localWebClose does not clear active replacement grant
+		const proSnapshot = {
+			userId: 'u1', plan: 'pro', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+			entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true,
+			canRelayLocalWeb: true, maxPairedHosts: 10, allowedHostIds: ['desk-1'],
+			usage: { usedBytes: 0, limitBytes: 2_000_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+		}
+		const lwBridge = {
+			relayV2: { pairings: { paired: () => ({ id: pair1 }) } },
+			billing: {
+				assertBusiness: () => ({ snapshot: proSnapshot }),
+				assertLocalWeb: () => ({ snapshot: proSnapshot }),
+			},
+			localWeb: new Map([[pair1, {
+				id: 'grant-new', port: 4321, origin: 'http://127.0.0.1:4321', expiresAt: now + 60_000,
+				expiry: setTimeout(() => {}, 60_000).unref(), responses: new Map(), sockets: new Map(), wire: 0,
+			}]]),
+		}
+		const lwDev = { tokenId: pair1, active: true, disposed: false, transport: 'direct', peer: {} }
+		await invokeLocalWeb(lwBridge, lwDev, 'localWebClose', { id: 'grant-old' })
+		assert.equal(lwBridge.localWeb.get(pair1).id, 'grant-new', 'stale localWebClose must leave active replacement grant intact')
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})

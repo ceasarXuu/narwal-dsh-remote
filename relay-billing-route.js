@@ -89,18 +89,17 @@ async function persistRoute(relay, pairId, material) {
 		if (material.hadAccount === false && existing) {
 			throw billingUnavailable('account-created-concurrently')
 		}
-		if (existing && material.ownerId && existing.ownerId !== material.ownerId) {
-			throw billingUnavailable('route-owner-mismatch')
-		}
 		if (existing && material.expectedAccountEpoch !== null && existing.accountEpoch !== material.expectedAccountEpoch) {
 			throw billingUnavailable('account-rotated')
 		}
 		if (existing && material.expectedDesktopEpoch !== null && existing.desktopEpoch !== material.expectedDesktopEpoch) {
 			throw billingUnavailable('desktop-rotated')
 		}
+		// 第二台独立付费手机共享同一桌面时保留已有 Relay 桌面归属 `existing.ownerId`，各自路由在服务端按 routeId 独立计费。
+		const effectiveOwnerId = existing?.ownerId || material.ownerId
 		const effectiveRelayDesktopId = existing?.relayDesktopId ?? relayDesktopId
 		const built = routeRecord(current, pairId, {
-			...material, relayDesktopId: effectiveRelayDesktopId, desktopToken: material.desktopToken,
+			...material, ownerId: effectiveOwnerId, relayDesktopId: effectiveRelayDesktopId, desktopToken: material.desktopToken,
 			mobileToken: material.mobileToken ?? record?.phoneToken, now,
 		})
 		const devices = { ...current.devices }

@@ -397,7 +397,8 @@ export async function invokeLocalWeb(bridge, device, method, args, rid) {
 	}
 	if (method === 'openLocalWeb') return openLocalWeb(bridge, device, args, grant)
 	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) {
-		if (method === 'localWebClose') { closeLocalWebDevice(bridge, device); return { ok: true } }
+		// 迟到或已换代的旧 grant 关闭请求幂等忽略，不能误杀已经打开的新预览。
+		if (method === 'localWebClose') return { ok: true }
 		throw notShared()
 	}
 	ensureUserPort(bridge, grant.port)

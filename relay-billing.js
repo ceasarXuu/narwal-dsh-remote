@@ -147,15 +147,20 @@ export class RelayBilling {
 				previousConnectionGen = record.current.connectionGen
 				routeChanged = record.current.routeId !== targetRoute
 				this.#rotate(record, { routeId: targetRoute, connectionGen: targetGen })
-			} else if (record.current.snapshot && snapshot.entitlementRevision < record.current.snapshot.entitlementRevision) {
-				throw new BillingError(BILLING_CODES.STALE, 'relay entitlement revision is older than the active snapshot', {
-					current: record.current.snapshot.entitlementRevision, received: snapshot.entitlementRevision,
-				})
+			} else if (record.current.snapshot) {
+				const sameUser = !record.current.snapshot.userId || !snapshot.userId
+					|| record.current.snapshot.userId === snapshot.userId
+				if (sameUser && snapshot.entitlementRevision < record.current.snapshot.entitlementRevision) {
+					throw new BillingError(BILLING_CODES.STALE, 'relay entitlement revision is older than the active snapshot', {
+						current: record.current.snapshot.entitlementRevision, received: snapshot.entitlementRevision,
+					})
+				}
 			}
 		}
 		const context = record.current
 		const previous = context.snapshot
-		const capabilityChanged = Boolean(previous && (previous.canRelay !== snapshot.canRelay ||
+		const userChanged = Boolean(previous?.userId && snapshot.userId && previous.userId !== snapshot.userId)
+		const capabilityChanged = Boolean(previous && (userChanged || previous.canRelay !== snapshot.canRelay ||
 			previous.canRelayLocalWeb !== snapshot.canRelayLocalWeb || previous.usage.threshold !== snapshot.usage.threshold ||
 			previous.usage.windowId !== snapshot.usage.windowId || (snapshot.usage.threshold >= 80 && previous.usage.usedBytes !== snapshot.usage.usedBytes)))
 		context.snapshot = snapshot
