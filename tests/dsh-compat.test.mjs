@@ -414,12 +414,20 @@ test('DSH 0.3.0-rc.1 compatibility: manifest range, catalog shim, tools.getAll, 
 		},
 	})
 	let teamMod
+	let Context
 	try {
-		teamMod = await import('../agent-team/lib/index.js')
-	} finally {
-		storageHook.deregister?.()
+		try {
+			teamMod = await import('../agent-team/lib/index.js')
+		} finally {
+			storageHook.deregister?.()
+		}
+		;({ Context } = await import('@deepseek-ai/cordis'))
+	} catch (err) {
+		if (err?.code === 'ERR_MODULE_NOT_FOUND' && String(err?.message || '').includes('@deepseek-ai/')) {
+			return
+		}
+		throw err
 	}
-	const { Context } = await import('@deepseek-ai/cordis')
 	const TeamPlugin = teamMod.default
 	const makeTable = initial => {
 		const map = new Map(initial)
@@ -500,7 +508,16 @@ test('DSH 0.3.0-rc.1 compatibility: manifest range, catalog shim, tools.getAll, 
 
 test('DSH 0.3.0 staggered boot: Maid waits for sessionController and injects all MAID_SESSION_SERVICES', async t => {
 	const { mkdtempSync: mkdtemp } = await import('node:fs')
-	const { Context } = await import('@deepseek-ai/cordis')
+	let Context
+	try {
+		;({ Context } = await import('@deepseek-ai/cordis'))
+	} catch (err) {
+		if (err?.code === 'ERR_MODULE_NOT_FOUND' && String(err?.message || '').includes('@deepseek-ai/')) {
+			t.skip('optional peer @deepseek-ai/cordis unavailable in standalone CI')
+			return
+		}
+		throw err
+	}
 	const ws = await import('ws')
 	const { start } = await import('../impl.js')
 
