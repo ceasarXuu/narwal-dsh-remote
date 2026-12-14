@@ -7,6 +7,10 @@ on:
         description: Publish the checked package to npm
         type: boolean
         default: false
+      noise_release_tag:
+        description: GitHub Release tag containing relay-crypto-node-prebuilds.tar.gz
+        type: string
+        default: noise-prebuilds-v1
 
 permissions:
   contents: read
@@ -26,26 +30,98 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+
+      # Do NOT set registry-url here: actions/setup-node writes an empty
+      # NODE_AUTH_TOKEN placeholder to _temp/.npmrc that interferes with npm OIDC.
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Check and pack plugin
+
+      - name: Ensure npm >= 11.5.1 for Trusted Publishing
+        run: |
+          current=$(npm --version)
+          echo "Detected npm v$current"
+          oldest=$(printf '%s\n%s\n' "11.5.1" "$current" | sort -V | head -n1)
+          if [ "$oldest" != "11.5.1" ]; then
+            npm install -g npm@latest
+            echo "Upgraded npm to v$(npm --version)"
+          fi
+
+      - name: Download and verify 5-platform Noise prebuilds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dl="$RUNNER_TEMP/noise-dl"
+          noise="$RUNNER_TEMP/noise"
+          rm -rf "$dl" "$noise"
+          mkdir -p "$dl" "$noise"
+          gh release download "${{ inputs.noise_release_tag }}" \
+            --repo "${{ github.repository }}" \
+            -p "relay-crypto-node-prebuilds.tar.gz" \
+            -p "SHA256SUMS.txt" \
+            -D "$dl"
+          (cd "$dl" && sha256sum -c SHA256SUMS.txt)
+          tar -xzf "$dl/relay-crypto-node-prebuilds.tar.gz" -C "$noise"
+          for rel in \
+            index.mjs \
+            node.mjs \
+            prebuilds/darwin-arm64/narwal_noise.node \
+            prebuilds/darwin-x64/narwal_noise.node \
+            prebuilds/win32-x64/narwal_noise.node \
+            prebuilds/linux-x64/narwal_noise.node \
+            prebuilds/linux-arm64/narwal_noise.node; do
+            test -s "$noise/$rel" || { echo "Missing prebuild asset: $rel" >&2; exit 1; }
+          done
+          node --input-type=module -e "
+            import { loadNodeNoise, resolveNodeNoisePath } from '$noise/node.mjs'
+            console.log('Resolved Linux Noise addon:', resolveNodeNoisePath())
+            const { privateKey, publicKey } = loadNodeNoise().generateKeypair()
+            if (![privateKey, publicKey].every(k => /^[0-9a-f]{64}$/.test(k))) {
+              throw new Error('Invalid keypair from Noise addon')
+            }
+          "
+
+      - name: Check, test, and pack 5-platform plugin
         env:
           NPM_CONFIG_REGISTRY: https://registry.npmjs.org
         run: |
           npm ci --ignore-scripts
           npm run check
-          npm run pack -- "$RUNNER_TEMP"
+          node --test tests/
+          NARWAL_NOISE_DIR="$RUNNER_TEMP/noise" npm run pack -- "$RUNNER_TEMP"
           version=$(node -p "require('./package.json').version")
           archive="$RUNNER_TEMP/narwal-dsh-remote-$version.tgz"
-          for file in package.json index.js impl.js client.js cordis.patch.yml icon.svg vendor/toqr.mjs; do
-            tar -tzf "$archive" "package/$file" >/dev/null
-          done
+          stage="$RUNNER_TEMP/audit"
+          rm -rf "$stage" && mkdir -p "$stage"
+          tar -xzf "$archive" -C "$stage"
+          node --input-type=module -e "
+            import assert from 'node:assert/strict'
+            import { readFileSync, statSync } from 'node:fs'
+            const root = '$stage/package'
+            const pkg = JSON.parse(readFileSync(root + '/package.json', 'utf8'))
+            assert.notEqual(pkg.private, true, 'package must not be private')
+            assert.equal(pkg.devDependencies, undefined, 'devDependencies must be stripped')
+            assert.ok(pkg.engines?.dsh, 'engines.dsh must be present')
+            const required = [
+              'package.json', 'index.js', 'impl.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'vendor/toqr.mjs',
+              'vendor/relay-crypto/index.mjs', 'vendor/relay-crypto/node.mjs',
+              'vendor/relay-crypto/prebuilds/darwin-arm64/narwal_noise.node',
+              'vendor/relay-crypto/prebuilds/darwin-x64/narwal_noise.node',
+              'vendor/relay-crypto/prebuilds/win32-x64/narwal_noise.node',
+              'vendor/relay-crypto/prebuilds/linux-x64/narwal_noise.node',
+              'vendor/relay-crypto/prebuilds/linux-arm64/narwal_noise.node',
+            ]
+            for (const rel of required) {
+              assert.ok(statSync(root + '/' + rel).size > 0, 'Missing tarball file: ' + rel)
+              if (rel.startsWith('vendor/relay-crypto/')) {
+                assert.ok(pkg.narwalRuntime?.files?.includes(rel), 'Missing narwalRuntime.files entry: ' + rel)
+              }
+            }
+            console.log('CI tarball audit PASS:', pkg.name + '@' + pkg.version, 'bytes=' + statSync('$archive').size)
+          "
           echo "NARWAL_NPM_ARCHIVE=$archive" >> "$GITHUB_ENV"
+
       - name: Publish with npm Trusted Publishing
         if: inputs.publish
-        env:
-          NPM_CONFIG_REGISTRY: https://registry.npmjs.org
-        run: npm publish "$NARWAL_NPM_ARCHIVE" --access public
+        run: npm publish "$NARWAL_NPM_ARCHIVE" --access public --provenance --registry=https://registry.npmjs.org
