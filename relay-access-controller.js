@@ -394,7 +394,9 @@ export class RelayAccessController {
 			return
 		}
 		if (device.selectedRoute?.kind === 'legacy' && device.legacy) { this.#syncDialer(pairId); return }
-		if (!this.#origin(state) || !state.accountsByOrigin[this.#origin(state)]) return
+		// 仅拥有旧邀请码 `accountToken` 的桌面允许自动建路；商业化桌面须由手机直连 `prepareBillingRoute` 按真实区域/账号创建路由（R8-01）。
+		const origin = this.#origin(state), account = origin ? state.accountsByOrigin[origin] : null
+		if (!account?.accountToken) return
 		await this.#createRoute(pairId)
 	}
 	async #createRoute(pairId, { rotate = false } = {}) {

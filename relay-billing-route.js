@@ -227,6 +227,91 @@ const MAX_RELAY_TERMINAL_QUEUE = 64
 const RELAY_SOCKET_BACKPRESSURE_BYTES = 1_048_576
 const RELAY_SOCKET_BACKPRESSURE_MSGS = 64
 const RELAY_BACKPRESSURE_POLL_MS = 25
+const TERMINAL_OUTPUT_LEASE_BYTES = 256 * 1024
+const TERMINAL_OUTPUT_SETTLE_MS = 500
+const TERMINAL_OUTPUT_IDLE_MS = 2_000
+
+async function finalizeOutputLease(billing, pairId, lease) {
+	if (!lease) return
+	if (lease.timer) { clearTimeout(lease.timer); lease.timer = null }
+	if (lease.used > 0) {
+		await billing.settle({ pairId, operationId: lease.operationId, bytes: lease.used, final: true })
+			.catch(async () => { await billing.release({ pairId, operationId: lease.operationId }).catch(() => {}) })
+	} else {
+		await billing.release({ pairId, operationId: lease.operationId }).catch(() => {})
+	}
+}
+
+export async function flushTerminalOutputLeases(bridge, pairId = null) {
+	const store = bridge?._terminalOutputLeases
+	if (!store) return
+	for (const [id, entry] of [...store.entries()]) {
+		if (pairId !== null && id !== pairId) continue
+		const next = entry.chain.then(async () => {
+			if (!entry.lease) return
+			const lease = entry.lease
+			entry.lease = null
+			await finalizeOutputLease(bridge.billing, id, lease)
+		})
+		entry.chain = next.catch(() => {})
+		await next.catch(() => {})
+		if (!entry.lease) store.delete(id)
+	}
+}
+
+async function chargePooledOutputLease(bridge, device, bytes, { assertAccess }) {
+	const billing = bridge?.billing
+	const pairId = device.tokenId
+	if (assertAccess) await assertAccess(bridge, device, { requireCommercial: true })
+	else billing.assertBusiness?.(pairId)
+	billing.assertQuota?.(pairId, bytes)
+	const leases = bridge._terminalOutputLeases ??= new Map()
+	const entry = leases.get(pairId) ?? (() => { const e = { chain: Promise.resolve(), lease: null }; leases.set(pairId, e); return e })()
+	const run = entry.chain.then(async () => {
+		billing.assertQuota?.(pairId, bytes)
+		const conn = billing.connection?.(pairId)
+		if (entry.lease && (entry.lease.routeId !== conn?.routeId || entry.lease.connectionGen !== conn?.connectionGen
+			|| entry.lease.limitBytes - entry.lease.used < bytes)) {
+			const old = entry.lease; entry.lease = null
+			await finalizeOutputLease(billing, pairId, old)
+		}
+		if (!entry.lease) {
+			const usage = billing.usage?.(pairId)
+			const remaining = usage && Number.isSafeInteger(usage.limitBytes)
+				? Math.max(0, usage.limitBytes - (usage.effectiveUsedBytes ?? usage.usedBytes ?? 0)) : null
+			const want = remaining !== null
+				? Math.min(Math.max(TERMINAL_OUTPUT_LEASE_BYTES, bytes), Math.max(bytes, remaining))
+				: Math.max(TERMINAL_OUTPUT_LEASE_BYTES, bytes)
+			const res = await billing.reserve({ pairId, direction: 'down', bytes: want, kind: 'remoteTerminal' })
+			if (!res || res.limitBytes < bytes) {
+				if (res?.operationId) await billing.release({ pairId, operationId: res.operationId }).catch(() => {})
+				throw businessQuotaExhausted(billing.snapshot?.(pairId))
+			}
+			entry.lease = {
+				operationId: res.operationId, limitBytes: res.limitBytes, used: 0, settled: 0,
+				routeId: conn?.routeId, connectionGen: conn?.connectionGen, lastSettleAt: Date.now(), timer: null,
+			}
+		}
+		const lease = entry.lease
+		lease.used += bytes
+		const exhaustedLease = lease.used >= lease.limitBytes
+		if (exhaustedLease || (Date.now() - lease.lastSettleAt >= TERMINAL_OUTPUT_SETTLE_MS && lease.used > lease.settled)) {
+			await billing.settle({ pairId, operationId: lease.operationId, bytes: lease.used, final: exhaustedLease })
+			lease.settled = lease.used
+			lease.lastSettleAt = Date.now()
+			if (exhaustedLease) {
+				if (lease.timer) { clearTimeout(lease.timer); lease.timer = null }
+				entry.lease = null
+			}
+		} else {
+			if (lease.timer) clearTimeout(lease.timer)
+			lease.timer = setTimeout(() => { void flushTerminalOutputLeases(bridge, pairId) }, TERMINAL_OUTPUT_IDLE_MS)
+			lease.timer.unref?.()
+		}
+	})
+	entry.chain = run.catch(() => {})
+	return run
+}
 
 function sameTerminalFrameMeta(a, b) {
 	return a?.state === b?.state && a?.exitCode === b?.exitCode && a?.cols === b?.cols && a?.rows === b?.rows
@@ -294,7 +379,11 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 		const cur = bridge.billing?.connection?.(device.tokenId) ?? null
 		return Boolean(cur && cur.routeId === startConn.routeId && cur.connectionGen === startConn.connectionGen)
 	}
+	const usePooledLease = Boolean(bridge?.billing && typeof bridge.billing.reserve === 'function'
+		&& typeof bridge.billing.settle === 'function' && typeof bridge.billing.release === 'function'
+		&& bridge.billing.isLegacy?.(device.tokenId) !== true)
 	const pump = async () => {
+		let retries = 0
 		try {
 			while (state.items.length > 0 && isAlive()) {
 				const item = state.items[0]
@@ -306,8 +395,23 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 				}
 				if (!isAlive()) break
 				state.items.shift()
-				if (item.bytes > 0) await chargeStrict(bridge, device, 'down', item.bytes, { kind: 'remoteTerminal', requireCommercial: true, isCancelled: () => !isAlive() })
-				else await assertAccess(bridge, device, { requireCommercial: true })
+				try {
+					if (item.bytes > 0) {
+						if (usePooledLease) await chargePooledOutputLease(bridge, device, item.bytes, { assertAccess })
+						else await chargeStrict(bridge, device, 'down', item.bytes, { kind: 'remoteTerminal', requireCommercial: true, isCancelled: () => !isAlive() })
+					} else {
+						await assertAccess(bridge, device, { requireCommercial: true })
+					}
+					retries = 0
+				} catch (error) {
+					if (error?.details?.retryable === true && retries < 1 && isAlive()) {
+						retries += 1
+						state.items.unshift(item)
+						await new Promise(resolve => { const t = setTimeout(resolve, 1_050); t.unref?.() })
+						continue
+					}
+					throw error
+				}
 				if (!isAlive()) break
 				bridge.send(device, { event: 'narwal/remoteTerminalOutput', payload: item.payload })
 			}

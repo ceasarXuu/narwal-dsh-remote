@@ -79,7 +79,9 @@ export function persistRevocations(state, targets, { now = Date.now(), newId } =
 
 function shouldClearTargetOrigin(current, devices, routes) {
 	if (current.targetOrigin === null) return false
-	const hasActiveDevice = Object.values(devices ?? {}).some(device => device && device.authorityState !== 'revoked')
+	const hasActiveDevice = Object.values(devices ?? {}).some(
+		device => device && device.authorityState !== 'revoked' && Boolean(device.selectedRoute && device.selectedRoute !== 'none'),
+	)
 	if (hasActiveDevice) return false
 	const hasActiveOriginRoute = Object.values(routes ?? {}).some(
 		route => route && route.origin === current.targetOrigin && route.remoteState !== 'revoked',

@@ -1641,3 +1641,242 @@ test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-
 	assert.ok(settleWatermarks.length <= 12, `R7-05: 2 MiB upload must coalesce settlements (got ${settleWatermarks.length})`)
 	assert.equal(settleWatermarks.at(-1), totalBytes)
 })
+
+test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-region clear, R8-03 aborted queue recovery, R8-04 Retry-After propagation, R8-C-01 pooled terminal output lease', async t => {
+	const dir = await tempDir(t, 'narwal-r8-fixes-')
+	const store = new RelayAccessStore(dir)
+	const originCN = 'https://astropath.work'
+	const originGL = 'https://relay-us.astropath.work'
+	const pairA = '1'.repeat(32)
+	const pairB = '2'.repeat(32)
+	const phoneA = 'a'.repeat(64)
+	const phoneB = 'b'.repeat(64)
+	const routeA = '3'.repeat(32)
+	const routeB = '4'.repeat(32)
+	const deskToken = 'd'.repeat(64)
+	const mobToken = 'f'.repeat(64)
+
+	// R8-01 / R8-A1: Commercial desktop (account has desktopToken, no legacy accountToken) paired with pairA on CN.
+	// Enroll GL pairB while revokePairing(pairA) is slow/in-flight -> pairB's registerDevice(ensureRoute: true) must NOT
+	// create a CN route, finalizeRevokedPairingState must clear targetOrigin=null even with pairB (selectedRoute:'none'),
+	// and pairB attaches cleanly to originGL via prepareBillingRoute.
+	await store.update(() => store.load(), () => ({
+		format: 1,
+		migration: null,
+		policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: originCN,
+		accountsByOrigin: {
+			[originCN]: {
+				ownerId: 'owner_cn', relayDesktopId: 'desk_1',
+				desktopToken: deskToken, accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+			},
+		},
+		accessRoutes: {
+			[routeA]: {
+				routeId: routeA, origin: originCN, ownerId: 'owner_cn', relayDesktopId: 'desk_1',
+				routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'active', phoneToken: mobToken, pairId: pairA,
+			},
+		},
+		devices: {
+			[pairA]: {
+				phoneKey: phoneA, allowRelay: true, authorityId: '5'.repeat(32), revision: 1,
+				authorityState: 'granted', selectedRoute: { kind: 'access', origin: originCN, routeId: routeA },
+			},
+		},
+		pendingOps: [],
+		receipts: [],
+		revocations: [],
+	}))
+
+	let releaseRevokeHttp
+	let upsertCalled = 0
+	const pairingsMap = new Map([[pairA, { id: pairA, phoneKey: phoneA }], [pairB, { id: pairB, phoneKey: phoneB }]])
+	const controller = new RelayAccessController({
+		store,
+		http: {
+			recoverOperation: async () => { throw new RelayHttpError('not found', { status: 404 }) },
+			setRouteState: () => new Promise(resolve => {
+				releaseRevokeHttp = () => resolve({ routeId: routeA, state: 'revoked', routeEpoch: 2 })
+			}),
+			upsertRoute: async () => { upsertCalled += 1; throw new Error('commercial account must not auto-create old-region route') },
+		},
+		pairings: () => ({ list: () => [...pairingsMap.values()], paired: id => pairingsMap.get(id) ?? null }),
+		dialer: () => null,
+		defaultOrigin: () => originCN,
+		bridge: { store: { getDesktopId: () => 'desk_1' }, log: { warn() {} } },
+		terminate: () => {},
+		reconcileDelayMs: 0,
+	})
+	t.after(() => controller.stop())
+
+	const revokePromise = controller.revokePairing(pairA)
+	for (let i = 0; i < 40 && !releaseRevokeHttp; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.ok(releaseRevokeHttp)
+
+	await controller.registerLocalDevice({ id: pairB, phoneKey: phoneB })
+	const ensurePromise = controller.registerDevice({ id: pairB, phoneKey: phoneB }, { deliveryMode: 'relay', ensureRoute: true })
+	releaseRevokeHttp()
+	await revokePromise
+	await ensurePromise
+	pairingsMap.delete(pairA)
+
+	assert.equal(upsertCalled, 0, 'R8-01: commercial desktop must not pre-bind replacement phone to old region')
+	assert.equal(store.verify().targetOrigin, null, 'R8-A1: shouldClearTargetOrigin ignores newly-enrolled selectedRoute:none device')
+
+	const { RelayBilling } = await import('../relay-billing.js')
+	const routeGl = await prepareBillingRoute({
+		controller,
+		access: store,
+		pairings: { paired: id => pairingsMap.get(id) ?? null },
+		bridge: { store: { getDesktopId: () => 'desk_1' } },
+		billing: new RelayBilling({ http: {}, credentials: () => null }),
+		http: {
+			billingAttach: async () => ({
+				routeId: routeB,
+				desktopToken: deskToken,
+				mobileToken: mobToken,
+				userId: 'user_gl',
+				relayDesktopId: 'desk_1',
+				entitlement: {
+					userId: 'user_gl', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+		startDialer: () => {},
+	}, pairB, { claimToken: 'a'.repeat(64), relayUrl: originGL, hostId: 'desk_1' })
+	assert.equal(routeGl.relayUrl, originGL)
+	assert.equal(store.verify().targetOrigin, originGL)
+
+	// R8-03: terminal write queue must recover after a failed 2-write burst so a 3rd write succeeds
+	let writeAttempt = 0
+	const sentR803 = []
+	const writtenR803 = []
+	let releaseFirstR803
+	const bridgeR803 = {
+		stopping: false,
+		hostIncompatible: false,
+		ctx: { get: key => (key === 'subprocess' ? { spawnTerminal: () => {} } : undefined) },
+		billing: {
+			connection: () => ({ routeId: routeB, connectionGen: 1 }),
+			reserve: async () => ({ operationId: '0'.repeat(32), limitBytes: 1_000_000 }),
+			assertBusiness: () => ({ snapshot: { canRelay: true } }),
+			assertQuota: () => {},
+			snapshot: () => ({ canRelay: true }),
+			usage: () => ({ effectiveUsedBytes: 0, limitBytes: 1_000_000 }),
+			charge: () => {
+				writeAttempt += 1
+				if (writeAttempt === 1) {
+					return new Promise((_resolve, reject) => {
+						releaseFirstR803 = () => reject(Object.assign(new Error('quota'), { code: 'narwal/business-quota-exhausted' }))
+					})
+				}
+				return Promise.resolve({ operationId: '2'.repeat(32) })
+			},
+		},
+		remoteTerminal: { invoke: async (_m, a) => { writtenR803.push(a.data); return { ok: true } } },
+		send: (_d, f) => sentR803.push(f),
+	}
+	const devR803 = { tokenId: pairB, active: true, activityRevision: 1, transport: 'relay', peer: {}, streams: new Map(), pendingUnsub: new Set() }
+	handleDeviceFrame(bridgeR803, devR803, { id: 'r8-1', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't-rec', data: 'first' } })
+	handleDeviceFrame(bridgeR803, devR803, { id: 'r8-2', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't-rec', data: '\r' } })
+	for (let i = 0; i < 40 && !releaseFirstR803; i += 1) await new Promise(r => setTimeout(r, 5))
+	releaseFirstR803()
+	for (let i = 0; i < 40 && sentR803.length < 2; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.equal(sentR803.filter(f => f.ok === false).length, 2)
+	handleDeviceFrame(bridgeR803, devR803, { id: 'r8-3', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't-rec', data: 'ls\r' } })
+	for (let i = 0; i < 40 && sentR803.length < 3; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.equal(sentR803[2]?.id, 'r8-3')
+	assert.equal(sentR803[2]?.ok, true, 'R8-03: 3rd write must succeed after aborted 2-write burst drains')
+	assert.deepEqual(writtenR803, ['ls\r'])
+
+	// R8-04 + R8-C-01: real HTTP server returning 429 with Retry-After: 0 preserves retryAfter on RelayHttpError,
+	// and streaming 40 x 32 KiB terminal output frames via deliverTerminalOutputOverRelay coalesces into <= 16 HTTP calls.
+	const { createServer } = await import('node:http')
+	const { deliverTerminalOutputOverRelay } = await import('../relay-billing-transfer.js')
+	let reserveCalls = 0
+	let settleCalls = 0
+	let settledTotal = 0
+	let injected429 = false
+	const srv = createServer((req, res) => {
+		const chunks = []
+		req.on('data', c => chunks.push(c))
+		req.on('end', () => {
+			const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+			if (req.url === '/v3/billing/usage/reserve') {
+				reserveCalls += 1
+				if (!injected429) {
+					injected429 = true
+					res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '0' })
+					res.end(JSON.stringify({ ok: false, error: 'rate_limited', retryable: true }))
+					return
+				}
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({
+					reservationId: 'e'.repeat(32), grantedBytes: body.bytes,
+					usedBytes: settledTotal, limitBytes: 10 * 1024 * 1024,
+					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				}))
+				return
+			}
+			if (req.url === '/v3/billing/usage/settle') {
+				settleCalls += 1
+				settledTotal += body.watermark
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({
+					usedBytes: settledTotal, limitBytes: 10 * 1024 * 1024,
+					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				}))
+				return
+			}
+			res.writeHead(404).end()
+		})
+	})
+	await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+	t.after(() => srv.close())
+	const httpOrigin = `http://127.0.0.1:${srv.address().port}`
+	const realHttp = new RelayAccessHttp({ timeoutMs: 2_000, allowLoopbackPlaintext: true })
+	// Direct R8-04 header check
+	await assert.rejects(
+		() => realHttp.billingReserve({
+			origin: httpOrigin, desktopToken: deskToken, routeId: routeB, opId: '1'.repeat(32),
+			kind: 'remoteTerminal', direction: 'down', windowId: '2026-12', entitlementRevision: 1, bytes: 32768,
+		}),
+		err => err instanceof RelayHttpError && err.status === 429 && err.retryAfter === '0' && err.retryable === true,
+	)
+
+	// R8-C-01: reset injected429 and stream 40 x 32 KiB terminal output frames via deliverTerminalOutputOverRelay
+	reserveCalls = 0
+	settleCalls = 0
+	settledTotal = 0
+	injected429 = false
+	const realBilling = new RelayBilling({
+		http: realHttp,
+		credentials: () => ({ origin: httpOrigin, routeId: routeB, desktopToken: deskToken }),
+	})
+	realBilling.beginConnection(pairB, { routeId: routeB, connectionGen: 1 })
+	realBilling.bind(pairB, {
+		userId: 'user_gl', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	}, { routeId: routeB, connectionGen: 1 })
+	t.after(() => realBilling.close())
+
+	const deliveredFrames = []
+	const streamBridge = { billing: realBilling, stopping: false, send: (_d, f) => deliveredFrames.push(f) }
+	const streamDev = { tokenId: pairB, transport: 'relay', active: true, disposed: false }
+	const chunk32k = 'x'.repeat(32 * 1024)
+	for (let i = 1; i <= 40; i += 1) {
+		deliverTerminalOutputOverRelay(streamBridge, streamDev, { terminalId: 't-stream', seq: i, data: chunk32k }, 32 * 1024)
+	}
+	for (let i = 0; i < 200 && deliveredFrames.length < 40; i += 1) await new Promise(r => setTimeout(r, 10))
+	assert.equal(deliveredFrames.length, 40, 'R8-C-01: all 40 live frames must deliver without drops')
+	await flushTerminalRelayMeters(streamBridge, pairB)
+	assert.equal(injected429, true)
+	assert.ok(reserveCalls + settleCalls <= 16, `R8-C-01: pooled lease must stay well under 16 req/s gate (got ${reserveCalls + settleCalls} HTTP calls)`)
+	assert.equal(settledTotal, 40 * 32 * 1024)
+})
+

@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import {
 	BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError,
 } from './relay-billing.js'
-import { deliverTerminalOutputWithPump } from './relay-billing-route.js'
+import { deliverTerminalOutputWithPump, flushTerminalOutputLeases } from './relay-billing-route.js'
 
 const PROMPT_NAMESPACES = new Set(['session', 'conversation', 'chat', 'assistant', 'agent', 'turn'])
 const PROMPT_METHOD = /^(?:send|submit|prompt|message|turn|create|append|attach|run)/i
@@ -351,6 +351,7 @@ export function deliverTerminalOutputOverRelay(bridge, device, payload, bytes) {
 }
 
 export async function flushTerminalRelayMeters(bridge, pairId = null) {
+	await flushTerminalOutputLeases(bridge, pairId)
 	const store = bridge?._terminalRelayMeters
 	for (const [, bucket] of [...(store?.entries() ?? [])]) {
 		if (pairId !== null && bucket.pairId !== pairId) continue

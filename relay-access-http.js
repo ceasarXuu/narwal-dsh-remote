@@ -19,7 +19,7 @@ const HOST_ID = /^(?=.{1,128}$)(?:desktop:)?[A-Za-z0-9._~-]+$/
 
 export class RelayHttpError extends Error {
 	constructor(message, { status = 0, code = null, ambiguous = false, operationId = null,
-		details = null, retryable = false, entitlement = null, payload = null } = {}) {
+		details = null, retryable = false, entitlement = null, payload = null, retryAfter = null } = {}) {
 		super(message)
 		this.name = 'RelayHttpError'
 		this.status = status
@@ -30,6 +30,7 @@ export class RelayHttpError extends Error {
 		this.retryable = retryable
 		this.entitlement = entitlement
 		this.payload = payload
+		this.retryAfter = retryAfter
 	}
 }
 
@@ -80,10 +81,12 @@ export class RelayAccessHttp {
 			if (!response.ok) {
 				const code = typeof payload?.code === 'string' ? payload.code
 					: typeof payload?.error === 'string' ? payload.error : null
+				const retryAfter = response.headers?.get?.('retry-after') ?? null
 				throw new RelayHttpError(`relay rejected the request (${response.status})`, {
 					status: response.status, code, operationId: payload?.operationId ?? operationId,
-					details: payload?.details ?? null, retryable: payload?.retryable === true,
+					details: payload?.details ?? null, retryable: payload?.retryable === true || response.status === 429,
 					entitlement: payload?.entitlement ?? null, payload: payload && typeof payload === 'object' ? payload : null,
+					...(retryAfter !== null ? { retryAfter } : {}),
 				})
 			}
 			if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {

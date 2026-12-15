@@ -300,11 +300,11 @@ export function handleDeviceFrame(bridge, device, text) {
 			}
 			queue.pending += 1
 			const next = queue.tail.then(async () => {
-				if (queue.abortedError) throw queue.abortedError
 				try {
+					if (queue.abortedError) throw queue.abortedError
 					await executeTerminalRpc()
 				} catch (error) {
-					if (queue.pending > 1) queue.abortedError = error
+					if (queue.pending > 1 && !queue.abortedError) queue.abortedError = error
 					throw error
 				} finally {
 					queue.pending -= 1
