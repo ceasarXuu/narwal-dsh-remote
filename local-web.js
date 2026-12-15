@@ -24,7 +24,7 @@ const CONTROL = /[\u0000-\u001f\u007f]/u
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?=[/?#]|$)/i
 
 const WEBSOCKET_METHODS = new Set(['localWebSocketOpen', 'localWebSocketRead', 'localWebSocketWrite', 'localWebSocketClose'])
-export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebClose', ...WEBSOCKET_METHODS])
+export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebAbort', 'localWebClose', ...WEBSOCKET_METHODS])
 
 const error = (reason, message) => Object.assign(new Error(message), { code: `narwal/local-web-${reason}` })
 const invalid = () => error('invalid', '只支持本机 HTTP 服务和有效的网页请求。')
@@ -393,24 +393,29 @@ async function openLocalWeb(bridge, device, args, grant) {
 export async function invokeLocalWeb(bridge, device, method, args, rid) {
 	if (device.disposed || !device.active || !device.transport || !device.peer ||
 		!bridge.relayV2?.pairings.paired(device.tokenId)) throw unavailable()
-	/* Pro 门禁先于 grant/上游端口：Plus/Free 经 Relay 连端口都不碰，清理入口除外。 */
-	if (method !== 'localWebClose') await assertLocalWebAccessAsync(bridge, device)
+	/* Pro 门禁先于 grant/上游端口：Plus/Free 经 Relay 连端口都不碰，清理/中止入口除外。 */
+	if (method !== 'localWebClose' && method !== 'localWebAbort') await assertLocalWebAccessAsync(bridge, device)
 	const grant = currentGrant(bridge, device.tokenId)
-	if (method === 'localWebClose') {
+	if (method === 'localWebClose' || method === 'localWebAbort') {
 		if (!grant) return { ok: true }
 	} else {
 		await assertBusinessAccessAsync(bridge, device)
 	}
 	if (method === 'openLocalWeb') return openLocalWeb(bridge, device, args, grant)
 	if (!grant || typeof args.id !== 'string' || grant.id !== args.id || !grant.origin) {
-		// 迟到或已换代的旧 grant 关闭请求幂等忽略，不能误杀已经打开的新预览。
-		if (method === 'localWebClose') return { ok: true }
+		// 迟到或已换代的旧 grant 关闭/中止请求幂等忽略，不能误杀已经打开的新预览。
+		if (method === 'localWebClose' || method === 'localWebAbort') return { ok: true }
 		throw notShared()
 	}
 	ensureUserPort(bridge, grant.port)
 	try {
 		if (WEBSOCKET_METHODS.has(method)) return await invokeWebSocket(bridge, grant, device, method, args, rid)
 		if (method === 'localWebRequest') return await start(bridge, grant, device, args, rid)
+		if (method === 'localWebAbort') {
+			const record = typeof args?.responseId === 'string' ? grant.responses.get(args.responseId) : null
+			if (record && record.device === device) finish(grant, record)
+			return { ok: true }
+		}
 		if (method === 'localWebClose') {
 			if (grant.fromLink) revokeLocalWeb(bridge, device.tokenId)
 			else closeLocalWebDevice(bridge, device)

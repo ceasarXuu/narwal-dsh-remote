@@ -3282,3 +3282,186 @@ test('R16-03/R16-05/R16-06/R16-07: cross-region mismatch targetOrigin, terminal 
 	assert.ok(Array.isArray(sseChunks))
 })
 
+test('R17-03/R17-04/R17-06: terminal unsub non-resurrection, subscribe seq+uptoSeq cutoff, and localWebAbort quota-exempt cleanup', async t => {
+	const { createServer } = await import('node:http')
+	const ws = await import('ws')
+	const { start } = await import('../impl.js')
+	const { invokeLocalWeb, revokeLocalWeb } = await import('../local-web.js')
+	const { decodeLocalWebRecord, WIRE_DOWN_FLAG } = await import('../local-web-wire.js')
+
+	const home = await tempDir(t, 'narwal-r17-')
+	let emitPty = null
+	const services = new Map([
+		['profileContext', { dir: home }],
+		['subprocess', {
+			spawnTerminal: async () => {
+				let finish
+				let wait = null
+				const q = []
+				emitPty = val => {
+					if (wait) { const w = wait; wait = null; w(val) }
+					else if (val !== null) q.push(val)
+				}
+				return {
+					done: new Promise(r => { finish = r }),
+					output: {
+						[Symbol.asyncIterator]() {
+							return {
+								next() {
+									if (q.length > 0) return Promise.resolve({ done: false, value: Buffer.from(q.shift(), 'utf8') })
+									return new Promise(resolve => {
+										wait = val => resolve(val === null ? { done: true, value: undefined } : { done: false, value: Buffer.from(val, 'utf8') })
+									})
+								},
+							}
+						},
+					},
+					write: async () => {},
+					resize: async () => {},
+					terminate: async () => { emitPty(null); finish?.({ exitCode: 0 }) },
+				}
+			},
+		}],
+	])
+	const ctx = {
+		get: k => services.get(k),
+		on: () => () => {},
+		logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+		inject: () => ({ dispose: async () => {}, await: async () => {} }),
+	}
+	const handle = await start(ctx, { port: 49_417 }, { ws, maid: {}, version: '0.6.8', updates: null })
+	t.after(() => handle.stop())
+	handle.bridge.hostIncompatible = false
+	const sent = []
+	handle.bridge.send = (dev, frame) => sent.push({ dev: dev.sessionId, frame })
+	handle.bridge.billing = {
+		assertBusiness() {},
+		assertQuota() {},
+		isLegacy: () => false,
+		connection: () => ({ routeId: 'r_17', connectionGen: 1 }),
+		snapshot: () => ({ userId: 'u_17', plan: 'plus', canRelay: true, usage: { usedBytes: 0, limitBytes: 1_000_000 } }),
+		async reserve() { return { operationId: '0'.repeat(32), limitBytes: 65536 } },
+		async charge() {},
+		async settle() {},
+		async release() {},
+	}
+
+	async function callRpc(dev, method, args, id) {
+		handleDeviceFrame(handle.bridge, dev, { id, ns: 'narwal', method, args })
+		for (let i = 0; i < 50; i += 1) {
+			const hit = sent.find(x => x.dev === dev.sessionId && x.frame?.id === id)
+			if (hit) return hit.frame
+			await new Promise(r => setTimeout(r, 10))
+		}
+		throw new Error(`RPC timeout for ${method} (${id})`)
+	}
+
+	const opened = await handle.bridge.remoteTerminal.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: home })
+	const tid = opened.terminal.id
+
+	// 1. R17-03: explicit unsubscribe prevents legacy readRemoteTerminal auto-subscribe
+	const devUnsub = {
+		sessionId: 'devUnsub17',
+		tokenId: 'tokUnsub17',
+		active: true,
+		activityRevision: 0,
+		transport: 'direct',
+		peer: {},
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		terminalSubscriptions: new Map(),
+		terminalUnsubEpochs: new Map(),
+		explicitTerminalSubs: false,
+	}
+	handle.bridge.devices.set(devUnsub.sessionId, devUnsub)
+	await callRpc(devUnsub, 'unsubscribeRemoteTerminal', { terminalId: tid }, 'unsub17')
+	assert.equal(devUnsub.explicitTerminalSubs, true)
+	await callRpc(devUnsub, 'readRemoteTerminal', { terminalId: tid, sinceSeq: 0 }, 'readUnsub17')
+	assert.equal(devUnsub.terminalSubscriptions.has(tid), false, 'R17-03: unsubscribed device must NOT be resurrected by readRemoteTerminal')
+	emitPty?.('after-unsub-should-not-push\n')
+	await new Promise(r => setTimeout(r, 30))
+	assert.equal(sent.some(x => x.dev === devUnsub.sessionId && x.frame?.event === 'narwal/remoteTerminalOutput'), false)
+
+	// 2. R17-04: atomic subscribeRemoteTerminal seq cutoff + uptoSeq prevents double delivery
+	emitPty?.('line-1-before-sub\n')
+	await new Promise(r => setTimeout(r, 30))
+	emitPty?.('line-2-before-sub\n')
+	await new Promise(r => setTimeout(r, 30))
+	const devSub = {
+		sessionId: 'devSub17',
+		tokenId: 'tokSub17',
+		active: true,
+		activityRevision: 0,
+		transport: 'relay',
+		peer: {},
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		terminalSubscriptions: new Map(),
+		terminalUnsubEpochs: new Map(),
+		explicitTerminalSubs: false,
+	}
+	handle.bridge.devices.set(devSub.sessionId, devSub)
+	const subRes = await callRpc(devSub, 'subscribeRemoteTerminal', { terminalId: tid }, 'sub17')
+	assert.equal(subRes.ok, true)
+	const cutoffSeq = subRes.value?.seq
+	assert.equal(Number.isInteger(cutoffSeq) && cutoffSeq >= 1, true, `R17-04: subscribeRemoteTerminal returns monotonic cutoff seq (got ${cutoffSeq})`)
+
+	emitPty?.('line-3-after-sub\n')
+	await new Promise(r => setTimeout(r, 30))
+	const liveOutputs = sent.filter(x => x.dev === devSub.sessionId && x.frame?.event === 'narwal/remoteTerminalOutput')
+	const liveText = liveOutputs.map(x => x.frame.payload?.data || '').join('')
+	assert.equal(liveOutputs.length >= 1, true)
+	assert.equal(liveOutputs.every(x => x.frame.payload.seq > cutoffSeq), true)
+	assert.match(liveText, /line-3-after-sub/)
+	assert.doesNotMatch(liveText, /line-1-before-sub|line-2-before-sub/)
+
+	const readRes = await callRpc(devSub, 'readRemoteTerminal', { terminalId: tid, sinceSeq: 0, uptoSeq: cutoffSeq }, 'readCut17')
+	assert.equal(readRes.ok, true, `readCut17 failed: ${JSON.stringify(readRes)}`)
+	const replayChunks = readRes.value?.chunks || []
+	assert.equal(replayChunks.length >= 1, true, `expected >=1 replay chunk (cutoff=${cutoffSeq}, val=${JSON.stringify(readRes.value)})`)
+	assert.equal(replayChunks.every(c => c.seq <= cutoffSeq), true, 'R17-04: uptoSeq excludes live frames >= cutoff+1')
+	const replayText = replayChunks.map(c => c.data || '').join('')
+	assert.match(replayText, /line-1-before-sub/)
+	assert.match(replayText, /line-2-before-sub/)
+	assert.doesNotMatch(replayText, /line-3-after-sub/)
+
+	// 3. R17-06: localWebAbort cleans up active response even when billing/quota rejects normal RPCs
+	const slowServer = createServer((req, res) => {
+		res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+		res.write('data: open-stream\n\n')
+	})
+	await new Promise(resolve => slowServer.listen(0, '127.0.0.1', resolve))
+	const slowPort = slowServer.address().port
+	t.after(() => { slowServer.closeAllConnections?.(); slowServer.close() })
+
+	const lwBridge = { ctx: { get: () => undefined }, relayV2: { pairings: { paired: () => true } }, localWeb: new Map() }
+	const lwDevice = { tokenId: 'lw-r17', active: true, disposed: false, transport: 'relay', peer: {} }
+	t.after(() => revokeLocalWeb(lwBridge, 'lw-r17'))
+	await invokeLocalWeb(lwBridge, lwDevice, 'openLocalWeb', { url: `http://localhost:${slowPort}/`, sessionId: 's17', wire: 1 }, 'i1')
+	const lwGrant = lwBridge.localWeb.get('lw-r17')
+	const reqRes = await invokeLocalWeb(lwBridge, lwDevice, 'localWebRequest', { id: lwGrant.id, path: '/sse', method: 'GET', headers: {} }, 'i2')
+	const rec = decodeLocalWebRecord(WIRE_DOWN_FLAG, reqRes.wire)
+	assert.equal(rec.header.eof, false)
+	assert.equal(lwGrant.responses.has(rec.header.responseId), true)
+
+	// Exhaust quota before aborting; localWebAbort must remain quota-exempt and clean up responseId
+	lwBridge.billing = {
+		isLegacy: () => false,
+		assertLocalWeb() { throw Object.assign(new Error('quota exhausted'), { code: 'narwal/quota-exceeded' }) },
+		assertBusiness() { throw Object.assign(new Error('quota exhausted'), { code: 'narwal/quota-exceeded' }) },
+		assertQuota() { throw Object.assign(new Error('quota exhausted'), { code: 'narwal/quota-exceeded' }) },
+		async reserve() { throw Object.assign(new Error('quota exhausted'), { code: 'narwal/quota-exceeded' }) },
+		connection: () => ({ routeId: 'r_lw17', connectionGen: 1 }),
+		snapshot: () => ({}),
+	}
+	await assert.rejects(
+		invokeLocalWeb(lwBridge, lwDevice, 'localWebRead', { id: lwGrant.id, responseId: rec.header.responseId, offset: rec.body.length }, 'i3'),
+		err => err?.code === 'narwal/quota-exceeded',
+	)
+	const abortRes = await invokeLocalWeb(lwBridge, lwDevice, 'localWebAbort', { id: lwGrant.id, responseId: rec.header.responseId }, 'i4')
+	assert.equal(abortRes.ok, true)
+	assert.equal(lwGrant.responses.has(rec.header.responseId), false, 'R17-06: localWebAbort removes in-flight response record even under exhausted quota')
+	const staleAbort = await invokeLocalWeb(lwBridge, lwDevice, 'localWebAbort', { id: lwGrant.id, responseId: rec.header.responseId }, 'i5')
+	assert.equal(staleAbort.ok, true)
+})
+

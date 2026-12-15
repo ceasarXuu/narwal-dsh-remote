@@ -255,9 +255,20 @@ export function handleDeviceFrame(bridge, device, text) {
 		}
 		if (method === 'subscribeRemoteTerminal' || method === 'unsubscribeRemoteTerminal') {
 			const subId = typeof args?.terminalId === 'string' && args.terminalId ? args.terminalId : ''
+			device.explicitTerminalSubs = true
 			if (subId) {
-				if (method === 'subscribeRemoteTerminal') (device.terminalSubscriptions ??= new Set()).add(subId)
-				else device.terminalSubscriptions?.delete(subId)
+				const subs = device.terminalSubscriptions instanceof Map
+					? device.terminalSubscriptions
+					: (device.terminalSubscriptions = new Map())
+				if (method === 'subscribeRemoteTerminal') {
+					const cutoffSeq = bridge.remoteTerminal.currentSeq?.(subId) ?? 0
+					subs.set(subId, cutoffSeq)
+					sendResult({ id, ok: true, value: { ok: true, seq: cutoffSeq } })
+					return
+				}
+				subs.delete(subId)
+				const epochs = (device.terminalUnsubEpochs ??= new Map())
+				epochs.set(subId, (epochs.get(subId) ?? 0) + 1)
 			}
 			sendResult({ id, ok: true, value: { ok: true } })
 			return
@@ -268,6 +279,8 @@ export function handleDeviceFrame(bridge, device, text) {
 		}
 		const BILLABLE_TERMINAL_METHODS = new Set(['openRemoteTerminal', 'runRemoteTerminalResume', 'readRemoteTerminal', 'writeRemoteTerminal'])
 		const rpcOpts = { isCancelled: () => !isStillCurrent(), requireCommercial: true }
+		const reqTid = typeof args?.terminalId === 'string' ? args.terminalId : ''
+		const unsubEpochAtStart = reqTid ? (device.terminalUnsubEpochs?.get(reqTid) ?? 0) : 0
 		const executeTerminalRpc = async () => {
 			if (BILLABLE_TERMINAL_METHODS.has(method) && isRelayTransport(device)) {
 				const billing = await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
@@ -285,8 +298,22 @@ export function handleDeviceFrame(bridge, device, text) {
 			if (!isStillCurrent()) return
 			if (method === 'openRemoteTerminal' || method === 'readRemoteTerminal' || method === 'runRemoteTerminalResume') {
 				const subscribedId = value?.terminal?.id ?? args?.terminalId
-				if (typeof subscribedId === 'string' && subscribedId && device.terminalSubscriptions instanceof Set) {
-					device.terminalSubscriptions.add(subscribedId)
+				if (typeof subscribedId === 'string' && subscribedId) {
+					const epochUnchanged = (device.terminalUnsubEpochs?.get(subscribedId) ?? 0) === unsubEpochAtStart
+					if (!device.explicitTerminalSubs && epochUnchanged) {
+						if (device.terminalSubscriptions instanceof Map) {
+							const prevSeq = device.terminalSubscriptions.get(subscribedId)
+							const boundary = typeof value?.latestSeq === 'number' ? value.latestSeq : 0
+							device.terminalSubscriptions.set(subscribedId, prevSeq !== undefined ? Math.max(prevSeq, boundary) : boundary)
+						} else if (device.terminalSubscriptions instanceof Set) {
+							device.terminalSubscriptions.add(subscribedId)
+						}
+					} else if (method === 'readRemoteTerminal' && device.terminalSubscriptions instanceof Map
+						&& device.terminalSubscriptions.has(subscribedId)
+						&& device.terminalSubscriptions.get(subscribedId) === 0
+						&& typeof value?.latestSeq === 'number' && value.latestSeq > 0) {
+						device.terminalSubscriptions.set(subscribedId, value.latestSeq)
+					}
 				}
 			} else if (method === 'closeRemoteTerminal' && typeof args?.terminalId === 'string') {
 				for (const d of bridge.devices.values()) d.terminalSubscriptions?.delete(args.terminalId)

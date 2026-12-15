@@ -533,8 +533,9 @@ class HeadlessTerminal {
 		this.onMeta?.({ kind: 'updated', terminal: snapshot })
 	}
 
-	read(sinceSeq = 0) {
+	read(sinceSeq = 0, uptoSeq = null) {
 		const cursor = typeof sinceSeq === 'number' && Number.isInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0
+		const maxSeq = typeof uptoSeq === 'number' && Number.isInteger(uptoSeq) && uptoSeq > 0 ? uptoSeq : null
 		const terminalInfo = this.info
 		const envelopeBytes = Buffer.byteLength(JSON.stringify({
 			id: 'x'.repeat(256),
@@ -555,6 +556,7 @@ class HeadlessTerminal {
 		let hasMore = false
 		for (const entry of this.ring) {
 			if (entry.seq <= cursor) continue
+			if (maxSeq !== null && entry.seq > maxSeq) break
 			const item = { seq: entry.seq, data: entry.data }
 			const cost = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
 			if (budget + cost > MAX_READ_RESPONSE_BYTES) {
@@ -565,11 +567,12 @@ class HeadlessTerminal {
 			budget += cost
 			lastSeq = entry.seq
 		}
-		if (!hasMore && chunks.length === 0) lastSeq = this.seq
+		const effectiveLatest = maxSeq !== null ? Math.min(this.seq, maxSeq) : this.seq
+		if (!hasMore && chunks.length === 0) lastSeq = Math.max(cursor, effectiveLatest)
 		return {
 			terminal: terminalInfo,
 			fromSeq: cursor,
-			seq: hasMore ? lastSeq : this.seq,
+			seq: hasMore ? lastSeq : effectiveLatest,
 			latestSeq: this.seq,
 			hasMore,
 			nextSinceSeq: hasMore ? lastSeq : null,
@@ -934,7 +937,7 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				const expected = args?.expectedCreatedAt
 				const instanceMismatch = expected !== undefined && expected !== null
 					&& String(session.info.createdAt) !== String(expected)
-				return session.read(instanceMismatch ? 0 : args?.sinceSeq)
+				return session.read(instanceMismatch ? 0 : args?.sinceSeq, instanceMismatch ? null : args?.uptoSeq)
 			}
 			case 'markRemoteTerminalRead': {
 				const id = typeof args?.terminalId === 'string' ? args.terminalId.trim() : ''
@@ -1105,5 +1108,10 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 		return raw.replace(/\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g, '')
 	}
 
-	return { invoke, close, getCwd, getPlainOutput }
+	function currentSeq(id) {
+		if (typeof id !== 'string' || !id.trim()) return 0
+		return sessions.get(id.trim())?.seq ?? 0
+	}
+
+	return { invoke, close, getCwd, getPlainOutput, currentSeq }
 }

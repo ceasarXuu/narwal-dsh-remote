@@ -85,7 +85,7 @@ export function requestHeaders(grant, raw, body, allowed = REQUEST_HEADERS) {
 		if (name === 'referer') {
 			try {
 				const ref = new URL(value)
-				if (ref.protocol === 'http:' && ref.hostname === '127.0.0.1') {
+				if (ref.protocol === 'http:' && (ref.hostname === '127.0.0.1' || ref.hostname === 'localhost' || ref.hostname === '[::1]' || ref.hostname === '::1')) {
 					headers.referer = grant.origin + safePath(ref.pathname + ref.search)
 				}
 			} catch { /* Ignore referers that cannot belong to the app viewer. */ }

@@ -88,9 +88,16 @@ class NarwalBridge {
 					: 0
 				for (const device of this.devices.values()) {
 					if (!device.active || !device.transport || !device.peer) continue
-					const subscribed = device.terminalSubscriptions instanceof Set
-						? device.terminalSubscriptions.has(payload.terminalId)
-						: !isRelayTransport(device)
+					const subs = device.terminalSubscriptions
+					let subscribed = false
+					if (subs instanceof Map) {
+						const minSeq = subs.get(payload.terminalId)
+						subscribed = minSeq !== undefined && (typeof payload?.seq !== 'number' || payload.seq > minSeq)
+					} else if (subs instanceof Set) {
+						subscribed = subs.has(payload.terminalId)
+					} else {
+						subscribed = !isRelayTransport(device)
+					}
 					if (!subscribed) continue
 					if (isRelayTransport(device)) {
 						deliverTerminalOutputOverRelay(this, device, payload, dataBytes)
@@ -426,7 +433,8 @@ class NarwalBridge {
 		if (transport && !peer && !this.hostIncompatible) return ws.terminate()
 		const device = {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
-			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(), terminalSubscriptions: new Set(), connectedAt: Date.now(),
+			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(),
+			terminalSubscriptions: new Map(), terminalUnsubEpochs: new Map(), explicitTerminalSubs: false, connectedAt: Date.now(),
 			...this.push?.localDevice(tokenRecord.pushForeground, tokenRecord.pushTaskActions),
 		}
 		this.devices.set(sessionId, device)
