@@ -139,11 +139,14 @@ export function seedMissingDevicesState(current, missingDevices) {
 /** 仅识别 0.6.5→0.6.6 迁移后已激活商业路由却误保留 allowRelay=false 的设备（绝不误伤历史显式关闭）。 */
 export function isStuckCommercialDevice(state, device) {
 	if (!device || device.allowRelay === true || device.allowRelayExplicit === true) return false
-	if (device.authorityState !== 'granted' || device.selectedRoute?.kind !== 'access') return false
+	if (device.authorityState === 'revoked' || device.selectedRoute?.kind !== 'access') return false
 	const route = state?.accessRoutes?.[device.selectedRoute.routeId]
 	if (!route || route.remoteState !== 'active') return false
 	const account = state?.accountsByOrigin?.[route.origin]
-	return Boolean(account && !account.accountToken)
+	if (!account || account.accountToken) return false
+	return device.authorityState === 'granted'
+		|| device.authorityState === 'unconfigured'
+		|| (device.authorityState === 'paused' && isLegacyDefaultOffPolicy(state))
 }
 
 /** 仅识别 0.6.5 未显式配置、无旧邀请账本/回执的默认关闭策略。 */
@@ -162,7 +165,7 @@ export function repairStuckCommercialAccessState(current) {
 	for (const [pairId, device] of Object.entries(devices)) {
 		if (isStuckCommercialDevice(current, device)) {
 			hasStuck = true
-			devices[pairId] = { ...device, allowRelay: true }
+			devices[pairId] = { ...device, allowRelay: true, authorityState: 'granted' }
 		}
 	}
 	if (!hasStuck) return null

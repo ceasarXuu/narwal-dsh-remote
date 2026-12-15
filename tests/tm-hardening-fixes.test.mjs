@@ -2503,3 +2503,234 @@ test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves 
 	)
 })
 
+test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, lifecycle opt-out preservation, 3-device no-deadlock fanout, and revival fromSeq', async t => {
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { RelayAccessController } = await import('../relay-access-controller.js')
+	const { selectDialTarget } = await import('../relay-dialer.js')
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { createRelayBilling } = await import('../relay-billing-sync.js')
+	const { RelayBilling } = await import('../relay-billing.js')
+	const { RelayAccessHttp } = await import('../relay-access-http.js')
+	const { deliverTerminalOutputOverRelay, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	const { createRemoteTerminalManager } = await import('../remote-terminal.js')
+	const { createServer } = await import('node:http')
+	const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const { tmpdir } = await import('node:os')
+
+	// 1. R12-01 (a): genuine 0.6.6 persisted state (authorityState: 'unconfigured', revision: 2, allowRelay: false, policy: false/false)
+	const origin = 'https://astropath.work'
+	const prof066 = mkdtempSync(join(tmpdir(), 'narwal-r1201a-'))
+	t.after(() => rmSync(prof066, { recursive: true, force: true }))
+	const p066 = '1a'.repeat(16), k066 = '2a'.repeat(32), r066 = '3a'.repeat(16)
+	const dir066 = join(prof066, 'relay-v2')
+	mkdirSync(dir066, { recursive: true, mode: 0o700 })
+	chmodSync(dir066, 0o700)
+	writeFileSync(join(dir066, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: p066, phoneKey: k066, label: 'Genuine066', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const store066 = new RelayAccessStore(prof066)
+	await store066.update(() => store066.load(), () => ({
+		format: 1, migration: null, policy: { enabled: false, defaultAllowRelay: false },
+		targetOrigin: origin,
+		accountsByOrigin: { [origin]: { ownerId: 'u_066', relayDesktopId: 'd_066', desktopToken: 'a1'.repeat(32), accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified' } },
+		accessRoutes: { [r066]: { routeId: r066, origin, ownerId: 'u_066', relayDesktopId: 'd_066', routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'active', phoneToken: 'b1'.repeat(32), pairId: p066 } },
+		devices: { [p066]: { phoneKey: k066, allowRelay: false, authorityState: 'unconfigured', revision: 2, selectedRoute: { kind: 'access', origin, routeId: r066 } } },
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const dialed066 = []
+	const ctrl066 = new RelayAccessController({
+		store: store066, http: {},
+		pairings: () => ({ list: () => [{ id: p066, phoneKey: k066 }], paired: () => ({ id: p066, phoneKey: k066 }) }),
+		dialer: () => ({ start: rec => dialed066.push(rec.id), stop() {} }),
+		defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'd_066' }, log: { warn() {} } },
+		terminate: () => {}, reconcileDelayMs: 0,
+	})
+	t.after(() => ctrl066.stop())
+	await ctrl066.boot()
+	const s066 = store066.verify()
+	assert.deepEqual([s066.policy.enabled, s066.devices[p066].allowRelay, s066.devices[p066].authorityState], [true, true, 'granted'], 'R12-01a: genuine 0.6.6 unconfigured commercial route recovers on boot()')
+	assert.deepEqual(dialed066, [p066])
+	assert.equal(selectDialTarget(s066, { id: p066, phoneKey: k066 }, Date.now(), { canRelay: true })?.kind, 'access')
+
+	// 2. R12-01 (b): Free -> Plus paused commercial route recovers on syncAccessRouteLifecycle (without prepareBillingRoute)
+	const profFree = mkdtempSync(join(tmpdir(), 'narwal-r1201b-'))
+	t.after(() => rmSync(profFree, { recursive: true, force: true }))
+	const pFree = '1b'.repeat(16), kFree = '2b'.repeat(32), rFree = '3b'.repeat(16)
+	const dirFree = join(profFree, 'relay-v2')
+	mkdirSync(dirFree, { recursive: true, mode: 0o700 })
+	chmodSync(dirFree, 0o700)
+	writeFileSync(join(dirFree, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: pFree, phoneKey: kFree, label: 'FreeToPlus', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const storeFree = new RelayAccessStore(profFree)
+	await storeFree.update(() => storeFree.load(), () => ({
+		format: 1, migration: null, policy: { enabled: false, defaultAllowRelay: false },
+		targetOrigin: origin,
+		accountsByOrigin: { [origin]: { ownerId: 'u_free', relayDesktopId: 'd_free', desktopToken: 'a2'.repeat(32), accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified' } },
+		accessRoutes: { [rFree]: { routeId: rFree, origin, ownerId: 'u_free', relayDesktopId: 'd_free', routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'paused', phoneToken: 'b2'.repeat(32), pairId: pFree } },
+		devices: { [pFree]: { phoneKey: kFree, allowRelay: false, authorityState: 'paused', revision: 2, selectedRoute: { kind: 'access', origin, routeId: rFree } } },
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const dialedFree = []
+	const freeRelay = {
+		access: storeFree,
+		http: { fetchEntitlement: async () => ({ entitlement: { userId: 'u_free', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2, entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_free'], usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 } } }) },
+		pairings: { paired: id => (id === pFree ? { id: pFree, phoneKey: kFree } : null) },
+		bridge: { store: { getDesktopId: () => 'd_free' }, localWeb: { revoke() {} } },
+		startDialer: rec => dialedFree.push(rec.id),
+	}
+	const freeBilling = createRelayBilling(freeRelay)
+	t.after(() => freeBilling.close())
+	freeBilling.beginConnection(pFree, { routeId: rFree, connectionGen: 1 })
+	freeBilling.bind(pFree, {
+		userId: 'u_free', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_free'],
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	}, { routeId: rFree, connectionGen: 1 })
+	for (let i = 0; i < 40 && dialedFree.length === 0; i += 1) await new Promise(r => setTimeout(r, 10))
+	await freeBilling.flushLifecycle(pFree)
+	const sFree = storeFree.verify()
+	assert.deepEqual([sFree.policy.enabled, sFree.devices[pFree].allowRelay, sFree.devices[pFree].authorityState], [true, true, 'granted'], 'R12-01b: Free->Plus syncAccessRouteLifecycle repairs stuck paused route & starts dialer')
+	assert.ok(dialedFree.includes(pFree))
+
+	// 3. R12-02: pre-upgrade explicit opt-out (revision >= 2, no allowRelayExplicit) survives prepareBillingRoute + live syncAccessRouteLifecycle + subsequent boot()
+	const profOpt = mkdtempSync(join(tmpdir(), 'narwal-r1202-'))
+	t.after(() => rmSync(profOpt, { recursive: true, force: true }))
+	const pOpt = '1c'.repeat(16), kOpt = '2c'.repeat(32), rOpt = '3c'.repeat(16)
+	const dirOpt = join(profOpt, 'relay-v2')
+	mkdirSync(dirOpt, { recursive: true, mode: 0o700 })
+	chmodSync(dirOpt, 0o700)
+	writeFileSync(join(dirOpt, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: pOpt, phoneKey: kOpt, label: 'HistOptOut', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const storeOpt = new RelayAccessStore(profOpt)
+	await storeOpt.update(() => storeOpt.load(), () => ({
+		format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: origin, accountsByOrigin: {}, accessRoutes: {},
+		devices: { [pOpt]: { phoneKey: kOpt, allowRelay: false, authorityState: 'paused', revision: 2, selectedRoute: 'none' } },
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const ctrlOpt = new RelayAccessController({
+		store: storeOpt, http: {},
+		pairings: () => ({ list: () => [{ id: pOpt, phoneKey: kOpt }], paired: () => ({ id: pOpt, phoneKey: kOpt }) }),
+		dialer: () => null, defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'd_opt' }, log: { warn() {} } },
+		terminate: () => {}, reconcileDelayMs: 0,
+	})
+	t.after(() => ctrlOpt.stop())
+	const optRelay = {
+		controller: ctrlOpt, access: storeOpt,
+		pairings: { paired: id => (id === pOpt ? { id: pOpt, phoneKey: kOpt } : null) },
+		bridge: { store: { getDesktopId: () => 'd_opt' }, localWeb: { revoke() {} } },
+		http: {
+			billingAttach: async () => ({
+				routeId: rOpt, desktopToken: 'a3'.repeat(32), mobileToken: 'b3'.repeat(32),
+				userId: 'u_opt', relayDesktopId: 'd_opt',
+				entitlement: {
+					userId: 'u_opt', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_opt'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+		startDialer: () => {},
+	}
+	const optBilling = createRelayBilling(optRelay)
+	t.after(() => optBilling.close())
+	optRelay.billing = optBilling
+	await prepareBillingRoute(optRelay, pOpt, { claimToken: '44'.repeat(32), relayUrl: origin, hostId: 'd_opt' })
+	await new Promise(r => setTimeout(r, 30))
+	await ctrlOpt.boot()
+	const sOpt = storeOpt.verify()
+	assert.deepEqual([sOpt.devices[pOpt].allowRelay, sOpt.devices[pOpt].allowRelayExplicit, sOpt.devices[pOpt].authorityState], [false, true, 'paused'], 'R12-02: pre-upgrade explicit opt-out remains paused & disabled across bind + lifecycle sync + boot')
+	assert.equal(selectDialTarget(sOpt, { id: pOpt, phoneKey: kOpt }, Date.now(), { canRelay: true }), null)
+
+	// 4. R12-03: 3-device concurrent output fanout (A reserves 112 KiB, B gets 16 KiB partial, C hits busy) completes without AB-BA deadlock
+	const pA = '5a'.repeat(16), pB = '5b'.repeat(16), pC = '5c'.repeat(16)
+	const limit128 = 128 * 1024
+	let used3 = 0
+	const held3 = new Map()
+	const srv3 = createServer((req, res) => {
+		const chunks = []
+		req.on('data', c => chunks.push(c))
+		req.on('end', () => {
+			const b = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+			const heldSum = () => [...held3.values()].reduce((s, r) => s + Math.max(0, r.granted - r.wm), 0)
+			if (req.url === '/v3/billing/usage/reserve') {
+				const avail = Math.max(0, limit128 - used3 - heldSum())
+				const granted = Math.min(b.bytes, avail)
+				if (granted === 0) {
+					res.writeHead(409, { 'content-type': 'application/json' })
+					res.end(JSON.stringify({ ok: false, error: 'billing_reservation_busy' }))
+					return
+				}
+				held3.set(b.opId, { granted, wm: 0 })
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({ reservationId: b.opId, grantedBytes: granted, usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1 }))
+				return
+			}
+			if (req.url === '/v3/billing/usage/settle') {
+				const r = held3.get(b.opId)
+				if (r) { used3 += Math.max(0, (b.watermark ?? 0) - r.wm); r.wm = b.watermark ?? 0; if (b.final) held3.delete(b.opId) }
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({ usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1 }))
+				return
+			}
+			res.writeHead(404).end()
+		})
+	})
+	await new Promise(resolve => srv3.listen(0, '127.0.0.1', resolve))
+	t.after(() => srv3.close())
+	const srv3Origin = `http://127.0.0.1:${srv3.address().port}`
+	const billing3 = new RelayBilling({
+		http: new RelayAccessHttp({ timeoutMs: 2_000, allowLoopbackPlaintext: true }),
+		credentials: p => ({ origin: srv3Origin, routeId: p, desktopToken: 'f8'.repeat(32) }),
+	})
+	t.after(() => billing3.close())
+	const snap3 = () => ({ userId: 'u_shared3', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1, entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 3, allowedHostIds: ['d_3'], usage: { windowId: '2026-12', usedBytes: used3, limitBytes: limit128, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 } })
+	for (const p of [pA, pB, pC]) {
+		billing3.beginConnection(p, { routeId: p, connectionGen: 1 })
+		billing3.bind(p, snap3(), { routeId: p, connectionGen: 1 })
+	}
+	const outCount = new Map([[pA, 0], [pB, 0], [pC, 0]])
+	const bridge3 = { billing: billing3, stopping: false, send: d => outCount.set(d.tokenId, (outCount.get(d.tokenId) ?? 0) + 1) }
+	const devs3 = [pA, pB, pC].map(p => ({ tokenId: p, transport: 'relay', active: true, disposed: false }))
+	const chunk24k = 'z'.repeat(24 * 1024)
+	for (const d of devs3) deliverTerminalOutputOverRelay(bridge3, d, { terminalId: 't-fanout', seq: 1, data: chunk24k }, 24 * 1024)
+	const deadline = Date.now() + 2_000
+	while (Date.now() < deadline && ([...outCount.values()].some(c => c < 1))) await new Promise(r => setTimeout(r, 15))
+	assert.deepEqual([...outCount.values()], [1, 1, 1], 'R12-03: all 3 concurrent devices deliver output without deadlock')
+	await flushTerminalRelayMeters(bridge3)
+	assert.equal(used3, 3 * 24 * 1024)
+
+	// 5. R12-04: reviving a dormant terminal on readRemoteTerminal returns fromSeq: 0
+	const termDir = mkdtempSync(join(tmpdir(), 'narwal-r1204-'))
+	t.after(() => rmSync(termDir, { recursive: true, force: true }))
+	let emitPtyData
+	const termCtx = {
+		get: key => (key === 'subprocess' ? {
+			spawnTerminal: () => ({
+				id: 'pty-r1204', pid: 1, write: async () => {}, resize: async () => {},
+				onData: cb => { emitPtyData = cb; return () => {} },
+				onExit: () => () => {},
+				terminate: async () => {},
+			}),
+		} : undefined),
+	}
+	const mgr1 = createRemoteTerminalManager(termCtx, () => {}, () => {}, { stateDir: termDir })
+	const opened = await mgr1.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: termDir })
+	emitPtyData?.('restored history line\n')
+	await mgr1.close()
+	const mgr2 = createRemoteTerminalManager(termCtx, () => {}, () => {}, { stateDir: termDir })
+	t.after(() => mgr2.close())
+	const revivedReply = await mgr2.invoke('readRemoteTerminal', { terminalId: opened.terminal.id, sinceSeq: 42 })
+	assert.equal(revivedReply.fromSeq, 0, 'R12-04: dormant revival read must declare fromSeq: 0 so client avoids re-fetching from 0')
+})
+

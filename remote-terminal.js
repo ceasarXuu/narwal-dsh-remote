@@ -539,6 +539,7 @@ class HeadlessTerminal {
 			ok: true,
 			value: {
 				terminal: terminalInfo,
+				fromSeq: cursor,
 				seq: this.seq,
 				latestSeq: this.seq,
 				hasMore: true,
@@ -565,6 +566,7 @@ class HeadlessTerminal {
 		if (!hasMore && chunks.length === 0) lastSeq = this.seq
 		return {
 			terminal: terminalInfo,
+			fromSeq: cursor,
 			seq: hasMore ? lastSeq : this.seq,
 			latestSeq: this.seq,
 			hasMore,
