@@ -26,16 +26,9 @@ function isApprovedRelayOrigin(relay, origin) {
 	if (origin === configured || origin === DEFAULT_RELAY_URL) return true
 	let parsed
 	try { parsed = new URL(origin) } catch { return false }
-	if (parsed.protocol === 'https:') {
-		const host = parsed.hostname.toLowerCase()
-		if (host === 'astropath.work' || host === 'xuyutech.com') return true
-		if (APPROVED_RELAY_SUFFIXES.some(suffix => host.endsWith(suffix))) return true
-	}
-	const allowLoopback = relay?.http?.originOptions?.allowLoopbackPlaintext !== false
-	if (allowLoopback && parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
-		return true
-	}
-	return false
+	const host = parsed.hostname.toLowerCase()
+	if (parsed.protocol === 'https:' && (host === 'astropath.work' || host === 'xuyutech.com' || APPROVED_RELAY_SUFFIXES.some(s => host.endsWith(s)))) return true
+	return relay?.http?.originOptions?.allowLoopbackPlaintext !== false && parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(host)
 }
 
 function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, desktopToken, mobileToken, entitlement, now }) {
@@ -64,14 +57,9 @@ function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, 
 
 function canSwitchTargetOrigin(state, pairId, origin) {
 	if (!state?.targetOrigin || state.targetOrigin === origin) return true
-	const hasActiveDevice = Object.entries(state.devices ?? {}).some(
-		([id, dev]) => dev && dev.authorityState !== 'revoked' && !(id === pairId && (!dev.selectedRoute || dev.selectedRoute === 'none')),
-	)
-	if (hasActiveDevice) return false
-	const hasActiveOriginRoute = Object.values(state.accessRoutes ?? {}).some(
-		route => route && route.origin === state.targetOrigin && route.remoteState !== 'revoked',
-	)
-	return !hasActiveOriginRoute
+	if (Object.entries(state.devices ?? {}).some(([id, dev]) => dev && dev.authorityState !== 'revoked'
+		&& !(id === pairId && (!dev.selectedRoute || dev.selectedRoute === 'none')))) return false
+	return !Object.values(state.accessRoutes ?? {}).some(r => r && r.origin === state.targetOrigin && r.remoteState !== 'revoked')
 }
 
 /** 锁内把新路由归属到设备；不依赖旧邀请账户或旧邀请额度，同时保留既有策略并锁内复查 origin/配对。 */
@@ -129,7 +117,7 @@ async function persistRoute(relay, pairId, material) {
 			revision: 1,
 		}
 		const effectiveAllow = adoptMigratedDefault ? defaultAllow : device.allowRelay === true
-		const preserveExplicitOptOut = Boolean(currentDevice && !effectiveAllow && currentDevice.allowRelayExplicit !== true)
+		const preserveExplicitOptOut = Boolean(currentDevice && !effectiveAllow && currentDevice.allowRelayExplicit !== true && (defaultAllow || (currentDevice.revision ?? 1) >= 2))
 		devices[pairId] = {
 			...device,
 			...(pairing?.phoneKey && !device.phoneKey ? { phoneKey: pairing.phoneKey } : {}),
@@ -368,14 +356,39 @@ async function tryChargeOutputLeaseOnce(bridge, device, bytes, { assertAccess, a
 	return run
 }
 
+function withOwnerLeaseLock(bridge, billing, pairId, fn) {
+	const locks = bridge._ownerLeaseAcquireLocks ??= new Map()
+	const key = billing?.snapshot?.(pairId)?.userId ?? '__default__'
+	const prev = locks.get(key) ?? Promise.resolve()
+	const run = prev.then(fn, fn)
+	const tail = run.catch(() => {})
+	locks.set(key, tail)
+	tail.finally(() => { if (locks.get(key) === tail) locks.delete(key) })
+	return run
+}
+
 async function chargePooledOutputLease(bridge, device, bytes, opts) {
+	const billing = bridge?.billing, pairId = device.tokenId
 	const limit = Math.max(3, (bridge?._terminalOutputLeases?.size ?? 1) + 2)
-	for (let attempt = 0; ; attempt += 1) {
-		try { return await tryChargeOutputLeaseOnce(bridge, device, bytes, { ...opts, allowReclaimSignal: attempt < limit }) } catch (err) {
-			if (!err?._reclaimPeerLeases) throw err
-			if (!await reclaimOutputLeaseForAccount(bridge, bridge?.billing, device.tokenId, { includeSelf: false })) throw err.originalError
-		}
+	const runOnce = (allowReclaimSignal, insideLock) => tryChargeOutputLeaseOnce(bridge, device, bytes, { ...opts, allowReclaimSignal }).catch(async err => {
+		if (!err?._reclaimPeerLeases) throw err
+		if (!insideLock) return { _retryLocked: err.originalError }
+		if (!await reclaimOutputLeaseForAccount(bridge, billing, pairId, { includeSelf: false })) throw err.originalError
+		return { _retryLocked: err.originalError }
+	})
+	const conn = billing?.connection?.(pairId)
+	const lease = bridge?._terminalOutputLeases?.get(pairId)?.lease
+	const warm = Boolean(lease && lease.routeId === conn?.routeId && lease.connectionGen === conn?.connectionGen && lease.limitBytes - lease.used >= bytes)
+	if (warm) {
+		const first = await runOnce(true, false)
+		if (!first?._retryLocked) return first
 	}
+	return withOwnerLeaseLock(bridge, billing, pairId, async () => {
+		for (let attempt = 0; ; attempt += 1) {
+			const res = await runOnce(attempt < limit, true)
+			if (!res?._retryLocked) return res
+		}
+	})
 }
 
 function sameTerminalFrameMeta(a, b) {
@@ -383,9 +396,8 @@ function sameTerminalFrameMeta(a, b) {
 }
 
 function socketHasBackpressure(socket, nextBytes) {
-	if (!socket || typeof socket.outboundBytes !== 'number' || !Array.isArray(socket.outgoing)) return false
-	return socket.outboundBytes + nextBytes + 512 > RELAY_SOCKET_BACKPRESSURE_BYTES ||
-		socket.outgoing.length >= RELAY_SOCKET_BACKPRESSURE_MSGS
+	return Boolean(socket && typeof socket.outboundBytes === 'number' && Array.isArray(socket.outgoing) &&
+		(socket.outboundBytes + nextBytes + 512 > RELAY_SOCKET_BACKPRESSURE_BYTES || socket.outgoing.length >= RELAY_SOCKET_BACKPRESSURE_MSGS))
 }
 
 function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
@@ -438,12 +450,8 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 	if (state.running) return
 	state.running = true
 	const startConn = bridge.billing?.connection?.(device.tokenId) ?? null
-	const isAlive = () => {
-		if (bridge.stopping || device.disposed || !device.active) return false
-		if (!startConn) return true
-		const cur = bridge.billing?.connection?.(device.tokenId) ?? null
-		return Boolean(cur && cur.routeId === startConn.routeId && cur.connectionGen === startConn.connectionGen)
-	}
+	const isAlive = () => !bridge.stopping && !device.disposed && device.active &&
+		(!startConn || ((c => Boolean(c && c.routeId === startConn.routeId && c.connectionGen === startConn.connectionGen))(bridge.billing?.connection?.(device.tokenId) ?? null)))
 	const usePooledLease = Boolean(bridge?.billing && typeof bridge.billing.reserve === 'function'
 		&& typeof bridge.billing.settle === 'function' && typeof bridge.billing.release === 'function'
 		&& bridge.billing.isLegacy?.(device.tokenId) !== true)
@@ -453,10 +461,7 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 			while (state.items.length > 0 && isAlive()) {
 				const item = state.items[0]
 				while (isAlive() && socketHasBackpressure(device.socket, item.bytes)) {
-					await new Promise(resolve => {
-						const timer = setTimeout(resolve, RELAY_BACKPRESSURE_POLL_MS)
-						timer.unref?.()
-					})
+					await new Promise(resolve => { const t = setTimeout(resolve, RELAY_BACKPRESSURE_POLL_MS); t.unref?.() })
 				}
 				if (!isAlive()) break
 				state.items.shift()

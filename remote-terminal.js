@@ -777,12 +777,15 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				graceMs: 1000,
 				signal: lifetime.signal,
 			})
-			// 若在 spawn 异步等待期间收到 closeRemoteTerminal、请求取消或管理器关闭，立即终止 PTY，绝不登记或落盘。
+			// 若在 spawn 异步等待期间收到 closeRemoteTerminal 显式关闭，立即终止 PTY 并清理；若仅为传输中断/管理器关闭，只终止晚到的 PTY 并保留休眠记录与历史，供下次重连恢复（R13-04）。
 			if (aborted()) {
 				try { await handle.terminate() } catch { /* already exited */ }
-				dormant.delete(id)
-				store.deleteHistory(id)
-				throw terminalError('narwal/remote-terminal-not-found', '该远程终端已关闭。')
+				if (cancelledIds.has(id)) {
+					dormant.delete(id)
+					store.deleteHistory(id)
+					throw terminalError('narwal/remote-terminal-not-found', '该远程终端已关闭。')
+				}
+				throw terminalError('narwal/remote-terminal-cancelled', '终端启动已取消。')
 			}
 			const shellName = basename(shell)
 			const safeStartup = pendingStartupCommand && typeof pendingStartupCommand === 'object'
@@ -857,7 +860,8 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 	}
 
 	async function reviveDormant(id, cols, rows, runResume = true, isCancelled = null) {
-		if (cancelledIds.has(id) || isCancelled?.() === true) throw terminalError('narwal/remote-terminal-not-found', '该远程终端不存在或已关闭。')
+		if (cancelledIds.has(id)) throw terminalError('narwal/remote-terminal-not-found', '该远程终端不存在或已关闭。')
+		if (isCancelled?.() === true) throw terminalError('narwal/remote-terminal-cancelled', '终端启动已取消。')
 		if (sessions.has(id)) return sessions.get(id)
 		if (reviving.has(id)) return reviving.get(id)
 		const saved = dormant.get(id)
@@ -924,7 +928,11 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 					const revived = await reviveDormant(id, args?.cols ?? saved.cols, args?.rows ?? saved.rows, saved.autoResume === true, opts?.isCancelled ?? null)
 					return revived.read(0)
 				}
-				return getSession(id).read(args?.sinceSeq)
+				const session = getSession(id)
+				const expected = args?.expectedCreatedAt
+				const instanceMismatch = expected !== undefined && expected !== null
+					&& String(session.info.createdAt) !== String(expected)
+				return session.read(instanceMismatch ? 0 : args?.sinceSeq)
 			}
 			case 'markRemoteTerminalRead': {
 				const id = typeof args?.terminalId === 'string' ? args.terminalId.trim() : ''

@@ -152,7 +152,7 @@ export function isStuckCommercialDevice(state, device) {
 /** 仅识别 0.6.5 未显式配置、无旧邀请账本/回执的默认关闭策略。 */
 export function isLegacyDefaultOffPolicy(state) {
 	const p = state?.policy
-	if (!p || p.explicit === true || p.enabled !== false || p.defaultAllowRelay !== false) return false
+	if (!p || p.explicit === true || p.defaultAllowRelay !== false) return false
 	if ((state.receipts?.length ?? 0) > 0) return false
 	return Object.values(state.accountsByOrigin ?? {}).every(account => !account?.accountToken)
 }

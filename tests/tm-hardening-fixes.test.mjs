@@ -2734,3 +2734,237 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 	assert.equal(revivedReply.fromSeq, 0, 'R12-04: dormant revival read must declare fromSeq: 0 so client avoids re-fetching from 0')
 })
 
+test('R13-01/R13-02/R13-04: 0.6.5 migrated desktop enables new paying phones, second-device recovery avoids double read, and cancelled revival preserves history', async t => {
+	const { selectDialTarget } = await import('../relay-dialer.js')
+	const { createRelayBilling } = await import('../relay-billing-sync.js')
+	const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+	const origin = 'https://astropath.work'
+
+	// 1. R13-01 (a): 0.6.5 legacy-Relay migrated desktop ({ enabled: true, defaultAllowRelay: false }, no explicit/accountToken/receipts)
+	const profMig = mkdtempSync(join(tmpdir(), 'narwal-r1301-'))
+	t.after(() => rmSync(profMig, { recursive: true, force: true }))
+	const pOld = '6a'.repeat(16), kOld = '7a'.repeat(32)
+	const pNew = '6b'.repeat(16), kNew = '7b'.repeat(32), rNew = '8b'.repeat(16)
+	const dirMig = join(profMig, 'relay-v2')
+	mkdirSync(dirMig, { recursive: true, mode: 0o700 })
+	chmodSync(dirMig, 0o700)
+	writeFileSync(join(dirMig, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [
+			{ id: pOld, phoneKey: kOld, label: 'LegacyPhone', createdAt: 1_700_000_000_000 },
+			{ id: pNew, phoneKey: kNew, label: 'NewPhone', createdAt: 1_700_000_001_000 },
+		],
+	}), { mode: 0o600 })
+	const storeMig = new RelayAccessStore(profMig)
+	await storeMig.update(() => storeMig.load(), () => ({
+		format: 1, migration: null,
+		policy: { enabled: true, defaultAllowRelay: false },
+		targetOrigin: origin,
+		accountsByOrigin: {},
+		accessRoutes: {},
+		devices: {
+			[pOld]: {
+				phoneKey: kOld, allowRelay: true, authorityState: 'granted', revision: 1,
+				selectedRoute: { kind: 'legacy', origin },
+				legacy: { origin, hostToken: 'c'.repeat(64), hostResume: 'd'.repeat(64), expiresAt: Date.now() + 600_000 },
+			},
+		},
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const ctrlMig = new RelayAccessController({
+		store: storeMig, http: {},
+		pairings: () => ({
+			list: () => [{ id: pOld, phoneKey: kOld }, { id: pNew, phoneKey: kNew }],
+			paired: id => (id === pNew ? { id: pNew, phoneKey: kNew } : id === pOld ? { id: pOld, phoneKey: kOld } : null),
+		}),
+		dialer: () => null, defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'd_mig' }, log: { warn() {} } },
+		terminate: () => {}, reconcileDelayMs: 0,
+	})
+	t.after(() => ctrlMig.stop())
+	await ctrlMig.registerLocalDevice({ id: pNew, phoneKey: kNew })
+	assert.equal(storeMig.verify().devices[pNew].allowRelay, false)
+	const migRelay = {
+		controller: ctrlMig, access: storeMig,
+		pairings: { paired: id => (id === pNew ? { id: pNew, phoneKey: kNew } : null) },
+		bridge: { store: { getDesktopId: () => 'd_mig' }, localWeb: { revoke() {} } },
+		http: {
+			billingAttach: async () => ({
+				routeId: rNew, desktopToken: 'a4'.repeat(32), mobileToken: 'b4'.repeat(32),
+				userId: 'u_mig', relayDesktopId: 'd_mig',
+				entitlement: {
+					userId: 'u_mig', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_mig'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+		startDialer: () => {},
+	}
+	const migBilling = createRelayBilling(migRelay)
+	t.after(() => migBilling.close())
+	migRelay.billing = migBilling
+	await prepareBillingRoute(migRelay, pNew, { claimToken: '55'.repeat(32), relayUrl: origin, hostId: 'd_mig' })
+	await new Promise(r => setTimeout(r, 20))
+	const sMig = storeMig.verify()
+	assert.deepEqual([sMig.policy.enabled, sMig.policy.defaultAllowRelay, sMig.devices[pNew].allowRelay, sMig.devices[pNew].authorityState], [true, true, true, 'granted'], 'R13-01a: migrated 0.6.5 policy enables new paying phone')
+	assert.equal(sMig.devices[pNew].allowRelayExplicit, undefined)
+	assert.equal(selectDialTarget(sMig, { id: pNew, phoneKey: kNew }, Date.now(), { canRelay: true })?.kind, 'access')
+
+	// 1b. R13-01 (b): explicit defaultAllowRelay=false is NOT overridden and untouched rev=1 device is NOT stamped allowRelayExplicit
+	const profExp = mkdtempSync(join(tmpdir(), 'narwal-r1301b-'))
+	t.after(() => rmSync(profExp, { recursive: true, force: true }))
+	const pExp = '6c'.repeat(16), kExp = '7c'.repeat(32), rExp = '8c'.repeat(16)
+	const dirExp = join(profExp, 'relay-v2')
+	mkdirSync(dirExp, { recursive: true, mode: 0o700 })
+	chmodSync(dirExp, 0o700)
+	writeFileSync(join(dirExp, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: pExp, phoneKey: kExp, label: 'ExplicitOff', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const storeExp = new RelayAccessStore(profExp)
+	await storeExp.update(() => storeExp.load(), () => ({
+		format: 1, migration: null,
+		policy: { enabled: true, defaultAllowRelay: false, explicit: true },
+		targetOrigin: origin, accountsByOrigin: {}, accessRoutes: {},
+		devices: { [pExp]: { phoneKey: kExp, allowRelay: false, authorityState: 'unconfigured', revision: 1, selectedRoute: 'none' } },
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const expRelay = {
+		access: storeExp,
+		pairings: { paired: id => (id === pExp ? { id: pExp, phoneKey: kExp } : null) },
+		bridge: { store: { getDesktopId: () => 'd_exp' }, localWeb: { revoke() {} } },
+		http: {
+			billingAttach: async () => ({
+				routeId: rExp, desktopToken: 'a5'.repeat(32), mobileToken: 'b5'.repeat(32),
+				userId: 'u_exp', relayDesktopId: 'd_exp',
+				entitlement: {
+					userId: 'u_exp', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_exp'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+	}
+	const expBilling = createRelayBilling(expRelay)
+	t.after(() => expBilling.close())
+	expRelay.billing = expBilling
+	await prepareBillingRoute(expRelay, pExp, { claimToken: '66'.repeat(32), relayUrl: origin, hostId: 'd_exp' })
+	const sExp = storeExp.verify()
+	assert.deepEqual([sExp.policy.defaultAllowRelay, sExp.devices[pExp].allowRelay, sExp.devices[pExp].allowRelayExplicit], [false, false, undefined], 'R13-01b: explicit defaultAllowRelay=false respected without false allowRelayExplicit stamp')
+
+	// 2. R13-02 & R13-04: cancelled dormant revival preserves history; second device with expectedCreatedAt gets fromSeq=0 once
+	const termDir = mkdtempSync(join(tmpdir(), 'narwal-r13-term-'))
+	t.after(() => rmSync(termDir, { recursive: true, force: true }))
+	let emitData = null
+	let spawnCalls = 0
+	let terminatedLate = 0
+	let releaseDelayedSpawn = null
+	const delayedSpawn = new Promise(resolve => { releaseDelayedSpawn = resolve })
+	const makePtyHandle = idx => {
+		let finish
+		let waitPush = null
+		const pendingChunks = []
+		let ended = false
+		const pushChunk = val => {
+			if (val === null) ended = true
+			if (waitPush) { const w = waitPush; waitPush = null; w(val) }
+			else if (val !== null) pendingChunks.push(val)
+		}
+		emitData = pushChunk
+		return {
+			done: new Promise(resolve => { finish = resolve }),
+			output: {
+				[Symbol.asyncIterator]() {
+					return {
+						next() {
+							if (pendingChunks.length > 0) return Promise.resolve({ done: false, value: Buffer.from(pendingChunks.shift(), 'utf8') })
+							if (ended) return Promise.resolve({ done: true, value: undefined })
+							return new Promise(resolve => {
+								waitPush = val => resolve(val === null ? { done: true, value: undefined } : { done: false, value: Buffer.from(val, 'utf8') })
+							})
+						},
+					}
+				},
+			},
+			write: async () => {},
+			resize: async () => {},
+			terminate: async () => {
+				if (idx === 2) terminatedLate += 1
+				pushChunk(null)
+				finish?.({ exitCode: 0 })
+			},
+		}
+	}
+	const fakeSubprocess = {
+		spawnTerminal: async () => {
+			spawnCalls += 1
+			const idx = spawnCalls
+			if (idx === 2) await delayedSpawn
+			return makePtyHandle(idx)
+		},
+	}
+	const termCtx = { get: key => (key === 'subprocess' ? fakeSubprocess : undefined) }
+	const mgr1 = createRemoteTerminalManager(termCtx, () => {}, () => {}, { stateDir: termDir })
+	const opened = await mgr1.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: termDir })
+	const oldCreatedAt = opened.terminal.createdAt
+	emitData?.('saved output before restart\n')
+	await new Promise(r => setTimeout(r, 20))
+	await mgr1.close()
+
+	const mgr2 = createRemoteTerminalManager(termCtx, () => {}, () => {}, { stateDir: termDir })
+	t.after(() => mgr2.close())
+	let cancelledFlag = false
+	const abortedRevive = mgr2.invoke(
+		'readRemoteTerminal',
+		{ terminalId: opened.terminal.id, sinceSeq: 1 },
+		{ isCancelled: () => cancelledFlag },
+	)
+	for (let i = 0; i < 40 && spawnCalls < 2; i += 1) await new Promise(r => setTimeout(r, 10))
+	assert.equal(spawnCalls, 2)
+	cancelledFlag = true
+	releaseDelayedSpawn()
+	await assert.rejects(abortedRevive, err => err?.code === 'narwal/remote-terminal-cancelled', 'R13-04: cancelled revival rejects cleanly')
+	assert.equal(terminatedLate, 1, 'R13-04: late PTY terminated on cancellation')
+	const listAfterAbort = await mgr2.invoke('listRemoteTerminals', {})
+	assert.equal(listAfterAbort.terminals.some(item => item.id === opened.terminal.id && item.state === 'dormant'), true, 'R13-04: dormant entry preserved after interrupted revival')
+
+	// Device B revives normally & generates output past Device A's cursor; Device A sends expectedCreatedAt=oldCreatedAt and gets fromSeq=0 immediately
+	const deviceBRead = await mgr2.invoke('readRemoteTerminal', { terminalId: opened.terminal.id, sinceSeq: 0 })
+	assert.equal(deviceBRead.chunks.some(c => c.data.includes('saved output before restart')), true, 'R13-04: saved history survives cancelled revival')
+	emitData?.('new output after revival line 1\n')
+	emitData?.('new output after revival line 2\n')
+	await new Promise(r => setTimeout(r, 20))
+	const deviceARead = await mgr2.invoke('readRemoteTerminal', {
+		terminalId: opened.terminal.id,
+		sinceSeq: 1,
+		expectedCreatedAt: oldCreatedAt,
+	})
+	assert.equal(deviceARead.fromSeq, 0, 'R13-02: mismatched expectedCreatedAt rewinds to fromSeq=0 on desktop before billing')
+	assert.equal(deviceARead.chunks[0]?.seq, 1)
+	assert.equal(deviceARead.chunks.some(c => c.data.includes('saved output before restart')), true)
+
+	// Explicit closeRemoteTerminal mid-spawn MUST still delete dormant record & history
+	await mgr2.close()
+	spawnCalls = 0
+	let releaseExplicitCloseSpawn = null
+	const explicitCloseGate = new Promise(resolve => { releaseExplicitCloseSpawn = resolve })
+	fakeSubprocess.spawnTerminal = async () => {
+		spawnCalls += 1
+		await explicitCloseGate
+		return makePtyHandle(99)
+	}
+	const mgr3 = createRemoteTerminalManager(termCtx, () => {}, () => {}, { stateDir: termDir })
+	t.after(() => mgr3.close())
+	const revivingBeforeClose = mgr3.invoke('readRemoteTerminal', { terminalId: opened.terminal.id, sinceSeq: 0 })
+	for (let i = 0; i < 40 && spawnCalls < 1; i += 1) await new Promise(r => setTimeout(r, 10))
+	const closingTask = mgr3.invoke('closeRemoteTerminal', { terminalId: opened.terminal.id })
+	releaseExplicitCloseSpawn()
+	await assert.rejects(revivingBeforeClose, err => err?.code === 'narwal/remote-terminal-not-found')
+	await closingTask
+	const listAfterExplicitClose = await mgr3.invoke('listRemoteTerminals', {})
+	assert.equal(listAfterExplicitClose.terminals.some(item => item.id === opened.terminal.id), false, 'R13-04: explicit closeRemoteTerminal deletes dormant record')
+})
+
