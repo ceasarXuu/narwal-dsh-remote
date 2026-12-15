@@ -253,6 +253,15 @@ export function handleDeviceFrame(bridge, device, text) {
 			})
 			return
 		}
+		if (method === 'subscribeRemoteTerminal' || method === 'unsubscribeRemoteTerminal') {
+			const subId = typeof args?.terminalId === 'string' && args.terminalId ? args.terminalId : ''
+			if (subId) {
+				if (method === 'subscribeRemoteTerminal') (device.terminalSubscriptions ??= new Set()).add(subId)
+				else device.terminalSubscriptions?.delete(subId)
+			}
+			sendResult({ id, ok: true, value: { ok: true } })
+			return
+		}
 		if (typeof bridge.ctx?.get?.('subprocess')?.spawnTerminal !== 'function') {
 			sendResult({ id, ok: false, error: dshUpgradeError('remoteTerminal', bridge.dshVersion) })
 			return
@@ -274,6 +283,14 @@ export function handleDeviceFrame(bridge, device, text) {
 			if (!isStillCurrent()) return
 			const value = await bridge.remoteTerminal.invoke(method, args, rpcOpts)
 			if (!isStillCurrent()) return
+			if (method === 'openRemoteTerminal' || method === 'readRemoteTerminal' || method === 'runRemoteTerminalResume') {
+				const subscribedId = value?.terminal?.id ?? args?.terminalId
+				if (typeof subscribedId === 'string' && subscribedId && device.terminalSubscriptions instanceof Set) {
+					device.terminalSubscriptions.add(subscribedId)
+				}
+			} else if (method === 'closeRemoteTerminal' && typeof args?.terminalId === 'string') {
+				for (const d of bridge.devices.values()) d.terminalSubscriptions?.delete(args.terminalId)
+			}
 			if (method === 'readRemoteTerminal' && isRelayTransport(device) && Array.isArray(value?.chunks)) {
 				let downBytes = 0
 				for (const chunk of value.chunks) {

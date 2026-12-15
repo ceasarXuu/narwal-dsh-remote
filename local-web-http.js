@@ -3,6 +3,7 @@
 // 这里只处理“如何取到一个上游响应、按什么字节数分块、是否值得压缩”。grant 归属、
 // 设备校验、空闲超时与 RPC 编解码仍由 `local-web.js` 负责。
 import { request as httpRequest } from 'node:http'
+import { createConnection as netCreateConnection } from 'node:net'
 import { promisify } from 'node:util'
 import { gzip as gzipCallback } from 'node:zlib'
 
@@ -12,6 +13,9 @@ const gzip = promisify(gzipCallback)
 export const LEGACY_CHUNK_BYTES = 32 * 1024
 export const MAX_RESOURCE_BYTES = 8 * 1024 * 1024
 export const MAX_HEADER_BYTES = 8 * 1024
+const STREAM_FLUSH_MS = 50
+const FLUSH_TOKEN = Symbol('stream-flush')
+const RETRY_CONNECT_ERRORS = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL', 'EACCES'])
 const MAX_DESKTOP_COMPRESSIONS = 4
 const GZIP_LEVEL = 3
 const GZIP_MIN_BYTES = 1024
@@ -148,11 +152,58 @@ export function responseMetadata(grant, path, response) {
 	return { status, headers, ...(cookies.length ? { cookies } : {}) }
 }
 
+function loopbackCandidates(grant) {
+	if (grant?.host === '127.0.0.1') return ['127.0.0.1']
+	if (grant?.host === '[::1]') return ['::1']
+	return grant?.resolvedHost === '::1' ? ['::1', '127.0.0.1'] : ['127.0.0.1', '::1']
+}
+
+function loopbackHeaderHost(grant) {
+	if (grant?.host === '[::1]') return '::1'
+	if (grant?.host === 'localhost') return 'localhost'
+	return '127.0.0.1'
+}
+
+/** 先按可用环回地址（IPv4/IPv6）建连后再交给 HTTP/WS 写出请求头与正文，避免写后重试重放（R16-06）。 */
+export function createLoopbackConnection(grant, port, callback) {
+	const candidates = loopbackCandidates(grant)
+	let settled = false
+	const attempt = index => {
+		const host = candidates[index]
+		const socket = netCreateConnection({ host, port })
+		const onConnect = () => {
+			socket.off('error', onError)
+			if (settled) { socket.destroy(); return }
+			settled = true
+			if (grant && typeof grant === 'object') grant.resolvedHost = host
+			callback(null, socket)
+		}
+		const onError = err => {
+			socket.off('connect', onConnect)
+			socket.destroy()
+			if (settled) return
+			if (RETRY_CONNECT_ERRORS.has(err?.code) && index + 1 < candidates.length) {
+				attempt(index + 1)
+				return
+			}
+			settled = true
+			if (grant && typeof grant === 'object' && grant.resolvedHost === host) {
+				grant.resolvedHost = undefined
+			}
+			callback(err)
+		}
+		socket.once('connect', onConnect)
+		socket.once('error', onError)
+	}
+	attempt(0)
+}
+
 export function upstream(grant, record, prepared) {
 	return new Promise((resolve, reject) => {
 		record.request = httpRequest({
-			hostname: '127.0.0.1', port: grant.port, path: prepared.path, method: prepared.method,
+			hostname: loopbackHeaderHost(grant), port: grant.port, path: prepared.path, method: prepared.method,
 			headers: prepared.headers, agent: false,
+			createConnection: (_options, callback) => createLoopbackConnection(grant, grant.port, callback),
 		}, resolve)
 		record.request.on('error', reject)
 		record.request.on('upgrade', (_response, socket) => { socket.destroy(); reject(unavailable()) })
@@ -160,7 +211,14 @@ export function upstream(grant, record, prepared) {
 	})
 }
 
-/** 按线上正文字节分块：首块 6 KiB、后续 15 KiB；旧协议仍是 32 KiB。 */
+function nextFromIterator(record) {
+	if (!record.nextPromise) {
+		record.nextPromise = record.iterator.next()
+	}
+	return record.nextPromise
+}
+
+/** 按线上正文字节分块：首块 6 KiB、后续 15 KiB；流式响应空闲及时冲刷（不返回空非终态块，R16-07）。 */
 export async function readHttpChunk(record) {
 	const limit = record.wire === 1
 		? record.offset === 0 ? HTTP_FIRST_BYTES : HTTP_DATA_BYTES
@@ -171,10 +229,30 @@ export async function readHttpChunk(record) {
 	while (size < limit) {
 		let buffer = record.pending
 		if (!buffer?.length) {
-			const next = await record.iterator.next()
-			if (next.done) { eof = true; break }
-			buffer = next.value
+			if (size === 0) {
+				const next = await nextFromIterator(record)
+				record.nextPromise = null
+				if (next.done) { eof = true; break }
+				buffer = next.value
+			} else {
+				if (record.isEventStream) break
+				const pendingNext = nextFromIterator(record)
+				let timer
+				const winner = await Promise.race([
+					pendingNext,
+					new Promise(resolve => {
+						timer = setTimeout(() => resolve(FLUSH_TOKEN), STREAM_FLUSH_MS)
+						timer.unref?.()
+					}),
+				])
+				clearTimeout(timer)
+				if (winner === FLUSH_TOKEN) break
+				record.nextPromise = null
+				if (winner.done) { eof = true; break }
+				buffer = winner.value
+			}
 		}
+		if (!buffer?.length) continue
 		const count = Math.min(buffer.length, limit - size)
 		chunks.push(buffer.subarray(0, count))
 		record.pending = buffer.subarray(count)

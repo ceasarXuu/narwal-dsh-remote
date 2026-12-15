@@ -70,7 +70,7 @@ async function persistRoute(relay, pairId, material) {
 	const now = Date.now()
 	await relay.access.update(() => relay.access.load(), current => {
 		if (!canSwitchTargetOrigin(current, pairId, material.origin)) {
-			throw billingUnavailable('route-origin-mismatch')
+			throw billingUnavailable('route-origin-mismatch', undefined, { targetOrigin: current.targetOrigin })
 		}
 		const pairing = relay.pairings?.paired?.(pairId)
 		if (relay.pairings && !pairing) throw billingUnavailable('pairing-removed')
@@ -161,7 +161,7 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 		// 必须在任何带 desktopToken 的出网请求前完成 origin 校验，防止配对客户端把现有桌面凭据导向陌生域名；
 		// 仅当桌面已无其它活跃配对/路由时允许切换区域（R7-03）。
 		if (!canSwitchTargetOrigin(state, pairId, origin)) {
-			throw billingUnavailable('route-origin-mismatch')
+			throw billingUnavailable('route-origin-mismatch', undefined, { targetOrigin: state?.targetOrigin })
 		}
 		if (!isApprovedRelayOrigin(relay, origin)) {
 			throw billingUnavailable('route-origin-unapproved')
@@ -169,7 +169,7 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 		// 全新安装从未发布过 access 时 verify() 返回 null：首次 Free 路由仍必须能登记。
 		const { route } = selectedRoute(state ?? emptyAccessState(), pairId)
 		if (route && route.origin !== origin) {
-			throw billingUnavailable('route-origin-mismatch')
+			throw billingUnavailable('route-origin-mismatch', undefined, { targetOrigin: route.origin })
 		}
 		// 只使用同源账户的桌面凭据，绝不把其它 origin 的 desktopToken 发送给本次请求的 origin。
 		const originAccount = state?.accountsByOrigin?.[origin] ?? null

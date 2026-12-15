@@ -88,6 +88,10 @@ class NarwalBridge {
 					: 0
 				for (const device of this.devices.values()) {
 					if (!device.active || !device.transport || !device.peer) continue
+					const subscribed = device.terminalSubscriptions instanceof Set
+						? device.terminalSubscriptions.has(payload.terminalId)
+						: !isRelayTransport(device)
+					if (!subscribed) continue
 					if (isRelayTransport(device)) {
 						deliverTerminalOutputOverRelay(this, device, payload, dataBytes)
 					} else {
@@ -422,7 +426,7 @@ class NarwalBridge {
 		if (transport && !peer && !this.hostIncompatible) return ws.terminate()
 		const device = {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
-			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(), connectedAt: Date.now(),
+			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(), terminalSubscriptions: new Set(), connectedAt: Date.now(),
 			...this.push?.localDevice(tokenRecord.pushForeground, tokenRecord.pushTaskActions),
 		}
 		this.devices.set(sessionId, device)
@@ -478,6 +482,7 @@ class NarwalBridge {
 					this.disposeStream(device, streamId, task)
 				}
 				device.pendingUnsub.clear()
+				device.terminalSubscriptions?.clear()
 			}
 			this.refreshQuestionWatcher()
 		}

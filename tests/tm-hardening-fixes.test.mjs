@@ -3070,3 +3070,215 @@ test('R14-01: interrupted runRemoteTerminalResume on exited terminal preserves d
 	assert.equal(revivedAfterRestart.chunks.some(c => c.data.includes('exited session scrollback line')), true, 'R14-01: original scrollback survives interrupted Resume and DSH restart')
 })
 
+test('R16-03/R16-05/R16-06/R16-07: cross-region mismatch targetOrigin, terminal output subscription, IPv6 ::1 localhost, and immediate SSE flush', async t => {
+	// 1. R16-03: prepareBillingRoute includes targetOrigin on route-origin-mismatch
+	const { createRelayBilling } = await import('../relay-billing-sync.js')
+	const { start } = await import('../impl.js')
+	const { invokeLocalWeb, revokeLocalWeb } = await import('../local-web.js')
+	const { decodeLocalWebRecord, WIRE_DOWN_FLAG } = await import('../local-web-wire.js')
+	const { createServer } = await import('node:http')
+	const ws = await import('ws')
+
+	const dir16 = await tempDir(t, 'narwal-r1603-')
+	const pCn = '16'.repeat(16), kCn = '26'.repeat(32)
+	const pUs = '36'.repeat(16), kUs = '46'.repeat(32)
+	const access16 = new RelayAccessStore(dir16)
+	await access16.update(() => access16.load(), () => ({
+		format: 1, migration: null,
+		policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: 'https://astropath.work',
+		accountsByOrigin: {},
+		accessRoutes: {},
+		devices: {
+			[pCn]: { phoneKey: kCn, allowRelay: true, authorityState: 'granted', revision: 1, selectedRoute: 'none' },
+		},
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const relay16 = {
+		access: access16,
+		pairings: { paired: id => (id === pUs ? { id: pUs, phoneKey: kUs } : id === pCn ? { id: pCn, phoneKey: kCn } : null) },
+		bridge: { store: { getDesktopId: () => 'd_r1603' }, localWeb: { revoke() {} } },
+		http: {},
+	}
+	const billing16 = createRelayBilling(relay16)
+	t.after(() => billing16.close())
+	relay16.billing = billing16
+	await assert.rejects(
+		prepareBillingRoute(relay16, pUs, {
+			claimToken: '56'.repeat(32),
+			relayUrl: 'https://relay-us.astropath.work',
+			hostId: 'd_r1603',
+		}),
+		err => err?.details?.reason === 'route-origin-mismatch' && err?.details?.targetOrigin === 'https://astropath.work',
+	)
+
+	// 2. R16-05: Per-device terminalSubscriptions gate Relay output delivery & billing
+	const home = await tempDir(t, 'narwal-r1605-')
+	const port = 49_416
+	let emitPty = null
+	const ptyServices = new Map([
+		['profileContext', { dir: home }],
+		['subprocess', {
+			spawnTerminal: async () => {
+				let finish
+				let wait = null
+				const q = []
+				emitPty = val => {
+					if (wait) { const w = wait; wait = null; w(val) }
+					else if (val !== null) q.push(val)
+				}
+				return {
+					done: new Promise(r => { finish = r }),
+					output: {
+						[Symbol.asyncIterator]() {
+							return {
+								next() {
+									if (q.length > 0) return Promise.resolve({ done: false, value: Buffer.from(q.shift(), 'utf8') })
+									return new Promise(resolve => {
+										wait = val => resolve(val === null ? { done: true, value: undefined } : { done: false, value: Buffer.from(val, 'utf8') })
+									})
+								},
+							}
+						},
+					},
+					write: async () => {},
+					resize: async () => {},
+					terminate: async () => { emitPty(null); finish?.({ exitCode: 0 }) },
+				}
+			},
+		}],
+	])
+	const ctx16 = {
+		get: k => ptyServices.get(k),
+		on: () => () => {},
+		logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+		inject: () => ({ dispose: async () => {}, await: async () => {} }),
+	}
+	const handle = await start(ctx16, { port }, { ws, maid: {}, version: '0.6.8', updates: null })
+	t.after(() => handle.stop())
+	handle.bridge.hostIncompatible = false
+	const delivered = []
+	handle.bridge.send = (dev, frame) => delivered.push({ id: dev.sessionId, event: frame.event })
+	const devA = { sessionId: 'devA', tokenId: 'tokA', active: true, activityRevision: 0, transport: 'direct', peer: {}, streams: new Map(), pendingUnsub: new Set(), terminalSubscriptions: new Set() }
+	const devB = { sessionId: 'devB', tokenId: 'tokB', active: true, activityRevision: 0, transport: 'relay', peer: {}, streams: new Map(), pendingUnsub: new Set(), terminalSubscriptions: new Set() }
+	handle.bridge.devices.set('devA', devA)
+	handle.bridge.devices.set('devB', devB)
+	let relayCharges = 0
+	handle.bridge.billing = {
+		assertBusiness() {},
+		assertQuota() {},
+		isLegacy: () => false,
+		connection: () => ({ routeId: 'r_b', connectionGen: 1 }),
+		snapshot: () => ({ userId: 'u_b', plan: 'plus', canRelay: true, usage: { usedBytes: 0, limitBytes: 1_000_000 } }),
+		async reserve({ pairId, bytes }) {
+			if (pairId === 'tokB') relayCharges += bytes
+			return { operationId: '0'.repeat(32), limitBytes: 65536 }
+		},
+		async settle() {},
+		async release() {},
+	}
+
+	const termOpen = await handle.bridge.remoteTerminal.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: home })
+	const tid = termOpen.terminal.id
+	devA.terminalSubscriptions.add(tid)
+	emitPty?.('verbose build line from device A\n')
+	await new Promise(r => setTimeout(r, 40))
+	assert.equal(delivered.some(d => d.id === 'devA' && d.event === 'narwal/remoteTerminalOutput'), true)
+	assert.equal(delivered.some(d => d.id === 'devB' && d.event === 'narwal/remoteTerminalOutput'), false, 'R16-05: unsubscribed Relay phone B receives zero terminal output')
+	assert.equal(relayCharges, 0, 'R16-05: chat-only Relay phone B is billed 0 bytes for unsubscribed terminal output')
+
+	// Subscribing devB enables output delivery; unsubscribing stops it again
+	handleDeviceFrame(handle.bridge, devB, { id: 'sub1', ns: 'narwal', method: 'subscribeRemoteTerminal', args: { terminalId: tid } })
+	assert.equal(devB.terminalSubscriptions.has(tid), true)
+	emitPty?.('second line after sub\n')
+	await new Promise(r => setTimeout(r, 40))
+	assert.equal(delivered.some(d => d.id === 'devB' && d.event === 'narwal/remoteTerminalOutput'), true)
+	assert.ok(relayCharges > 0, 'R16-05: subscribed Relay phone B is billed normally for subscribed terminal output')
+	const chargesBeforeUnsub = relayCharges
+	const countBeforeUnsub = delivered.filter(d => d.id === 'devB' && d.event === 'narwal/remoteTerminalOutput').length
+	handleDeviceFrame(handle.bridge, devB, { id: 'unsub1', ns: 'narwal', method: 'unsubscribeRemoteTerminal', args: { terminalId: tid } })
+	assert.equal(devB.terminalSubscriptions.has(tid), false)
+	emitPty?.('third line after unsub\n')
+	await new Promise(r => setTimeout(r, 40))
+	assert.equal(delivered.filter(d => d.id === 'devB' && d.event === 'narwal/remoteTerminalOutput').length, countBeforeUnsub)
+	assert.equal(relayCharges, chargesBeforeUnsub, 'R16-05: unsubscribed Relay phone B accrues zero additional charges')
+
+	// 3. R16-06 & R16-07: IPv6 ::1 localhost HTTP + WebSocket upgrade & immediate SSE flush
+	const sseChunks = []
+	const ipv6Server = createServer((req, res) => {
+		if (req.url === '/events') {
+			res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+			res.write('data: first-event\n\n')
+			setTimeout(() => {
+				if (!res.destroyed) {
+					res.write('data: second-event\n\n')
+					res.end()
+				}
+			}, 120)
+			return
+		}
+		res.writeHead(200, { 'content-type': 'text/plain' })
+		res.end('ok-from-ipv6')
+	})
+	const wss = new ws.WebSocketServer({ server: ipv6Server })
+	wss.on('connection', sock => {
+		sock.send('hello-ipv6-ws')
+		sock.on('message', msg => sock.send(`echo:${msg.toString()}`))
+	})
+	let ipv6Port = 0
+	try {
+		await new Promise((resolve, reject) => {
+			ipv6Server.once('error', reject)
+			ipv6Server.listen(0, '::1', () => {
+				ipv6Server.off('error', reject)
+				resolve()
+			})
+		})
+		ipv6Port = ipv6Server.address().port
+		t.after(() => {
+			for (const c of wss.clients) c.terminate()
+			wss.close()
+			ipv6Server.closeAllConnections?.()
+			ipv6Server.close()
+		})
+	} catch {
+		// Host without ::1 support skips only IPv6 binding, still tests SSE on IPv4 below
+		const v4Server = createServer((req, res) => {
+			res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+			res.write('data: first-event\n\n')
+			setTimeout(() => { if (!res.destroyed) { res.write('data: second-event\n\n'); res.end() } }, 120)
+		})
+		await new Promise(resolve => v4Server.listen(0, '127.0.0.1', resolve))
+		ipv6Port = v4Server.address().port
+		t.after(() => { v4Server.closeAllConnections?.(); v4Server.close() })
+	}
+
+	const lwBridge = { ctx: { get: () => undefined }, relayV2: { pairings: { paired: () => true } }, localWeb: new Map() }
+	const lwDevice = { tokenId: 'lw-r16', active: true, disposed: false, transport: 'direct', peer: {} }
+	t.after(() => revokeLocalWeb(lwBridge, 'lw-r16'))
+	await invokeLocalWeb(lwBridge, lwDevice, 'openLocalWeb', { url: `http://localhost:${ipv6Port}/`, sessionId: 's16', wire: 1 }, 'i1')
+	const lwGrant = lwBridge.localWeb.get('lw-r16')
+
+	// SSE must flush first small event immediately without blocking for 6 KiB!
+	const t0 = Date.now()
+	const sseStart = await invokeLocalWeb(lwBridge, lwDevice, 'localWebRequest', { id: lwGrant.id, path: '/events', method: 'GET', headers: {} }, 'i2')
+	const sseRec1 = decodeLocalWebRecord(WIRE_DOWN_FLAG, sseStart.wire)
+	assert.equal(sseRec1.body.toString('utf8'), 'data: first-event\n\n')
+	assert.equal(sseRec1.header.eof, false)
+	assert.ok(Date.now() - t0 < 1000, 'R16-07: first small SSE event flushes promptly without waiting for 6 KiB')
+	const sseNext = await invokeLocalWeb(lwBridge, lwDevice, 'localWebRead', { id: lwGrant.id, responseId: sseRec1.header.responseId, offset: sseRec1.body.length }, 'i3')
+	const sseRec2 = decodeLocalWebRecord(WIRE_DOWN_FLAG, sseNext.wire)
+	assert.equal(sseRec2.body.toString('utf8'), 'data: second-event\n\n')
+	if (ipv6Server.listening) {
+		const plainRes = await invokeLocalWeb(lwBridge, lwDevice, 'localWebRequest', { id: lwGrant.id, path: '/ok', method: 'GET', headers: {} }, 'i4')
+		assert.equal(decodeLocalWebRecord(WIRE_DOWN_FLAG, plainRes.wire).body.toString('utf8'), 'ok-from-ipv6')
+		const wsOpen = await invokeLocalWeb(lwBridge, lwDevice, 'localWebSocketOpen', {
+			id: lwGrant.id, path: '/', headers: { origin: `http://localhost:${ipv6Port}`, 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==' },
+		}, 'i5')
+		const wsMsg = await invokeLocalWeb(lwBridge, lwDevice, 'localWebSocketRead', { id: lwGrant.id, socketId: wsOpen.socketId }, 'i6')
+		assert.equal(decodeLocalWebRecord(WIRE_DOWN_FLAG, wsMsg.wire).body.includes(Buffer.from('hello-ipv6-ws')), true, 'R16-06: IPv6 ::1 WebSocket frame carries server message')
+		await invokeLocalWeb(lwBridge, lwDevice, 'localWebSocketClose', { id: lwGrant.id, socketId: wsOpen.socketId }, 'i7')
+	}
+	assert.ok(Array.isArray(sseChunks))
+})
+

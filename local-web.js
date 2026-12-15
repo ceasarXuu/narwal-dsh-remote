@@ -21,7 +21,7 @@ const MAX_DESKTOP_SOCKETS = 12
 const MAX_PATH_LENGTH = 4096
 const WEBSOCKET_RESPONSE_HEADERS = ['sec-websocket-accept', 'sec-websocket-protocol', 'sec-websocket-extensions']
 const CONTROL = /[\u0000-\u001f\u007f]/u
-const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost)(?::(\d{1,5}))?(?=[/?#]|$)/i
+const LOOPBACK = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?(?=[/?#]|$)/i
 
 const WEBSOCKET_METHODS = new Set(['localWebSocketOpen', 'localWebSocketRead', 'localWebSocketWrite', 'localWebSocketClose'])
 export const LOCAL_WEB_METHODS = new Set(['openLocalWeb', 'localWebRequest', 'localWebRead', 'localWebClose', ...WEBSOCKET_METHODS])
@@ -66,7 +66,7 @@ function parseService(url) {
 	const port = parsePort(Number(match[2] ?? 80))
 	const host = match[1].toLowerCase()
 	const { pathname, search, hash } = new URL(url)
-	return { port, origin: new URL(`http://${host}:${port}`).origin, path: `${safePath(pathname + search)}${hash}` }
+	return { host, port, origin: new URL(`http://${host}:${port}`).origin, path: `${safePath(pathname + search)}${hash}` }
 }
 
 function grantStore(bridge) {
@@ -79,6 +79,8 @@ function finish(grant, record) {
 	/* gzip 缓冲槽位只在这里释放：EOF、撤销/断线、空闲超时与出错都会走到 finish。 */
 	record.release?.()
 	record.release = undefined
+	record.nextPromise?.catch?.(() => {})
+	record.nextPromise = null
 	record.request?.destroy()
 }
 
@@ -284,6 +286,8 @@ async function start(bridge, grant, device, args, rid) {
 			/* 缓冲槽位随记录生命周期释放，不能在这里提前归还。 */
 			record.release = compressed.release
 		}
+		const contentType = String(metadata.headers?.['content-type'] ?? '').toLowerCase()
+		record.isEventStream = contentType.startsWith('text/event-stream') || contentType.startsWith('application/x-ndjson')
 		record.iterator = iterator
 		const chunk = await readChunk(grant, record)
 		await billChunk(bridge, device, record, chunk)
@@ -316,7 +320,7 @@ async function openSocket(bridge, grant, device, args, rid) {
 	const socket = new LocalWebSocket(device, wire ? HTTP_DATA_BYTES : LEGACY_CHUNK_BYTES, wire)
 	grant.sockets.set(socket.id, socket)
 	try {
-		const response = await socket.open(grant.port, path, headers, 8 * 1024)
+		const response = await socket.open(grant.port, path, headers, 8 * 1024, grant)
 		if (!grant.sockets.has(socket.id)) throw notShared()
 		if (response.statusCode !== 101 || response.headers.upgrade?.toLowerCase() !== 'websocket' ||
 			typeof response.headers['sec-websocket-accept'] !== 'string') throw httpUnavailable()
@@ -377,6 +381,8 @@ async function openLocalWeb(bridge, device, args, grant) {
 	bindGrantRoute(bridge, grant, device)
 	closeExchanges(grant)
 	grant.origin = target.origin
+	grant.host = target.host
+	grant.resolvedHost = undefined
 	grant.id = randomUUID()
 	const wire = args.wire === 1
 	grant.wire = wire ? 1 : 0

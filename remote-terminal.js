@@ -154,6 +154,8 @@ export const REMOTE_TERMINAL_METHODS = new Set([
 	'setRemoteTerminalAutoResume',
 	'runRemoteTerminalResume',
 	'renameRemoteTerminal',
+	'subscribeRemoteTerminal',
+	'unsubscribeRemoteTerminal',
 ])
 
 function terminalError(code, message) {
