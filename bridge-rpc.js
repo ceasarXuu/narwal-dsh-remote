@@ -158,6 +158,29 @@ export function handleDeviceFrame(bridge, device, text) {
 			.then(reply, () => reply(false))
 		return
 	}
+	if (((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
+		|| (ns === 'narwal.billing' && method === 'prepareRoute')) && request?.stream !== true) {
+		const sendDirect = frame => {
+			if (!bridge.stopping && !device.disposed) bridge.send(device, frame, { unary: true })
+		}
+		if (bridge.hostIncompatible === true) {
+			sendDirect({ id, ok: false, error: dshUpgradeError('core', bridge.dshVersion) })
+			return
+		}
+		// 一次性 Claim 只接受已认证的 LAN/Tailscale 直连（即使该桌面当前未被手机选中）；Relay 转发不能替手机登记路由。
+		if (!device.transport || device.transport === 'relay') {
+			sendDirect({ id, ok: false, error: { code: 'narwal/billing-update-required', message: '请在桌面直连通道完成 Relay 开通。' } })
+			return
+		}
+		void prepareBillingRoute(bridge.relayV2, device.tokenId, args).then(value => {
+			sendDirect({ id, ok: true, value })
+		}).catch(error => {
+			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/')
+			sendDirect({ id, ok: false, error: { code: known ? error.code : 'narwal/billing-unavailable',
+				message: error?.message ?? 'Relay 路由准备失败。', details: error?.details ?? {} } })
+		})
+		return
+	}
 	if (!device.active) {
 		bridge.send(device, { id, ok: false, error: { code: 'narwal/device-inactive', message: 'Desktop is not selected' } }, { unary: request?.stream !== true })
 		return
@@ -180,22 +203,6 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	if (bridge.hostIncompatible === true) {
 		sendResult({ id, ok: false, error: dshUpgradeError('core', bridge.dshVersion) })
-		return
-	}
-	if ((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
-		|| (ns === 'narwal.billing' && method === 'prepareRoute')) {
-		// 一次性 Claim 只接受已认证的 LAN/Tailscale 直连；Relay 上的转发不能替手机登记路由。
-		if (!device.transport || device.transport === 'relay') {
-			sendResult({ id, ok: false, error: { code: 'narwal/billing-update-required', message: '请在桌面直连通道完成 Relay 开通。' } })
-			return
-		}
-		void prepareBillingRoute(bridge.relayV2, device.tokenId, args).then(value => {
-			sendResult({ id, ok: true, value })
-		}).catch(error => {
-			const known = typeof error?.code === 'string' && error.code.startsWith('narwal/')
-			sendResult({ id, ok: false, error: { code: known ? error.code : 'narwal/billing-unavailable',
-				message: error?.message ?? 'Relay 路由准备失败。', details: error?.details ?? {} } })
-		})
 		return
 	}
 	if (request?.stream === true) {

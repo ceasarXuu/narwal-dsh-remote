@@ -1140,3 +1140,75 @@ test('Round 3 plugin fixes: cross-user lower revision, 2nd independent user rout
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+test('Round 4 plugin fix (R4-02): prepareRoute succeeds on non-selected direct socket and still rejects relay', async () => {
+	const { handleDeviceFrame } = await import('../bridge-rpc.js')
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { mkdtempSync, rmSync } = await import('node:fs')
+	const { tmpdir } = await import('node:os')
+	const { join } = await import('node:path')
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-r4-plug-'))
+	try {
+		const pairId = '1'.repeat(32)
+		const routeId = 'a'.repeat(32)
+		const origin = 'https://astropath.work'
+		const now = Date.now()
+		const sent = []
+		const store = new RelayAccessStore(dir)
+		const bridge = {
+			stopping: false,
+			send: (_dev, frame) => { sent.push(frame) },
+			relayV2: {
+				access: store,
+				bridge: { store: { getDesktopId: () => 'desk-1' } },
+				pairings: { paired: id => (id === pairId ? { id, phoneKey: 'f'.repeat(64) } : null) },
+				http: {
+					billingAttach: async () => ({
+						routeId, mobileToken: '7'.repeat(64), desktopToken: 'd'.repeat(64), userId: 'u1', relayDesktopId: 'desk-1',
+						entitlement: {
+							userId: 'u1', plan: 'pro', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+							entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true,
+							canRelayLocalWeb: true, maxPairedHosts: 10, allowedHostIds: ['desk-1'],
+							usage: { usedBytes: 0, limitBytes: 2_000_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+						},
+					}),
+				},
+				billing: { connection: () => ({ routeId, connectionGen: 1 }), beginConnection: () => {}, bind: () => {} },
+			},
+		}
+		const directInactive = {
+			tokenId: pairId,
+			active: false,
+			activityRevision: 7,
+			disposed: false,
+			transport: 'direct',
+			streams: new Map(),
+			pendingUnsub: new Set(),
+		}
+		handleDeviceFrame(bridge, directInactive, {
+			id: 'req-direct',
+			ns: 'narwal.billing',
+			method: 'prepareRoute',
+			args: { claimToken: '2'.repeat(64), relayUrl: origin, hostId: 'desk-1' },
+		})
+		await new Promise(resolve => setTimeout(resolve, 30))
+		assert.equal(sent.length, 1)
+		assert.equal(sent[0].id, 'req-direct')
+		assert.equal(sent[0].ok, true)
+		assert.equal(sent[0].value.routeId, routeId)
+
+		const relayInactive = { ...directInactive, transport: 'relay' }
+		handleDeviceFrame(bridge, relayInactive, {
+			id: 'req-relay',
+			ns: 'narwal.billing',
+			method: 'prepareRoute',
+			args: { claimToken: '2'.repeat(64), relayUrl: origin, hostId: 'desk-1' },
+		})
+		assert.equal(sent.length, 2)
+		assert.equal(sent[1].id, 'req-relay')
+		assert.equal(sent[1].ok, false)
+		assert.equal(sent[1].error.code, 'narwal/billing-update-required')
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})
