@@ -1212,3 +1212,70 @@ test('Round 4 plugin fix (R4-02): prepareRoute succeeds on non-selected direct s
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+test('Round 5 plugin fix (R5-01): rotating route on cross-account restore bumps revision and returns updated relayAccess', async () => {
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { mkdtempSync, rmSync } = await import('node:fs')
+	const { tmpdir } = await import('node:os')
+	const { join } = await import('node:path')
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-r5-plug-'))
+	try {
+		const store = new RelayAccessStore(dir)
+		const origin = 'https://astropath.work'
+		const pairId = '1'.repeat(32)
+		const routeA = 'a'.repeat(32)
+		const routeB = 'b'.repeat(32)
+		const tokenA = 'e'.repeat(64)
+		const tokenB = '7'.repeat(64)
+		const phoneKey = 'f'.repeat(64)
+		const now = Date.now()
+		await store.update(() => store.load(), () => ({
+			format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true }, targetOrigin: origin,
+			accountsByOrigin: {
+				[origin]: {
+					ownerId: 'user-a', relayDesktopId: 'desk-1', accountToken: 'c'.repeat(64), desktopToken: 'd'.repeat(64),
+					accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+				},
+			},
+			accessRoutes: {
+				[routeA]: {
+					routeId: routeA, origin, ownerId: 'user-a', relayDesktopId: 'desk-1', routeEpoch: 1,
+					expiresAt: now + 86_400_000, remoteState: 'active', phoneToken: tokenA, pairId,
+				},
+			},
+			devices: {
+				[pairId]: {
+					phoneKey, allowRelay: true, authorityState: 'granted', revision: 2,
+					selectedRoute: { kind: 'access', origin, routeId: routeA },
+				},
+			},
+			pendingOps: [], receipts: [],
+		}))
+		const res = await prepareBillingRoute({
+			access: store,
+			pairings: { paired: id => (id === pairId ? { id, phoneKey } : null) },
+			http: {
+				billingAttach: async () => ({
+					routeId: routeB, mobileToken: tokenB, userId: 'user-b', relayDesktopId: 'desk-1',
+					entitlement: {
+						userId: 'user-b', plan: 'pro', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+						entitlementEndsAt: now + 86_400_000, willRenew: true, nextPlan: null, canRelay: true,
+						canRelayLocalWeb: true, maxPairedHosts: 10, allowedHostIds: ['desk-1'],
+						usage: { usedBytes: 0, limitBytes: 2_000_000_000, windowId: '2026-12', resetsAt: now + 86_400_000, threshold: 0 },
+					},
+				}),
+			},
+			billing: { connection: () => ({ routeId: routeB, connectionGen: 1 }), beginConnection: () => {}, bind: () => {} },
+			bridge: { store: { getDesktopId: () => 'desk-1' } },
+		}, pairId, { claimToken: '2'.repeat(64), relayUrl: origin, hostId: 'desk-1' })
+		assert.equal(res.routeId, routeB)
+		assert.ok(res.relayAccess?.authority, 'prepareBillingRoute must return fresh relayAccess')
+		assert.equal(res.relayAccess.authority.state, 'granted')
+		assert.ok(res.relayAccess.authority.revision > 2, 'revision must bump on selectedRoute switch')
+		assert.equal(res.relayAccess.authority.dial.routeId, routeB)
+		assert.equal(res.relayAccess.authority.dial.phoneToken, tokenB)
+	} finally {
+		rmSync(dir, { recursive: true, force: true })
+	}
+})

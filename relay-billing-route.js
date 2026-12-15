@@ -6,7 +6,7 @@
 // `{ routeId, mobileToken, relayUrl, entitlement }` 原路返回。
 import { configuredRelayUrl, DEFAULT_RELAY_URL, strictRelayOrigin } from './relay-origin.js'
 import { emptyAccessState } from './relay-access-schema.js'
-import { selectedRoute } from './relay-access-session.js'
+import { relayAccessActivation, selectedRoute } from './relay-access-session.js'
 import { translateBillingError } from './relay-billing-http.js'
 import {
 	billingUnavailable, billingUpdateRequired, businessQuotaExhausted, readEntitlement,
@@ -112,6 +112,9 @@ async function persistRoute(relay, pairId, material) {
 		}
 		devices[pairId] = {
 			...device,
+			authorityState: material.entitlement.canRelay === true
+				? 'granted'
+				: (device.authorityState === 'revoked' ? 'revoked' : 'paused'),
 			selectedRoute: { kind: 'access', origin: material.origin, routeId: material.routeId },
 		}
 		return {
@@ -182,7 +185,7 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 		throw billingUpdateRequired('entitlement-missing')
 	}
 	const ownerId = typeof attached?.userId === 'string' && attached.userId ? attached.userId : entitlement.userId
-	await persistRoute(relay, pairId, {
+	const updatedState = await persistRoute(relay, pairId, {
 		origin, routeId, ownerId, desktopToken, mobileToken, entitlement,
 		expectedRevision: state?.devices?.[pairId]?.revision ?? null,
 		expectedAccountEpoch: originAccount?.accountEpoch ?? null,
@@ -197,7 +200,9 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 	relay.billing.bind(pairId, entitlement, { routeId, connectionGen: generation })
 	// Free 首次落盘的路由先保持 paused；购买解锁后由权益刷新重新拉起这条拨号链。
 	try { relay.startDialer?.(relay.pairings?.paired?.(pairId)) } catch { /* dialing is best-effort */ }
-	return { routeId, mobileToken, relayUrl: origin, entitlement }
+	const relayAccess = relay.authorization?.(pairId, expectedPhoneKey)
+		?? relayAccessActivation(updatedState, pairId, { now: Date.now(), phoneKey: expectedPhoneKey })
+	return { routeId, mobileToken, relayUrl: origin, entitlement, ...(relayAccess ? { relayAccess } : {}) }
 }
 
 const MAX_RELAY_TERMINAL_COALESCE_BYTES = 32 * 1024
