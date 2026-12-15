@@ -7,7 +7,7 @@ import {
 import { routeForDevice } from './relay-access-operations.js'
 import {
 	applyPolicyEnabledState, isBillingPausedBlocked, isEffectiveRelayRoute, reachabilitySnapshot,
-	seedMissingDevicesState, selectedRoute,
+	repairStuckCommercialAccessState, seedMissingDevicesState, selectedRoute,
 } from './relay-access-session.js'
 import { buildStatus, knownOperationIds, quotaFromStatus } from './relay-access-status.js'
 import { RelayAccessTransactions, findReusableRouteStatePending } from './relay-access-transactions.js'
@@ -51,9 +51,12 @@ export class RelayAccessController {
 			if (!this.#converged()) return this.status()
 			const pairedRecords = (this.pairings()?.list?.() ?? []).filter(record => record.phoneKey)
 			const missingDevices = pairedRecords.filter(record => !this.#state().devices[record.id])
-			if (missingDevices.length > 0) {
+			if (missingDevices.length > 0 || repairStuckCommercialAccessState(this.#state())) {
 				try {
-					await this.store.update(() => this.store.load(), current => ({ state: seedMissingDevicesState(current, missingDevices) }))
+					await this.store.update(() => this.store.load(), current => {
+						const seeded = missingDevices.length > 0 ? seedMissingDevicesState(current, missingDevices) : current
+						return { state: repairStuckCommercialAccessState(seeded) ?? seeded }
+					})
 				} catch (error) {
 					if (error?.code === 'ACCESS_READONLY') throw error
 					this.#log('relay auto-enable failed: %s', error?.message)

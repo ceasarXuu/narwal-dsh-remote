@@ -2304,3 +2304,202 @@ test('R10-C-01/R10-02: realistic 0.6.5 default-off migration recovery & shared-a
 	assert.equal(sharedUsed, 2049)
 })
 
+test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves pre-upgrade explicit opt-out, and reclaims partial quota grant', async t => {
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { RelayAccessController } = await import('../relay-access-controller.js')
+	const { selectDialTarget } = await import('../relay-dialer.js')
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { RelayBilling } = await import('../relay-billing.js')
+	const { RelayAccessHttp } = await import('../relay-access-http.js')
+	const { chargeTerminalRelayStrict, deliverTerminalOutputOverRelay, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	const { createServer } = await import('node:http')
+	const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const { tmpdir } = await import('node:os')
+
+	// 1. R11-01: stuck 0.6.6 commercial route (mobile cache skips prepareBillingRoute) recovers on desktop boot()
+	const profileStuck = mkdtempSync(join(tmpdir(), 'narwal-r1101-'))
+	t.after(() => rmSync(profileStuck, { recursive: true, force: true }))
+	const origin = 'https://astropath.work'
+	const pStuck = 'd1'.repeat(16), kStuck = 'e1'.repeat(32), rStuck = 'f1'.repeat(16)
+	const dirStuck = join(profileStuck, 'relay-v2')
+	mkdirSync(dirStuck, { recursive: true, mode: 0o700 })
+	chmodSync(dirStuck, 0o700)
+	writeFileSync(join(dirStuck, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: pStuck, phoneKey: kStuck, label: 'iPhone-066', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const storeStuck = new RelayAccessStore(profileStuck)
+	await storeStuck.update(() => storeStuck.load(), () => ({
+		format: 1, migration: null, policy: { enabled: false, defaultAllowRelay: false },
+		targetOrigin: origin,
+		accountsByOrigin: {
+			[origin]: { ownerId: 'user_11', relayDesktopId: 'desk_11', desktopToken: 'a9'.repeat(32), accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified' },
+		},
+		accessRoutes: {
+			[rStuck]: { routeId: rStuck, origin, ownerId: 'user_11', relayDesktopId: 'desk_11', routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'active', phoneToken: 'b9'.repeat(32), pairId: pStuck },
+		},
+		devices: {
+			[pStuck]: { phoneKey: kStuck, allowRelay: false, authorityState: 'granted', revision: 2, selectedRoute: { kind: 'access', origin, routeId: rStuck } },
+		},
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const startedDialer = []
+	const ctrlStuck = new RelayAccessController({
+		store: storeStuck, http: {},
+		pairings: () => ({ list: () => [{ id: pStuck, phoneKey: kStuck }], paired: () => ({ id: pStuck, phoneKey: kStuck }) }),
+		dialer: () => ({ start: rec => startedDialer.push(rec.id), stop() {} }),
+		defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'desk_11' }, log: { warn() {} } },
+		terminate: () => {}, reconcileDelayMs: 0,
+	})
+	t.after(() => ctrlStuck.stop())
+	await ctrlStuck.boot()
+	const afterBoot = storeStuck.verify()
+	assert.deepEqual([afterBoot.policy.enabled, afterBoot.policy.defaultAllowRelay, afterBoot.devices[pStuck].allowRelay], [true, true, true], 'R11-01: boot recovers stuck cached 0.6.6 route without prepareBillingRoute')
+	assert.equal(selectDialTarget(afterBoot, { id: pStuck, phoneKey: kStuck }, Date.now(), { canRelay: true })?.kind, 'access')
+	assert.deepEqual(startedDialer, [pStuck])
+
+	// 2. R11-C-01: pre-upgrade explicit opt-out (revision >= 2, no allowRelayExplicit) must stay disabled on 0.6.5 -> 0.6.7 upgrade
+	const profileOpt = mkdtempSync(join(tmpdir(), 'narwal-r11c01-'))
+	t.after(() => rmSync(profileOpt, { recursive: true, force: true }))
+	const pHistOpt = 'd2'.repeat(16), kHistOpt = 'e2'.repeat(32)
+	const dirOpt = join(profileOpt, 'relay-v2')
+	mkdirSync(dirOpt, { recursive: true, mode: 0o700 })
+	chmodSync(dirOpt, 0o700)
+	writeFileSync(join(dirOpt, 'pairings.json'), JSON.stringify({
+		format: 3, identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [{ id: pHistOpt, phoneKey: kHistOpt, label: 'PreUpgradeOptOut', createdAt: 1_700_000_000_000 }],
+	}), { mode: 0o600 })
+	const storeOpt = new RelayAccessStore(profileOpt)
+	await storeOpt.update(() => storeOpt.load(), () => ({
+		format: 1, migration: null, policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: origin, accountsByOrigin: {}, accessRoutes: {},
+		devices: { [pHistOpt]: { phoneKey: kHistOpt, allowRelay: false, authorityState: 'paused', revision: 2, selectedRoute: 'none' } },
+		pendingOps: [], receipts: [], revocations: [],
+	}))
+	const ctrlOpt = new RelayAccessController({
+		store: storeOpt, http: {},
+		pairings: () => ({ list: () => [{ id: pHistOpt, phoneKey: kHistOpt }], paired: () => ({ id: pHistOpt, phoneKey: kHistOpt }) }),
+		dialer: () => null, defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'desk_opt' }, log: { warn() {} } },
+		terminate: () => {}, reconcileDelayMs: 0,
+	})
+	t.after(() => ctrlOpt.stop())
+	await prepareBillingRoute({
+		controller: ctrlOpt, access: storeOpt,
+		pairings: { paired: () => ({ id: pHistOpt, phoneKey: kHistOpt }) },
+		bridge: { store: { getDesktopId: () => 'desk_opt' } },
+		billing: new RelayBilling({ http: {}, credentials: () => null }),
+		http: {
+			billingAttach: async () => ({
+				routeId: 'f2'.repeat(16), desktopToken: 'a8'.repeat(32), mobileToken: 'b8'.repeat(32),
+				userId: 'user_opt', relayDesktopId: 'desk_opt',
+				entitlement: {
+					userId: 'user_opt', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_opt'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+		startDialer: () => {},
+	}, pHistOpt, { claimToken: '12'.repeat(32), relayUrl: origin, hostId: 'desk_opt' })
+	assert.equal(storeOpt.verify().devices[pHistOpt].allowRelay, false, 'R11-C-01: pre-upgrade explicit opt-out (revision >= 2) stays disabled')
+	assert.equal(selectDialTarget(storeOpt.verify(), { id: pHistOpt, phoneKey: kHistOpt }, Date.now(), { canRelay: true }), null)
+
+	// 3. R11-02: real partial-grant HTTP behavior matching Rust reserve_tx_ctx when 2 devices hold 256 KiB leases from 600 KiB remaining
+	const p1 = 'c1'.repeat(16), r1 = '91'.repeat(16)
+	const p2 = 'c2'.repeat(16), r2 = '92'.repeat(16)
+	const totalLimit = 1000 * 1024
+	let permUsed = 400 * 1024
+	const serverHeld = new Map()
+	const partialSrv = createServer((req, res) => {
+		const chunks = []
+		req.on('data', c => chunks.push(c))
+		req.on('end', () => {
+			const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+			const heldSum = () => [...serverHeld.values()].reduce((s, r) => s + Math.max(0, r.granted - r.wm), 0)
+			if (req.url === '/v3/billing/usage/reserve') {
+				const avail = Math.max(0, totalLimit - permUsed - heldSum())
+				const granted = Math.min(body.bytes, avail)
+				if (granted === 0) {
+					res.writeHead(409, { 'content-type': 'application/json' })
+					res.end(JSON.stringify({ ok: false, error: 'billing_reservation_busy' }))
+					return
+				}
+				serverHeld.set(body.opId, { granted, wm: 0 })
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({
+					reservationId: body.opId, grantedBytes: granted, usedBytes: permUsed, limitBytes: totalLimit,
+					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				}))
+				return
+			}
+			if (req.url === '/v3/billing/usage/settle') {
+				const rec = serverHeld.get(body.opId)
+				if (rec) {
+					const wm = body.watermark ?? 0
+					permUsed += Math.max(0, wm - rec.wm)
+					rec.wm = wm
+					if (body.final) serverHeld.delete(body.opId)
+				}
+				res.writeHead(200, { 'content-type': 'application/json' })
+				res.end(JSON.stringify({
+					usedBytes: permUsed, limitBytes: totalLimit, windowId: '2026-12',
+					resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				}))
+				return
+			}
+			res.writeHead(404).end()
+		})
+	})
+	await new Promise(resolve => partialSrv.listen(0, '127.0.0.1', resolve))
+	t.after(() => partialSrv.close())
+	const srvOrigin = `http://127.0.0.1:${partialSrv.address().port}`
+	const realBilling = new RelayBilling({
+		http: new RelayAccessHttp({ timeoutMs: 2_000, allowLoopbackPlaintext: true }),
+		credentials: p => ({ origin: srvOrigin, routeId: p === p1 ? r1 : r2, desktopToken: 'e9'.repeat(32) }),
+	})
+	t.after(() => realBilling.close())
+	const makeSnap = () => ({
+		userId: 'user_r1102', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_11'],
+		usage: { windowId: '2026-12', usedBytes: permUsed, limitBytes: totalLimit, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	})
+	for (const [p, r] of [[p1, r1], [p2, r2]]) {
+		realBilling.beginConnection(p, { routeId: r, connectionGen: 1 })
+		realBilling.bind(p, makeSnap(), { routeId: r, connectionGen: 1 })
+	}
+	const delivered11 = []
+	const bridge11 = { billing: realBilling, stopping: false, send: (_d, f) => delivered11.push(f) }
+	t.after(() => flushTerminalRelayMeters(bridge11))
+	const d1 = { tokenId: p1, transport: 'relay', active: true, disposed: false }
+	const d2 = { tokenId: p2, transport: 'relay', active: true, disposed: false }
+
+	// Both devices hold 256 KiB leases -> 512 KiB held -> only 88 KiB left in partial grant
+	await new Promise(resolve => {
+		bridge11.send = (_d, f) => { delivered11.push(f); if (delivered11.length === 1) resolve() }
+		deliverTerminalOutputOverRelay(bridge11, d1, { terminalId: 't-p', seq: 1, data: 'x'.repeat(1024) }, 1024)
+	})
+	await new Promise(resolve => {
+		bridge11.send = (_d, f) => { delivered11.push(f); if (delivered11.length === 2) resolve() }
+		deliverTerminalOutputOverRelay(bridge11, d2, { terminalId: 't-p', seq: 1, data: 'y'.repeat(1024) }, 1024)
+	})
+	assert.equal(bridge11._terminalOutputLeases.size, 2)
+
+	// iPad terminal replay (200 KiB) receives 88 KiB partial grant -> RelayBilling.charge releases & throws BUSINESS_QUOTA_EXHAUSTED
+	// -> chargeTerminalRelayStrict reclaims both 256 KiB leases and succeeds with 200 KiB replay!
+	const replayRes = await chargeTerminalRelayStrict(bridge11, d2, 'down', 200 * 1024)
+	assert.ok(replayRes?.operationId, 'R11-02: partial grant under held account leases must reclaim and retry cleanly')
+	assert.equal(bridge11._terminalOutputLeases.size, 0)
+	assert.equal(permUsed, 400 * 1024 + 2048 + 200 * 1024)
+
+	// Genuine exhaustion (requested 450 KiB > remaining ~398 KiB) must throw business-quota-exhausted
+	await assert.rejects(
+		() => chargeTerminalRelayStrict(bridge11, d2, 'down', 450 * 1024),
+		err => err?.code === 'narwal/business-quota-exhausted',
+	)
+})
+

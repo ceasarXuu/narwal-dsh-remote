@@ -6,10 +6,10 @@
 // `{ routeId, mobileToken, relayUrl, entitlement }` 原路返回。
 import { configuredRelayUrl, DEFAULT_RELAY_URL, strictRelayOrigin } from './relay-origin.js'
 import { emptyAccessState } from './relay-access-schema.js'
-import { relayAccessActivation, selectedRoute } from './relay-access-session.js'
+import { isLegacyDefaultOffPolicy, isStuckCommercialDevice, relayAccessActivation, selectedRoute } from './relay-access-session.js'
 import { translateBillingError } from './relay-billing-http.js'
 import {
-	billingUnavailable, billingUpdateRequired, businessQuotaExhausted, readEntitlement,
+	BILLING_CODES, billingUnavailable, billingUpdateRequired, businessQuotaExhausted, readEntitlement,
 } from './relay-billing-snapshot.js'
 
 // Relay 发放 `UUID.64hex`；旧服务端纯 64hex 仍兼容。
@@ -115,21 +115,12 @@ async function persistRoute(relay, pairId, material) {
 			mobileToken: material.mobileToken ?? record?.phoneToken, now,
 		})
 		const devices = { ...current.devices }
-		const legacyDefaultPolicy = Boolean(
-			current.policy
-			&& current.policy.explicit !== true
-			&& current.policy.enabled === false
-			&& current.policy.defaultAllowRelay === false,
-		)
-		const nextPolicy = !current.policy || legacyDefaultPolicy
-			? { enabled: true, defaultAllowRelay: true }
-			: current.policy
+		const nextPolicy = !current.policy || isLegacyDefaultOffPolicy(current) ? { enabled: true, defaultAllowRelay: true } : current.policy
 		const defaultAllow = nextPolicy.defaultAllowRelay === true
 		const adoptMigratedDefault = Boolean(
-			currentDevice
-			&& currentDevice.allowRelay !== true
-			&& currentDevice.allowRelayExplicit !== true
-			&& defaultAllow,
+			defaultAllow && currentDevice && (isStuckCommercialDevice(current, currentDevice)
+				|| (currentDevice.allowRelay !== true && currentDevice.allowRelayExplicit !== true
+					&& currentDevice.revision === 1 && currentDevice.selectedRoute?.kind !== 'access')),
 		)
 		const device = currentDevice ?? {
 			...(pairing?.phoneKey ? { phoneKey: pairing.phoneKey } : {}),
@@ -284,12 +275,13 @@ export async function flushTerminalOutputLeases(bridge, pairId = null) {
 	}
 }
 
-export async function reclaimOutputLeaseForAccount(bridge, billing, pairId) {
+export async function reclaimOutputLeaseForAccount(bridge, billing, pairId, { includeSelf = true } = {}) {
 	const store = bridge?._terminalOutputLeases
 	if (!store?.size) return false
 	const owner = billing?.snapshot?.(pairId)?.userId ?? null
 	let flushed = false
 	for (const id of [...store.keys()]) {
+		if (!includeSelf && id === pairId) continue
 		const other = billing?.snapshot?.(id)?.userId ?? null
 		if (id === pairId || !owner || !other || other === owner) {
 			await flushTerminalOutputLeases(bridge, id)
@@ -297,6 +289,13 @@ export async function reclaimOutputLeaseForAccount(bridge, billing, pairId) {
 		}
 	}
 	return flushed
+}
+
+export function shouldReclaimAndRetryCharge(err, billing, pairId, bytes) {
+	if (err?.code === BILLING_CODES.UNAVAILABLE && err?.details?.reason === 'reservation-busy') return true
+	if (err?.code !== BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED) return false
+	const usage = billing?.usage?.(pairId)
+	return Boolean(usage && usage.limitBytes !== null && usage.usedBytes + bytes <= usage.limitBytes)
 }
 
 export async function reclaimOutputLeaseIfTight(bridge, billing, pairId, neededBytes) {
@@ -336,7 +335,17 @@ async function chargePooledOutputLease(bridge, device, bytes, { assertAccess }) 
 				? (remaining > bytes + TERMINAL_INPUT_HEADROOM_BYTES ? remaining - TERMINAL_INPUT_HEADROOM_BYTES : bytes)
 				: TERMINAL_OUTPUT_LEASE_BYTES
 			const want = Math.min(Math.max(TERMINAL_OUTPUT_LEASE_BYTES, bytes), Math.max(bytes, budget))
-			const res = await billing.reserve({ pairId, direction: 'down', bytes: want, kind: 'remoteTerminal' })
+			let res = await billing.reserve({ pairId, direction: 'down', bytes: want, kind: 'remoteTerminal' }).catch(async err => {
+				if (err?.code !== BILLING_CODES.UNAVAILABLE || err?.details?.reason !== 'reservation-busy') throw err
+				if (!await reclaimOutputLeaseForAccount(bridge, billing, pairId, { includeSelf: false })) throw err
+				return billing.reserve({ pairId, direction: 'down', bytes: want, kind: 'remoteTerminal' })
+			})
+			if ((!res || res.limitBytes < bytes) && (remaining === null || remaining >= bytes)) {
+				if (res?.operationId) await billing.release({ pairId, operationId: res.operationId }).catch(() => {})
+				res = await reclaimOutputLeaseForAccount(bridge, billing, pairId, { includeSelf: false })
+					? await billing.reserve({ pairId, direction: 'down', bytes: want, kind: 'remoteTerminal' })
+					: null
+			}
 			if (!res || res.limitBytes < bytes) {
 				if (res?.operationId) await billing.release({ pairId, operationId: res.operationId }).catch(() => {})
 				throw businessQuotaExhausted(billing.snapshot?.(pairId))

@@ -4,7 +4,7 @@
 // 在 Noise 激活后拉取快照，并把首份与后续权益事件封装成标准 Noise 业务帧下发。
 // 控制器/传输层不直接持有 HTTP 细节。activated 之后的任何账单事件都必须带业务帧标志。
 import { RelayBilling } from './relay-billing.js'
-import { selectedRoute } from './relay-access-session.js'
+import { repairStuckCommercialAccessState, selectedRoute } from './relay-access-session.js'
 import { revokeLocalWeb } from './local-web.js?websocket-preview'
 
 export const BILLING_NOTIFICATION = 'narwal.billing.entitlement'
@@ -19,26 +19,38 @@ async function syncAccessRouteLifecycle(relay, event) {
 	const nextExpiresAt = snapshot.canRelay === true
 		? (snapshot.entitlementEndsAt ?? Date.now() + 3650 * DAY)
 		: null
+	const repairedPairs = []
 	await relay.access.update(() => relay.access.load(), current => {
 		const route = current?.accessRoutes?.[routeId]
 		if (!route) return current
 		const effectiveExpiresAt = nextExpiresAt !== null ? nextExpiresAt : route.expiresAt
-		if (route.remoteState === nextRemoteState && route.expiresAt === effectiveExpiresAt) return current
+		const routeChanged = route.remoteState !== nextRemoteState || route.expiresAt !== effectiveExpiresAt
 		const devices = current?.devices ? { ...current.devices } : {}
-		for (const [pairId, device] of Object.entries(devices)) {
-			if (device?.selectedRoute?.kind === 'access' && device.selectedRoute.routeId === routeId) {
-				devices[pairId] = { ...device, revision: (Number.isSafeInteger(device.revision) ? device.revision : 0) + 1 }
+		if (routeChanged) {
+			for (const [pairId, device] of Object.entries(devices)) {
+				if (device?.selectedRoute?.kind === 'access' && device.selectedRoute.routeId === routeId) {
+					devices[pairId] = { ...device, revision: (Number.isSafeInteger(device.revision) ? device.revision : 0) + 1 }
+				}
 			}
 		}
-		return {
-			...current,
-			devices,
-			accessRoutes: {
-				...current.accessRoutes,
-				[routeId]: { ...route, remoteState: nextRemoteState, expiresAt: effectiveExpiresAt },
-			},
+		const base = routeChanged ? {
+			...current, devices,
+			accessRoutes: { ...current.accessRoutes, [routeId]: { ...route, remoteState: nextRemoteState, expiresAt: effectiveExpiresAt } },
+		} : current
+		const repaired = snapshot.canRelay === true ? repairStuckCommercialAccessState(base) : null
+		if (!routeChanged && !repaired) return current
+		if (repaired) {
+			for (const [pairId, dev] of Object.entries(repaired.devices)) {
+				if (dev.allowRelay === true && base.devices?.[pairId]?.allowRelay !== true && dev.selectedRoute?.routeId === routeId) {
+					repairedPairs.push(pairId)
+				}
+			}
 		}
+		return repaired ?? base
 	})
+	for (const pairId of repairedPairs) {
+		try { relay.startDialer?.(relay.pairings?.paired?.(pairId)) } catch { /* best-effort */ }
+	}
 }
 
 function credentialsFor(relay, pairId) {

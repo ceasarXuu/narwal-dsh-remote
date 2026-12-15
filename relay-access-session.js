@@ -136,6 +136,40 @@ export function seedMissingDevicesState(current, missingDevices) {
 	return { ...current, devices }
 }
 
+/** 仅识别 0.6.5→0.6.6 迁移后已激活商业路由却误保留 allowRelay=false 的设备（绝不误伤历史显式关闭）。 */
+export function isStuckCommercialDevice(state, device) {
+	if (!device || device.allowRelay === true || device.allowRelayExplicit === true) return false
+	if (device.authorityState !== 'granted' || device.selectedRoute?.kind !== 'access') return false
+	const route = state?.accessRoutes?.[device.selectedRoute.routeId]
+	if (!route || route.remoteState !== 'active') return false
+	const account = state?.accountsByOrigin?.[route.origin]
+	return Boolean(account && !account.accountToken)
+}
+
+/** 仅识别 0.6.5 未显式配置、无旧邀请账本/回执的默认关闭策略。 */
+export function isLegacyDefaultOffPolicy(state) {
+	const p = state?.policy
+	if (!p || p.explicit === true || p.enabled !== false || p.defaultAllowRelay !== false) return false
+	if ((state.receipts?.length ?? 0) > 0) return false
+	return Object.values(state.accountsByOrigin ?? {}).every(account => !account?.accountToken)
+}
+
+/** 启动/对账时修复已缓存商业路由的卡死状态（R11-01），不覆盖任何显式关闭或历史 opt-out。 */
+export function repairStuckCommercialAccessState(current) {
+	if (!current?.devices) return null
+	const devices = { ...current.devices }
+	let hasStuck = false
+	for (const [pairId, device] of Object.entries(devices)) {
+		if (isStuckCommercialDevice(current, device)) {
+			hasStuck = true
+			devices[pairId] = { ...device, allowRelay: true }
+		}
+	}
+	if (!hasStuck) return null
+	const nextPolicy = isLegacyDefaultOffPolicy(current) ? { enabled: true, defaultAllowRelay: true } : current.policy
+	return { ...current, policy: nextPolicy, devices }
+}
+
 /** 总开关切换：仅在有效授权投影发生变化时推进设备 revision。 */
 export function applyPolicyEnabledState(current, enabled, now) {
 	const value = enabled === true
