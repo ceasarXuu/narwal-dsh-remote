@@ -535,7 +535,7 @@ class HeadlessTerminal {
 
 	read(sinceSeq = 0, uptoSeq = null) {
 		const cursor = typeof sinceSeq === 'number' && Number.isInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0
-		const maxSeq = typeof uptoSeq === 'number' && Number.isInteger(uptoSeq) && uptoSeq > 0 ? uptoSeq : null
+		const maxSeq = typeof uptoSeq === 'number' && Number.isInteger(uptoSeq) && uptoSeq >= 0 ? uptoSeq : null
 		const terminalInfo = this.info
 		const envelopeBytes = Buffer.byteLength(JSON.stringify({
 			id: 'x'.repeat(256),
@@ -1113,5 +1113,15 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 		return sessions.get(id.trim())?.seq ?? 0
 	}
 
-	return { invoke, close, getCwd, getPlainOutput, currentSeq }
+	function subscriptionState(id) {
+		if (typeof id !== 'string' || !id.trim()) return { seq: 0, createdAt: null, dormant: false }
+		const key = id.trim()
+		const active = sessions.get(key)
+		if (active) return { seq: active.seq, createdAt: active.info.createdAt ?? null, dormant: false }
+		const saved = dormant.get(key)
+		if (saved) return { seq: 0, createdAt: saved.createdAt ?? null, dormant: true }
+		return { seq: 0, createdAt: null, dormant: false }
+	}
+
+	return { invoke, close, getCwd, getPlainOutput, currentSeq, subscriptionState }
 }

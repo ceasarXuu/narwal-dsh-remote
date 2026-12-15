@@ -261,14 +261,27 @@ export function handleDeviceFrame(bridge, device, text) {
 					? device.terminalSubscriptions
 					: (device.terminalSubscriptions = new Map())
 				if (method === 'subscribeRemoteTerminal') {
-					const cutoffSeq = bridge.remoteTerminal.currentSeq?.(subId) ?? 0
-					subs.set(subId, cutoffSeq)
-					sendResult({ id, ok: true, value: { ok: true, seq: cutoffSeq } })
+					const state = bridge.remoteTerminal.subscriptionState?.(subId) ?? {
+						seq: bridge.remoteTerminal.currentSeq?.(subId) ?? 0,
+						createdAt: null,
+						dormant: false,
+					}
+					subs.set(subId, { minSeq: state.seq, createdAt: state.createdAt ?? null })
+					sendResult({
+						id,
+						ok: true,
+						value: { ok: true, seq: state.seq, createdAt: state.createdAt ?? null, dormant: state.dormant === true },
+					})
 					return
 				}
 				subs.delete(subId)
 				const epochs = (device.terminalUnsubEpochs ??= new Map())
 				epochs.set(subId, (epochs.get(subId) ?? 0) + 1)
+				const queue = device._terminalRelayQueues?.get(subId)
+				if (queue) {
+					queue.items.length = 0
+					device._terminalRelayQueues.delete(subId)
+				}
 			}
 			sendResult({ id, ok: true, value: { ok: true } })
 			return
@@ -276,6 +289,9 @@ export function handleDeviceFrame(bridge, device, text) {
 		if (typeof bridge.ctx?.get?.('subprocess')?.spawnTerminal !== 'function') {
 			sendResult({ id, ok: false, error: dshUpgradeError('remoteTerminal', bridge.dshVersion) })
 			return
+		}
+		if (method === 'openRemoteTerminal' && args?.explicitSub === true) {
+			device.explicitTerminalSubs = true
 		}
 		const BILLABLE_TERMINAL_METHODS = new Set(['openRemoteTerminal', 'runRemoteTerminalResume', 'readRemoteTerminal', 'writeRemoteTerminal'])
 		const rpcOpts = { isCancelled: () => !isStillCurrent(), requireCommercial: true }
@@ -302,21 +318,42 @@ export function handleDeviceFrame(bridge, device, text) {
 					const epochUnchanged = (device.terminalUnsubEpochs?.get(subscribedId) ?? 0) === unsubEpochAtStart
 					if (!device.explicitTerminalSubs && epochUnchanged) {
 						if (device.terminalSubscriptions instanceof Map) {
-							const prevSeq = device.terminalSubscriptions.get(subscribedId)
+							const prev = device.terminalSubscriptions.get(subscribedId)
+							const prevSeq = typeof prev === 'number' ? prev : prev?.minSeq
 							const boundary = typeof value?.latestSeq === 'number' ? value.latestSeq : 0
-							device.terminalSubscriptions.set(subscribedId, prevSeq !== undefined ? Math.max(prevSeq, boundary) : boundary)
+							const createdAt = value?.terminal?.createdAt ?? null
+							device.terminalSubscriptions.set(subscribedId, {
+								minSeq: prevSeq !== undefined ? Math.max(prevSeq, boundary) : boundary,
+								createdAt,
+							})
 						} else if (device.terminalSubscriptions instanceof Set) {
 							device.terminalSubscriptions.add(subscribedId)
 						}
 					} else if (method === 'readRemoteTerminal' && device.terminalSubscriptions instanceof Map
-						&& device.terminalSubscriptions.has(subscribedId)
-						&& device.terminalSubscriptions.get(subscribedId) === 0
-						&& typeof value?.latestSeq === 'number' && value.latestSeq > 0) {
-						device.terminalSubscriptions.set(subscribedId, value.latestSeq)
+						&& device.terminalSubscriptions.has(subscribedId)) {
+						const cur = device.terminalSubscriptions.get(subscribedId)
+						const curMin = typeof cur === 'number' ? cur : cur?.minSeq
+						const curCreatedAt = typeof cur === 'object' && cur !== null ? cur.createdAt : null
+						const nextCreatedAt = value?.terminal?.createdAt ?? null
+						const revivedDifferentInstance = curMin === 0
+							&& (!curCreatedAt || (nextCreatedAt && String(curCreatedAt) !== String(nextCreatedAt)))
+						if (revivedDifferentInstance && typeof value?.latestSeq === 'number') {
+							device.terminalSubscriptions.set(subscribedId, {
+								minSeq: value.latestSeq,
+								createdAt: nextCreatedAt,
+							})
+						}
 					}
 				}
 			} else if (method === 'closeRemoteTerminal' && typeof args?.terminalId === 'string') {
-				for (const d of bridge.devices.values()) d.terminalSubscriptions?.delete(args.terminalId)
+				for (const d of bridge.devices.values()) {
+					d.terminalSubscriptions?.delete(args.terminalId)
+					const queue = d._terminalRelayQueues?.get(args.terminalId)
+					if (queue) {
+						queue.items.length = 0
+						d._terminalRelayQueues.delete(args.terminalId)
+					}
+				}
 			}
 			if (method === 'readRemoteTerminal' && isRelayTransport(device) && Array.isArray(value?.chunks)) {
 				let downBytes = 0

@@ -91,8 +91,14 @@ class NarwalBridge {
 					const subs = device.terminalSubscriptions
 					let subscribed = false
 					if (subs instanceof Map) {
-						const minSeq = subs.get(payload.terminalId)
-						subscribed = minSeq !== undefined && (typeof payload?.seq !== 'number' || payload.seq > minSeq)
+						const entry = subs.get(payload.terminalId)
+						if (typeof entry === 'number') {
+							subscribed = typeof payload?.seq !== 'number' || payload.seq > entry
+						} else if (entry && typeof entry === 'object') {
+							const sameInstance = !entry.createdAt || !payload?.terminal?.createdAt
+								|| String(entry.createdAt) === String(payload.terminal.createdAt)
+							subscribed = sameInstance && (typeof payload?.seq !== 'number' || payload.seq > entry.minSeq)
+						}
 					} else if (subs instanceof Set) {
 						subscribed = subs.has(payload.terminalId)
 					} else {

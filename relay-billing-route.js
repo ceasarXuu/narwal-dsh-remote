@@ -409,14 +409,9 @@ function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
 			(state.items.length >= MAX_RELAY_TERMINAL_QUEUE && last.bytes + chunkBytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES)),
 	)
 	if (canCoalesce) {
-		const seqStart = typeof last.payload.seqStart === 'number'
-			? last.payload.seqStart
+		const seqStart = typeof last.payload.seqStart === 'number' ? last.payload.seqStart
 			: (typeof last.payload.seq === 'number' ? last.payload.seq : undefined)
-		last.payload = {
-			...payload,
-			data: last.payload.data + payload.data,
-			...(seqStart !== undefined ? { seqStart } : {}),
-		}
+		last.payload = { ...payload, data: last.payload.data + payload.data, ...(seqStart !== undefined ? { seqStart } : {}) }
 		last.bytes += chunkBytes
 		return
 	}
@@ -424,16 +419,10 @@ function appendCoalescedTerminalChunk(state, payload, chunkBytes) {
 		const dropped = state.items.shift()
 		if (dropped && sameTerminalFrameMeta(dropped.payload, state.items[0]?.payload) &&
 			state.items[0].bytes + dropped.bytes <= MAX_RELAY_TERMINAL_OVERFLOW_BYTES) {
-			const seqStart = typeof dropped.payload.seqStart === 'number'
-				? dropped.payload.seqStart
-				: (typeof dropped.payload.seq === 'number'
-					? dropped.payload.seq
+			const seqStart = typeof dropped.payload.seqStart === 'number' ? dropped.payload.seqStart
+				: (typeof dropped.payload.seq === 'number' ? dropped.payload.seq
 					: (typeof state.items[0].payload.seq === 'number' ? state.items[0].payload.seq : undefined))
-			state.items[0].payload = {
-				...state.items[0].payload,
-				data: dropped.payload.data + state.items[0].payload.data,
-				...(seqStart !== undefined ? { seqStart } : {}),
-			}
+			state.items[0].payload = { ...state.items[0].payload, data: dropped.payload.data + state.items[0].payload.data, ...(seqStart !== undefined ? { seqStart } : {}) }
 			state.items[0].bytes += dropped.bytes
 		}
 	}
@@ -450,7 +439,10 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 	if (state.running) return
 	state.running = true
 	const startConn = bridge.billing?.connection?.(device.tokenId) ?? null
-	const isAlive = () => !bridge.stopping && !device.disposed && device.active &&
+	const startSubEpoch = device.terminalUnsubEpochs?.get(termId) ?? 0
+	const subAlive = () => (device.terminalUnsubEpochs?.get(termId) ?? 0) === startSubEpoch &&
+		(!(device.terminalSubscriptions instanceof Map || device.terminalSubscriptions instanceof Set) || device.terminalSubscriptions.has(termId))
+	const isAlive = () => !bridge.stopping && !device.disposed && device.active && subAlive() &&
 		(!startConn || ((c => Boolean(c && c.routeId === startConn.routeId && c.connectionGen === startConn.connectionGen))(bridge.billing?.connection?.(device.tokenId) ?? null)))
 	const usePooledLease = Boolean(bridge?.billing && typeof bridge.billing.reserve === 'function'
 		&& typeof bridge.billing.settle === 'function' && typeof bridge.billing.release === 'function'
@@ -490,7 +482,7 @@ export function deliverTerminalOutputWithPump({ bridge, device, payload, bytes, 
 		} finally {
 			state.running = false
 			if (state.items.length > 0 && isAlive()) void pump()
-			else queues.delete(termId)
+			else if (queues.get(termId) === state) queues.delete(termId)
 		}
 	}
 	void pump()
