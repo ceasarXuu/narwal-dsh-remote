@@ -2102,3 +2102,205 @@ test('R9-02/R9-03/R9-C-01/R9-A-P2-01: 0.6.5 Wi-Fi migration enablement, low-quot
 	assert.equal(settledBytes, 2200, 'only actually delivered bytes (1000 + 500 + 700) are settled')
 })
 
+test('R10-C-01/R10-02: realistic 0.6.5 default-off migration recovery & shared-account reservation-busy retry', async t => {
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { RelayAccessController } = await import('../relay-access-controller.js')
+	const { selectDialTarget } = await import('../relay-dialer.js')
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { RelayBilling, billingUnavailable } = await import('../relay-billing.js')
+	const { chargeTerminalRelayStrict, deliverTerminalOutputOverRelay, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const { tmpdir } = await import('node:os')
+
+	// R10-C-01: realistic 0.6.5 access-v1.json with { policy: { enabled: false, defaultAllowRelay: false } }
+	// plus Device A (Wi-Fi-only revision 1), Device B (stuck activated access route with allowRelay:false), Device C (explicit opt-out).
+	const profile = mkdtempSync(join(tmpdir(), 'narwal-r10c01-'))
+	t.after(() => rmSync(profile, { recursive: true, force: true }))
+	const origin = 'https://astropath.work'
+	const pairA = 'a1'.repeat(16), phoneA = 'b1'.repeat(32)
+	const pairB = 'a2'.repeat(16), phoneB = 'b2'.repeat(32), routeB = 'e2'.repeat(16)
+	const pairC = 'a3'.repeat(16), phoneC = 'b3'.repeat(32)
+	const pairingsMap = new Map([
+		[pairA, { id: pairA, phoneKey: phoneA }],
+		[pairB, { id: pairB, phoneKey: phoneB }],
+		[pairC, { id: pairC, phoneKey: phoneC }],
+	])
+	const relayDir = join(profile, 'relay-v2')
+	mkdirSync(relayDir, { recursive: true, mode: 0o700 })
+	chmodSync(relayDir, 0o700)
+	writeFileSync(join(relayDir, 'pairings.json'), JSON.stringify({
+		format: 3,
+		identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [
+			{ id: pairA, phoneKey: phoneA, label: 'Mac-WiFi-065', createdAt: 1_700_000_000_000 },
+			{ id: pairB, phoneKey: phoneB, label: 'Mac-Stuck-066', createdAt: 1_700_000_000_000 },
+			{ id: pairC, phoneKey: phoneC, label: 'Mac-OptOut', createdAt: 1_700_000_000_000 },
+		],
+	}), { mode: 0o600 })
+
+	const access = new RelayAccessStore(profile)
+	await access.update(() => access.load(), () => ({
+		state: {
+			format: 1,
+			migration: null,
+			policy: { enabled: false, defaultAllowRelay: false },
+			targetOrigin: origin,
+			accountsByOrigin: {
+				[origin]: {
+					ownerId: 'user_r10c01', relayDesktopId: 'desk_r10', desktopToken: 'f1'.repeat(32),
+					accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+				},
+			},
+			accessRoutes: {
+				[routeB]: {
+					routeId: routeB, origin, ownerId: 'user_r10c01', relayDesktopId: 'desk_r10',
+					routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'active', phoneToken: 'd2'.repeat(32), pairId: pairB,
+				},
+			},
+			devices: {
+				[pairA]: { phoneKey: phoneA, allowRelay: false, authorityState: 'unconfigured', revision: 1, selectedRoute: 'none' },
+				[pairB]: { phoneKey: phoneB, allowRelay: false, authorityState: 'granted', revision: 2, selectedRoute: { kind: 'access', origin, routeId: routeB } },
+				[pairC]: { phoneKey: phoneC, allowRelay: false, authorityState: 'unconfigured', revision: 1, selectedRoute: 'none' },
+			},
+			pendingOps: [],
+			receipts: [],
+			revocations: [],
+		},
+	}))
+
+	const controller = new RelayAccessController({
+		store: access,
+		http: {},
+		pairings: () => ({ list: () => [...pairingsMap.values()], paired: id => pairingsMap.get(id) ?? null }),
+		dialer: () => null,
+		defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'desk_r10' }, log: { warn() {} } },
+		terminate: () => {},
+		reconcileDelayMs: 0,
+	})
+	t.after(() => controller.stop())
+
+	// Explicit user opt-out on Device C marks allowRelayExplicit: true
+	await controller.setDeviceRelay(pairC, false)
+	assert.equal(access.verify().devices[pairC].allowRelayExplicit, true)
+
+	let idx = 0
+	const nextIds = ['e1'.repeat(16), 'e3'.repeat(16)]
+	const makeEnt = () => ({
+		userId: 'user_r10c01', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 3, allowedHostIds: ['desk_r10'],
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	})
+	const routeDeps = {
+		controller,
+		access,
+		pairings: { paired: id => pairingsMap.get(id) ?? null },
+		bridge: { store: { getDesktopId: () => 'desk_r10' } },
+		billing: new RelayBilling({ http: {}, credentials: () => null }),
+		http: {
+			billingAttach: async ({ routeId }) => ({
+				routeId: routeId ?? nextIds[idx++],
+				desktopToken: 'f1'.repeat(32),
+				mobileToken: 'd9'.repeat(32),
+				userId: 'user_r10c01',
+				relayDesktopId: 'desk_r10',
+				entitlement: makeEnt(),
+			}),
+		},
+		startDialer: () => {},
+	}
+	await prepareBillingRoute(routeDeps, pairA, { claimToken: '11'.repeat(32), relayUrl: origin, hostId: 'desk_r10' })
+	await prepareBillingRoute(routeDeps, pairB, { claimToken: '22'.repeat(32), relayUrl: origin, hostId: 'desk_r10' })
+	await prepareBillingRoute(routeDeps, pairC, { claimToken: '33'.repeat(32), relayUrl: origin, hostId: 'desk_r10' })
+
+	const s1 = access.verify()
+	assert.deepEqual([s1.policy.enabled, s1.policy.defaultAllowRelay], [true, true], 'R10-C-01: un-explicit 0.6.5 false/false policy opens on activation')
+	assert.equal(s1.devices[pairA].allowRelay, true)
+	assert.equal(s1.devices[pairB].allowRelay, true, 'R10-C-01: stuck pre-fix access route recovers without explicit opt-out')
+	assert.equal(s1.devices[pairC].allowRelay, false, 'R10-C-01: explicit opt-out Device C stays disabled')
+	assert.equal(selectDialTarget(s1, pairingsMap.get(pairA), Date.now(), { canRelay: true })?.kind, 'access')
+	assert.equal(selectDialTarget(s1, pairingsMap.get(pairB), Date.now(), { canRelay: true })?.kind, 'access')
+	assert.equal(selectDialTarget(s1, pairingsMap.get(pairC), Date.now(), { canRelay: true }), null)
+
+	// Explicit desktop disable on master switch survives subsequent prepareBillingRoute
+	await controller.setEnabled(false)
+	assert.equal(access.verify().policy.explicit, true)
+	await prepareBillingRoute(routeDeps, pairA, { claimToken: '44'.repeat(32), relayUrl: origin, hostId: 'desk_r10' })
+	assert.equal(access.verify().policy.enabled, false, 'explicit policy.enabled=false must never be overwritten')
+
+	// R10-02: shared monthly quota across 2 active pairings (iPhone + iPad on same Mac) + normalized reservation-busy retry
+	const pIphone = '7a'.repeat(16), rIphone = '8a'.repeat(16)
+	const pIpad = '7b'.repeat(16), rIpad = '8b'.repeat(16)
+	const sharedLimit = 128 * 1024
+	let sharedUsed = 0
+	const activeByOp = new Map()
+	const sharedBilling = {
+		connection: p => ({ routeId: p === pIphone ? rIphone : rIpad, connectionGen: 1 }),
+		isLegacy: () => false,
+		assertBusiness: () => ({ snapshot: { userId: 'shared_u1', canRelay: true } }),
+		assertQuota: (_p, b = 1) => {
+			if (sharedUsed + b > sharedLimit) throw Object.assign(new Error('quota'), { code: 'narwal/business-quota-exhausted' })
+		},
+		snapshot: () => ({ userId: 'shared_u1', canRelay: true }),
+		// Each pair's local usage only reports remaining relative to its own reservations when another device holds credit,
+		// so server reserve/charge aggregates account-wide held bytes and throws normalized billingUnavailable('reservation-busy').
+		usage: p => {
+			let heldSelf = 0
+			for (const r of activeByOp.values()) if (r.pairId === p) heldSelf += Math.max(0, r.limitBytes - r.watermark)
+			return { usedBytes: sharedUsed, effectiveUsedBytes: sharedUsed + heldSelf, limitBytes: sharedLimit }
+		},
+		reserve: async ({ pairId, bytes }) => {
+			let totalHeld = 0
+			for (const r of activeByOp.values()) totalHeld += Math.max(0, r.limitBytes - r.watermark)
+			const avail = Math.max(0, sharedLimit - sharedUsed - totalHeld)
+			const granted = Math.min(bytes, avail)
+			const opId = `${activeByOp.size + 1}`.padStart(32, 'b')
+			activeByOp.set(opId, { pairId, limitBytes: granted, watermark: 0 })
+			return { operationId: opId, limitBytes: granted }
+		},
+		settle: async ({ operationId, bytes, final }) => {
+			const r = activeByOp.get(operationId)
+			if (r) {
+				const delta = Math.max(0, bytes - r.watermark)
+				sharedUsed += delta
+				r.watermark = bytes
+				if (final) activeByOp.delete(operationId)
+			}
+		},
+		release: async ({ operationId }) => { activeByOp.delete(operationId) },
+		charge: async ({ bytes }) => {
+			let totalHeld = 0
+			for (const r of activeByOp.values()) totalHeld += Math.max(0, r.limitBytes - r.watermark)
+			if (sharedUsed + totalHeld + bytes > sharedLimit) {
+				throw billingUnavailable('reservation-busy', null, { retryable: true })
+			}
+			sharedUsed += bytes
+			return { operationId: '9c'.repeat(16) }
+		},
+	}
+	const deliveredShared = []
+	const sharedBridge = { billing: sharedBilling, stopping: false, send: (_d, f) => deliveredShared.push(f) }
+	t.after(() => flushTerminalRelayMeters(sharedBridge))
+	const devIphone = { tokenId: pIphone, transport: 'relay', active: true, disposed: false }
+	const devIpad = { tokenId: pIpad, transport: 'relay', active: true, disposed: false }
+
+	// iPhone reserves 112 KiB, then iPad reserves remaining 16 KiB -> total 128 KiB held across account
+	await new Promise(resolve => {
+		sharedBridge.send = (_d, f) => { deliveredShared.push(f); if (deliveredShared.length === 1) resolve() }
+		deliverTerminalOutputOverRelay(sharedBridge, devIphone, { terminalId: 't-shared', seq: 1, data: 'x'.repeat(1024) }, 1024)
+	})
+	await new Promise(resolve => {
+		sharedBridge.send = (_d, f) => { deliveredShared.push(f); if (deliveredShared.length === 2) resolve() }
+		deliverTerminalOutputOverRelay(sharedBridge, devIpad, { terminalId: 't-shared', seq: 1, data: 'x'.repeat(1024) }, 1024)
+	})
+	assert.equal(sharedBridge._terminalOutputLeases.size, 2)
+
+	// Ctrl+C (1 byte) from iPad hits normalized billingUnavailable('reservation-busy') -> MUST flush shared account output leases & succeed!
+	const ctrlC = await chargeTerminalRelayStrict(sharedBridge, devIpad, 'up', 1)
+	assert.ok(ctrlC?.operationId, 'R10-02: shared-account reservation-busy must flush all account output leases and deliver Ctrl+C')
+	assert.equal(sharedBridge._terminalOutputLeases.size, 0)
+	assert.equal(sharedUsed, 2049)
+})
+

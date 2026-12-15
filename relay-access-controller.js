@@ -130,7 +130,7 @@ export class RelayAccessController {
 	async setDefaultAllowRelay(value) {
 		return this.#run(async () => {
 			await this.store.update(() => this.store.load(), current => ({
-				state: { ...current, policy: { ...current.policy, defaultAllowRelay: value === true } },
+				state: { ...current, policy: { ...current.policy, defaultAllowRelay: value === true, explicit: true } },
 			}))
 			return this.status()
 		})
@@ -146,7 +146,7 @@ export class RelayAccessController {
 			const state = await this.store.update(() => this.store.load(), current => {
 				const device = current.devices[pairId]
 				if (!device) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'device not found')
-				return { state: { ...current, devices: { ...current.devices, [pairId]: { ...device, allowRelay: value } } } }
+				return { state: { ...current, devices: { ...current.devices, [pairId]: { ...device, allowRelay: value, allowRelayExplicit: true } } } }
 			})
 			if (!value) {
 				await this.#pauseRoute(pairId).catch(error => { if (error?.code === 'ACCESS_READONLY') throw error; this.#log('relay pause failed: %s', error?.message) })

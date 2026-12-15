@@ -5,7 +5,7 @@
 // 「如何把一次已确认的传输换算成匿名字节数」，账本与快照校验仍由 `relay-billing.js` 负责。
 import { randomBytes } from 'node:crypto'
 import { BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError } from './relay-billing.js'
-import { deliverTerminalOutputWithPump, flushTerminalOutputLeases, reclaimOutputLeaseIfTight } from './relay-billing-route.js'
+import { deliverTerminalOutputWithPump, flushTerminalOutputLeases, reclaimOutputLeaseForAccount, reclaimOutputLeaseIfTight } from './relay-billing-route.js'
 
 const PROMPT_NAMESPACES = new Set(['session', 'conversation', 'chat', 'assistant', 'agent', 'turn'])
 const PROMPT_METHOD = /^(?:send|submit|prompt|message|turn|create|append|attach|run)/i
@@ -329,8 +329,8 @@ export async function chargeTerminalRelayStrict(bridge, device, direction, bytes
 	const task = Promise.resolve().then(async () => {
 		if (isCancelled?.()) return null
 		try { return await billing.charge({ pairId, direction, bytes, kind }) } catch (err) {
-			if (err?.code !== BILLING_CODES.RESERVATION_BUSY || !bridge?._terminalOutputLeases?.has(pairId)) throw err
-			await flushTerminalOutputLeases(bridge, pairId)
+			if (err?.code !== BILLING_CODES.UNAVAILABLE || err?.details?.reason !== 'reservation-busy') throw err
+			if (!await reclaimOutputLeaseForAccount(bridge, billing, pairId)) throw err
 			return isCancelled?.() ? null : billing.charge({ pairId, direction, bytes, kind })
 		}
 	})

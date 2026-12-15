@@ -121,8 +121,9 @@ const accountRule = v => shape(v, { ownerId: isServerId, relayDesktopId: isServe
 const routeRule = v => shape(v, { routeId: isPairId, origin: isOrigin, ownerId: isServerId, relayDesktopId: isServerId,
 	routeEpoch: isPositive, expiresAt: isPositive, remoteState: isRemoteState, 'phoneToken?': isToken, 'resume?': isToken,
 	'pairId?': isPairId }, 'route')
-const deviceRule = v => shape(v, { 'phoneKey?': isToken, allowRelay: isBool, 'authorityId?': isAuthority, revision: isPositive,
-	'authorityState?': isAuthorityState, 'selectedRoute?': selectedRule, 'routeDecision?': decisionRule, 'legacy?': legacyRule }, 'device')
+const deviceRule = v => shape(v, { 'phoneKey?': isToken, allowRelay: isBool, 'allowRelayExplicit?': isBool,
+	'authorityId?': isAuthority, revision: isPositive, 'authorityState?': isAuthorityState,
+	'selectedRoute?': selectedRule, 'routeDecision?': decisionRule, 'legacy?': legacyRule }, 'device')
 const receiptRule = v => shape(v, { operationId: isPairId, requestHash: isToken, committedAt: isCount,
 	account: nullable(r => shape(r, { origin: isOrigin, ownerId: isServerId, relayDesktopId: isServerId }, 'receipt.account')),
 	route: nullable(r => shape(r, { device: isPairId, origin: isOrigin, routeId: isPairId }, 'receipt.route')),
@@ -157,7 +158,7 @@ const migrationRule = v => shape(v, { sourceFormat: oneOf([2], 'migration.source
 /** 校验整个状态；任何白名单外字段都视为损坏。 */
 export function validateAccessState(state) {
 	shape(state, { format: oneOf([ACCESS_FORMAT], 'access.format'), migration: nullable(migrationRule),
-		policy: r => shape(r, { enabled: isBool, defaultAllowRelay: isBool }, 'policy'),
+		policy: r => shape(r, { enabled: isBool, defaultAllowRelay: isBool, 'explicit?': isBool }, 'policy'),
 		targetOrigin: nullable(isOrigin), accountsByOrigin: isPlain, accessRoutes: isPlain, devices: isPlain,
 		pendingOps: isList, receipts: isList, 'quota?': quotaRule, 'revocations?': isList }, 'access')
 	for (const [key, value] of Object.entries(state.accountsByOrigin)) { isOrigin(key); accountRule(value) }

@@ -139,7 +139,7 @@ export function seedMissingDevicesState(current, missingDevices) {
 /** 总开关切换：仅在有效授权投影发生变化时推进设备 revision。 */
 export function applyPolicyEnabledState(current, enabled, now) {
 	const value = enabled === true
-	const nextPolicy = { ...current.policy, enabled: value }
+	const nextPolicy = { ...current.policy, enabled: value, explicit: true }
 	const devices = { ...current.devices }
 	if (current.policy.enabled !== value) {
 		const afterState = { ...current, policy: nextPolicy }

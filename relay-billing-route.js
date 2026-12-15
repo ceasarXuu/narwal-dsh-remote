@@ -115,12 +115,21 @@ async function persistRoute(relay, pairId, material) {
 			mobileToken: material.mobileToken ?? record?.phoneToken, now,
 		})
 		const devices = { ...current.devices }
-		const defaultAllow = current.policy ? current.policy.defaultAllowRelay === true : true
+		const legacyDefaultPolicy = Boolean(
+			current.policy
+			&& current.policy.explicit !== true
+			&& current.policy.enabled === false
+			&& current.policy.defaultAllowRelay === false,
+		)
+		const nextPolicy = !current.policy || legacyDefaultPolicy
+			? { enabled: true, defaultAllowRelay: true }
+			: current.policy
+		const defaultAllow = nextPolicy.defaultAllowRelay === true
 		const adoptMigratedDefault = Boolean(
 			currentDevice
 			&& currentDevice.allowRelay !== true
-			&& currentDevice.revision === 1
-			&& currentDevice.selectedRoute?.kind !== 'access',
+			&& currentDevice.allowRelayExplicit !== true
+			&& defaultAllow,
 		)
 		const device = currentDevice ?? {
 			...(pairing?.phoneKey ? { phoneKey: pairing.phoneKey } : {}),
@@ -140,7 +149,7 @@ async function persistRoute(relay, pairId, material) {
 		return {
 			state: {
 				...current,
-				policy: current.policy ?? { enabled: true, defaultAllowRelay: true },
+				policy: nextPolicy,
 				targetOrigin: material.origin,
 				accountsByOrigin: { ...current.accountsByOrigin, [material.origin]: built.account },
 				accessRoutes: { ...current.accessRoutes, [material.routeId]: built.route },
@@ -275,12 +284,25 @@ export async function flushTerminalOutputLeases(bridge, pairId = null) {
 	}
 }
 
+export async function reclaimOutputLeaseForAccount(bridge, billing, pairId) {
+	const store = bridge?._terminalOutputLeases
+	if (!store?.size) return false
+	const owner = billing?.snapshot?.(pairId)?.userId ?? null
+	let flushed = false
+	for (const id of [...store.keys()]) {
+		const other = billing?.snapshot?.(id)?.userId ?? null
+		if (id === pairId || !owner || !other || other === owner) {
+			await flushTerminalOutputLeases(bridge, id)
+			flushed = true
+		}
+	}
+	return flushed
+}
+
 export async function reclaimOutputLeaseIfTight(bridge, billing, pairId, neededBytes) {
 	const usage = billing?.usage?.(pairId)
 	if (!usage || usage.limitBytes === null || usage.effectiveUsedBytes + neededBytes <= usage.limitBytes) return false
-	if (!bridge?._terminalOutputLeases?.has(pairId)) return false
-	await flushTerminalOutputLeases(bridge, pairId)
-	return true
+	return reclaimOutputLeaseForAccount(bridge, billing, pairId)
 }
 
 function rearmLeaseTimer(bridge, pairId, lease) {
