@@ -4,10 +4,8 @@
 // Wi-Fi/Tailscale 直连不创建预约、不结算、不拦截，商业流量恒为零。这里只处理
 // 「如何把一次已确认的传输换算成匿名字节数」，账本与快照校验仍由 `relay-billing.js` 负责。
 import { randomBytes } from 'node:crypto'
-import {
-	BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError,
-} from './relay-billing.js'
-import { deliverTerminalOutputWithPump, flushTerminalOutputLeases } from './relay-billing-route.js'
+import { BILLING_CODES, billingUnavailable, businessQuotaExhausted, isBillingError } from './relay-billing.js'
+import { deliverTerminalOutputWithPump, flushTerminalOutputLeases, reclaimOutputLeaseIfTight } from './relay-billing-route.js'
 
 const PROMPT_NAMESPACES = new Set(['session', 'conversation', 'chat', 'assistant', 'agent', 'turn'])
 const PROMPT_METHOD = /^(?:send|submit|prompt|message|turn|create|append|attach|run)/i
@@ -320,6 +318,7 @@ export async function chargeTerminalRelayStrict(bridge, device, direction, bytes
 	const pairId = device.tokenId
 	billing.assertBusiness(pairId)
 	billing.assertQuota(pairId, bytes)
+	await reclaimOutputLeaseIfTight(bridge, billing, pairId, outstandingBytesForPair(bridge, pairId) + bytes)
 	const usage = billing.usage?.(pairId)
 	const outstanding = outstandingBytesForPair(bridge, pairId)
 	if (usage && usage.limitBytes !== null && usage.effectiveUsedBytes + outstanding + bytes > usage.limitBytes) {
@@ -327,9 +326,13 @@ export async function chargeTerminalRelayStrict(bridge, device, direction, bytes
 	}
 	const pool = strictPool(bridge, pairId)
 	pool.bytes += bytes
-	const task = Promise.resolve().then(() => {
+	const task = Promise.resolve().then(async () => {
 		if (isCancelled?.()) return null
-		return billing.charge({ pairId, direction, bytes, kind })
+		try { return await billing.charge({ pairId, direction, bytes, kind }) } catch (err) {
+			if (err?.code !== BILLING_CODES.RESERVATION_BUSY || !bridge?._terminalOutputLeases?.has(pairId)) throw err
+			await flushTerminalOutputLeases(bridge, pairId)
+			return isCancelled?.() ? null : billing.charge({ pairId, direction, bytes, kind })
+		}
 	})
 	pool.tasks.add(task)
 	try {

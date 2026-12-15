@@ -1880,3 +1880,225 @@ test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-
 	assert.equal(settledTotal, 40 * 32 * 1024)
 })
 
+test('R9-02/R9-03/R9-C-01/R9-A-P2-01: 0.6.5 Wi-Fi migration enablement, low-quota input headroom, lease race and failed-settle integrity', async t => {
+	const { preparePairingUpgrade, commitPairingUpgrade } = await import('../relay-pairing-migration.js')
+	const { RelayAccessStore } = await import('../relay-access-store.js')
+	const { RelayAccessController } = await import('../relay-access-controller.js')
+	const { selectDialTarget } = await import('../relay-dialer.js')
+	const { prepareBillingRoute } = await import('../relay-billing-route.js')
+	const { RelayBilling } = await import('../relay-billing.js')
+	const { chargeTerminalRelayStrict, deliverTerminalOutputOverRelay, flushTerminalRelayMeters } = await import('../relay-billing-transfer.js')
+	const { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+	const { join } = await import('node:path')
+	const { tmpdir } = await import('node:os')
+
+	// R9-03: migrated 0.6.5 Wi-Fi-only pairing activates allowRelay on prepareBillingRoute, while explicit opt-out preserves false
+	const profile = mkdtempSync(join(tmpdir(), 'narwal-r903-'))
+	t.after(() => rmSync(profile, { recursive: true, force: true }))
+	const relayDir = join(profile, 'relay-v2')
+	mkdirSync(relayDir, { recursive: true, mode: 0o700 })
+	chmodSync(relayDir, 0o700)
+	const pairMigrated = 'a1'.repeat(16)
+	const phoneMigrated = 'b2'.repeat(32)
+	const pairOptOut = 'c3'.repeat(16)
+	const phoneOptOut = 'd4'.repeat(32)
+	const origin = 'https://astropath.work'
+	writeFileSync(join(relayDir, 'pairings.json'), JSON.stringify({
+		format: 2,
+		identity: { privateKey: '1'.repeat(64), publicKey: '2'.repeat(64) },
+		records: [
+			{ id: pairMigrated, secret: '3'.repeat(64), phoneKey: phoneMigrated, label: 'WiFi-0.6.5', createdAt: 1_700_000_000_000 },
+			{ id: pairOptOut, secret: '4'.repeat(64), phoneKey: phoneOptOut, label: 'OptOut-0.6.5', createdAt: 1_700_000_000_000 },
+		],
+	}), { mode: 0o600 })
+
+	const access = new RelayAccessStore(profile)
+	await preparePairingUpgrade(profile, { accessStore: access })
+	await commitPairingUpgrade(profile, { accessStore: access })
+	assert.equal(access.verify().devices[pairMigrated].allowRelay, false)
+	assert.equal(access.verify().devices[pairMigrated].revision, 1)
+
+	const pairingsMap = new Map([
+		[pairMigrated, { id: pairMigrated, phoneKey: phoneMigrated }],
+		[pairOptOut, { id: pairOptOut, phoneKey: phoneOptOut }],
+	])
+	const controller = new RelayAccessController({
+		store: access,
+		http: {},
+		pairings: () => ({ list: () => [...pairingsMap.values()], paired: id => pairingsMap.get(id) ?? null }),
+		dialer: () => null,
+		defaultOrigin: () => origin,
+		bridge: { store: { getDesktopId: () => 'desk_r903' }, log: { warn() {} } },
+		terminate: () => {},
+		reconcileDelayMs: 0,
+	})
+	t.after(() => controller.stop())
+
+	// Bump opt-out device revision by toggling true -> false (explicit user opt-out)
+	await controller.setDeviceRelay(pairOptOut, true)
+	await controller.setDeviceRelay(pairOptOut, false)
+	assert.equal(access.verify().devices[pairOptOut].allowRelay, false)
+	assert.ok(access.verify().devices[pairOptOut].revision >= 2)
+
+	const makeEntitlement = () => ({
+		userId: 'user_r903', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_r903'],
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	})
+	let nextRouteIdx = 0
+	const routeIds = ['e5'.repeat(16), 'e6'.repeat(16)]
+	const routeDeps = {
+		controller,
+		access,
+		pairings: { paired: id => pairingsMap.get(id) ?? null },
+		bridge: { store: { getDesktopId: () => 'desk_r903' } },
+		billing: new RelayBilling({ http: {}, credentials: () => null }),
+		http: {
+			billingAttach: async ({ routeId }) => ({
+				routeId: routeId ?? routeIds[nextRouteIdx++],
+				desktopToken: 'f6'.repeat(32),
+				mobileToken: '07'.repeat(32),
+				userId: 'user_r903',
+				relayDesktopId: 'desk_r903',
+				entitlement: makeEntitlement(),
+			}),
+		},
+		startDialer: () => {},
+	}
+	await prepareBillingRoute(routeDeps, pairMigrated, { claimToken: '18'.repeat(32), relayUrl: origin, hostId: 'desk_r903' })
+	await prepareBillingRoute(routeDeps, pairOptOut, { claimToken: '29'.repeat(32), relayUrl: origin, hostId: 'desk_r903' })
+	const afterState = access.verify()
+	assert.equal(afterState.devices[pairMigrated].allowRelay, true, 'R9-03: migrated 0.6.5 Wi-Fi pairing enables Relay on activation')
+	assert.equal(selectDialTarget(afterState, pairingsMap.get(pairMigrated), Date.now(), { canRelay: true })?.kind, 'access')
+	assert.equal(afterState.devices[pairOptOut].allowRelay, false, 'R9-03: explicit desktop opt-out must stay disabled')
+	assert.equal(selectDialTarget(afterState, pairingsMap.get(pairOptOut), Date.now(), { canRelay: true }), null)
+
+	// R9-02: remaining quota 128 KiB (< 256 KiB) leaves input headroom & strict charge flushes tight lease
+	const pairQuota = '3a'.repeat(16)
+	const routeQuota = '4b'.repeat(16)
+	let usedBytes = 0
+	let reservedBytes = 0
+	let settledBytes = 0
+	let releaseFirstSettle
+	let firstSettleEntered = false
+	let failNextSettle = false
+	const settledHistory = []
+	const activeRes = new Map()
+	const quotaLimit = 128 * 1024
+	const billingR902 = {
+		connection: () => ({ routeId: routeQuota, connectionGen: 1 }),
+		isLegacy: () => false,
+		assertBusiness: () => ({ snapshot: { canRelay: true } }),
+		assertQuota: (_p, bytes = 1) => {
+			if (usedBytes + bytes > quotaLimit) throw Object.assign(new Error('quota'), { code: 'narwal/business-quota-exhausted' })
+		},
+		snapshot: () => ({ canRelay: true }),
+		usage: () => {
+			let held = 0
+			for (const r of activeRes.values()) held += Math.max(0, r.limitBytes - r.watermark)
+			return { usedBytes, effectiveUsedBytes: usedBytes + held, limitBytes: quotaLimit }
+		},
+		reserve: async ({ bytes }) => {
+			reservedBytes = bytes
+			const opId = `${activeRes.size + 1}`.padStart(32, 'a')
+			activeRes.set(opId, { limitBytes: bytes, watermark: 0 })
+			return { operationId: opId, limitBytes: bytes }
+		},
+		settle: async ({ operationId, bytes, final }) => {
+			settledHistory.push({ operationId, bytes, final })
+			if (!firstSettleEntered && releaseFirstSettle === undefined) {
+				firstSettleEntered = true
+				await new Promise(resolve => { releaseFirstSettle = resolve })
+			}
+			if (failNextSettle) {
+				failNextSettle = false
+				throw new Error('transient settle failure')
+			}
+			const r = activeRes.get(operationId)
+			if (r) {
+				const delta = Math.max(0, bytes - r.watermark)
+				usedBytes += delta
+				settledBytes += delta
+				r.watermark = bytes
+				if (final) activeRes.delete(operationId)
+			}
+		},
+		release: async ({ operationId }) => { activeRes.delete(operationId) },
+		charge: async ({ bytes }) => {
+			let held = 0
+			for (const r of activeRes.values()) held += Math.max(0, r.limitBytes - r.watermark)
+			if (usedBytes + held + bytes > quotaLimit) throw Object.assign(new Error('busy'), { code: 'narwal/billing-reservation-busy' })
+			usedBytes += bytes
+			return { operationId: '5c'.repeat(16) }
+		},
+	}
+	const deliveredR902 = []
+	const bridgeR902 = { billing: billingR902, stopping: false, send: (_d, f) => deliveredR902.push(f) }
+	const devR902 = { tokenId: pairQuota, transport: 'relay', active: true, disposed: false }
+
+	// Step A: output 8 KiB under 128 KiB remaining -> reserve leaves 16 KiB headroom (112 KiB max)
+	firstSettleEntered = true // skip blocking for initial headroom check
+	await new Promise(resolve => {
+		const origSend = bridgeR902.send
+		bridgeR902.send = (d, f) => { origSend(d, f); resolve() }
+		deliverTerminalOutputOverRelay(bridgeR902, devR902, { terminalId: 't-q', seq: 1, data: 'x'.repeat(8192) }, 8192)
+	})
+	assert.equal(reservedBytes, 112 * 1024, 'R9-02: output lease must leave 16 KiB input headroom below 256 KiB remaining quota')
+	await chargeTerminalRelayStrict(bridgeR902, devR902, 'up', 128) // Ctrl+C succeeds immediately
+
+	// Step B: charge larger input (20 KiB > left headroom after holding 112 KiB) -> must flush output lease first and succeed
+	await chargeTerminalRelayStrict(bridgeR902, devR902, 'up', 20 * 1024)
+	assert.equal(bridgeR902._terminalOutputLeases.size, 0, 'R9-02: reclaimOutputLeaseIfTight flushed tight lease for input')
+	assert.equal(usedBytes, 8192 + 128 + 20 * 1024)
+
+	// R9-A-P2-01 + R9-C-01: failed periodic/final settle must NOT double-increment lease.used, and flush race must not delete active entry
+	usedBytes = 0
+	settledBytes = 0
+	activeRes.clear()
+	settledHistory.length = 0
+	const bridgeRace = { billing: billingR902, stopping: false, send: () => {} }
+	firstSettleEntered = true
+	releaseFirstSettle = undefined
+
+	// Open a lease with 1000B output, test failed periodic settle does not advance lease.used,
+	// test successful periodic settle re-arms lease.timer, and test flush + concurrent output race.
+	await new Promise(resolve => {
+		bridgeRace.send = () => resolve()
+		deliverTerminalOutputOverRelay(bridgeRace, devR902, { terminalId: 't-r', seq: 1, data: 'a'.repeat(1000) }, 1000)
+	})
+	const leaseEntry = bridgeRace._terminalOutputLeases.get(pairQuota)
+	leaseEntry.lease.lastSettleAt = Date.now() - 1000 // force periodic settle on next output
+	failNextSettle = true
+	deliverTerminalOutputOverRelay(bridgeRace, devR902, { terminalId: 't-r', seq: 2, data: 'b'.repeat(500) }, 500)
+	await new Promise(r => setTimeout(r, 30))
+	assert.equal(leaseEntry.lease.used, 1000, 'R9-A-P2-01: failed settle must not advance lease.used')
+
+	// Successful periodic settle (>= 500ms) re-arms lease.timer so idle flush still runs later
+	const timerBefore = leaseEntry.lease.timer
+	await new Promise(resolve => {
+		bridgeRace.send = () => resolve()
+		deliverTerminalOutputOverRelay(bridgeRace, devR902, { terminalId: 't-r', seq: 2, data: 'b'.repeat(500) }, 500)
+	})
+	assert.equal(leaseEntry.lease.used, 1500)
+	assert.ok(leaseEntry.lease.timer && leaseEntry.lease.timer !== timerBefore, 'R9-C-01: periodic settle must re-arm idle timer')
+
+	// Now trigger flush (blocks on first settle -> releaseFirstSettle), enqueue concurrent output BEFORE flush finishes
+	firstSettleEntered = false
+	releaseFirstSettle = undefined
+	const flushPromise = flushTerminalRelayMeters(bridgeRace, pairQuota)
+	for (let i = 0; i < 40 && !firstSettleEntered; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.ok(releaseFirstSettle, 'flush blocked inside finalizeOutputLease')
+	const queuedFrames = []
+	bridgeRace.send = (_d, f) => queuedFrames.push(f)
+	deliverTerminalOutputOverRelay(bridgeRace, devR902, { terminalId: 't-r', seq: 3, data: 'c'.repeat(700) }, 700)
+	releaseFirstSettle()
+	await flushPromise
+	for (let i = 0; i < 40 && queuedFrames.length < 1; i += 1) await new Promise(r => setTimeout(r, 5))
+	const survivingEntry = bridgeRace._terminalOutputLeases.get(pairQuota)
+	assert.ok(survivingEntry && survivingEntry.lease && survivingEntry.lease.used === 700, 'R9-C-01: map entry with concurrent queued output must NOT be deleted by flush')
+	await flushTerminalRelayMeters(bridgeRace, pairQuota)
+	assert.equal(bridgeRace._terminalOutputLeases.size, 0, 'R9-C-01: map cleans up once all queued operations finish and lease closes')
+	assert.equal(settledBytes, 2200, 'only actually delivered bytes (1000 + 500 + 700) are settled')
+})
+
