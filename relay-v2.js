@@ -449,8 +449,9 @@ export class RelayV2 {
 		const { record } = enrolled
 		// 交付只在这一步之后：绑定与消费同一事务，access 不可用时仍继续直连配对。
 		const delivered = deliveryMode === 'relay' ? await this.bindAndTakePendingPhone(record) : null
-		// 先落设备策略（新领取用 defaultAllowRelay），再建重连链：帧发不出去也不能停在起点。
-		await this.controller?.registerDevice(record, { deliveryMode }).catch(() => {})
+		// 本地设备策略只同步写盘（ensureRoute: false），绝不阻塞 `paired` 回包等待云端 HTTP 建路；
+		// 弱网（>4s）时先完成 Wi-Fi 直连配对，再在后台异步补齐云端路由与拨号链（R6-04）。
+		await this.controller?.registerDevice(record, { deliveryMode, ensureRoute: false }).catch(() => {})
 		this.startDialer(record)
 		sendControl(this.noise, session, socket, {
 			type: 'paired', desktopId, hostname: hostname(), ...(delivered ? { relay: delivered } : {}),
@@ -458,6 +459,11 @@ export class RelayV2 {
 			// 只有 `paired` 真的交给 socket 之后才关：否则手机只看到断线，拿不到它的凭据。
 			try { socket.close(1000) } catch { socket.terminate() }
 		})
+		if (deliveryMode === 'relay') {
+			void this.controller?.registerDevice(record, { deliveryMode, ensureRoute: true })
+				.then(() => this.startDialer(record))
+				.catch(() => {})
+		}
 	}
 
 	/**

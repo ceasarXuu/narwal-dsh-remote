@@ -98,7 +98,12 @@ export function usageThreshold(usage) {
 /** 换代时快照必须独立：旧代际迟到的结算回包绝不能改写新路由的用量对象。 */
 export function cloneSnapshot(snapshot) {
 	if (!snapshot) return null
-	return { ...snapshot, allowedHostIds: [...snapshot.allowedHostIds], usage: { ...snapshot.usage } }
+	return {
+		...snapshot,
+		allowedHostIds: [...snapshot.allowedHostIds],
+		...(Array.isArray(snapshot.allowedRouteIds) ? { allowedRouteIds: [...snapshot.allowedRouteIds] } : {}),
+		usage: { ...snapshot.usage },
+	}
 }
 
 /** 统一时间：ISO-8601 UTC 字符串（`2026-12-31T23:59:59Z`）、毫秒/秒数字与可空字段。
@@ -149,6 +154,9 @@ export function readEntitlement(payload) {
 	if (!isPositive(raw.maxPairedHosts)) fail('maxPairedHosts')
 	if (!Array.isArray(raw.allowedHostIds) || raw.allowedHostIds.length > HOST_LIMIT ||
 		!raw.allowedHostIds.every(value => isText(value, 128))) fail('allowedHostIds')
+	const allowedRouteIds = Array.isArray(raw.allowedRouteIds)
+		? raw.allowedRouteIds.filter(value => isText(value, 128))
+		: undefined
 	if (typeof raw.willRenew !== 'boolean') fail('willRenew')
 	if (raw.nextPlan !== null && !PLANS.has(raw.nextPlan)) fail('nextPlan')
 	// Free 的到期时间明确为 null；收费档位必须给出可解析时间。
@@ -167,6 +175,7 @@ export function readEntitlement(payload) {
 		canRelayLocalWeb: raw.canRelayLocalWeb,
 		maxPairedHosts: raw.maxPairedHosts,
 		allowedHostIds: Object.freeze([...raw.allowedHostIds]),
+		...(allowedRouteIds !== undefined ? { allowedRouteIds: Object.freeze([...allowedRouteIds]) } : {}),
 		usage,
 	})
 }
@@ -190,6 +199,7 @@ export function billingActivation(snapshot, { available = true } = {}) {
 		canRelayLocalWeb: snapshot.canRelayLocalWeb,
 		maxPairedHosts: snapshot.maxPairedHosts,
 		allowedHostIds: [...snapshot.allowedHostIds],
+		...(Array.isArray(snapshot.allowedRouteIds) ? { allowedRouteIds: [...snapshot.allowedRouteIds] } : {}),
 		usage: { ...snapshot.usage },
 	}
 	// 同时给 `billing.plan` 与 `billing.entitlement.plan` 两种读取方式，移动端可渐进接入。

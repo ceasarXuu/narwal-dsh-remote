@@ -11,6 +11,7 @@ import { PAIR_ID } from './relay-pairing-store.js'
 const TOKEN = /^[0-9a-f]{64}$/
 const ROUTE_ID = /^[0-9a-f]{32}$/
 const HEALTHY_MS = 20_000
+const dialTargetKey = t => t ? (t.kind === 'access' ? `access:${t.origin}:${t.routeId}:${t.token}` : `legacy:${t.origin}:${t.token}`) : null
 
 /** 持久 origin（https/http）→ 拨号 origin（wss/ws）；路径默认旧 v2 host。 */
 export function relaySocketUrl(origin, path = '/v2/ws/host') {
@@ -121,13 +122,15 @@ export class RelayDialer {
 
 	start(record) {
 		if (this.closed || !record?.id) return
+		const target = this.#target(record)
+		const nextKey = dialTargetKey(target)
 		const existing = this.entries.get(record.id)
-		// 终态条目（鉴权失败/已吊销）必须允许重新起链：否则一次 401 会把这台设备
-		// 永久钉在「不再拨号」，即使授权后来被修好。
-		if (existing && !existing.terminal) return
+		// 终态条目或拨号路由/凭据已切换（如跨账号恢复轮换出新 route_B）时必须停止旧链重拨，
+		// 防止桌面端继续停留在旧 route_A 等待队列长达 2 分钟（R6-03）。
+		if (existing && !existing.terminal && nextKey && existing.targetKey === nextKey) return
 		if (existing) this.stop(record.id)
-		if (!this.#target(record)) return
-		const entry = { attempts: 0, socket: null, timer: null, healthy: null, terminal: false }
+		if (!target) return
+		const entry = { attempts: 0, socket: null, timer: null, healthy: null, terminal: false, targetKey: nextKey }
 		this.entries.set(record.id, entry)
 		const retry = ({ quick = false, retryAfterMs = 0 } = {}) => {
 			if (this.closed || entry.terminal || entry.timer) return
@@ -156,6 +159,7 @@ export class RelayDialer {
 				if (this.entries.get(record.id) === entry) this.entries.delete(record.id)
 				return
 			}
+			entry.targetKey = dialTargetKey(target)
 			let socket
 			try {
 				socket = new this.bridge.deps.WS(target.url, {

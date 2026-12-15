@@ -1279,3 +1279,110 @@ test('Round 5 plugin fix (R5-01): rotating route on cross-account restore bumps 
 		rmSync(dir, { recursive: true, force: true })
 	}
 })
+
+test('Round 6 plugin fixes: R6-03 dialer restarts immediately on route rotation & R6-04 enroll replies before slow cloud ensureRoute', async () => {
+	const { RelayDialer } = await import('../relay-dialer.js')
+	const { RelayV2 } = await import('../relay-v2.js')
+	const { EventEmitter } = await import('node:events')
+	const now = Date.now()
+	const pairId = '3'.repeat(32)
+	const origin = 'https://astropath.work'
+	const routeA = 'a'.repeat(32)
+	const routeB = 'b'.repeat(32)
+	const phoneKey = 'f'.repeat(64)
+	let activeRoute = routeA
+	const sockets = []
+	class FakeWs extends EventEmitter {
+		constructor(url, opts) {
+			super()
+			this.url = url
+			this.headers = opts.headers
+			this.terminated = false
+			sockets.push(this)
+		}
+		terminate() { this.terminated = true }
+		close() { this.terminated = true }
+	}
+	const dialer = new RelayDialer({
+		bridge: { deps: { WS: FakeWs } },
+		pairings: { paired: () => ({ id: pairId, phoneKey }) },
+		readAccess: () => ({
+			format: 1, policy: { enabled: true, defaultAllowRelay: true },
+			accountsByOrigin: {
+				[origin]: {
+					ownerId: 'u1', relayDesktopId: 'desk-1', accountToken: 'c'.repeat(64),
+					desktopToken: 'd'.repeat(64), accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+				},
+			},
+			accessRoutes: {
+				[activeRoute]: {
+					routeId: activeRoute, origin, ownerId: 'u1', relayDesktopId: 'desk-1', routeEpoch: 1,
+					expiresAt: now + 86_400_000, remoteState: 'active', phoneToken: 'e'.repeat(64), pairId,
+				},
+			},
+			devices: {
+				[pairId]: {
+					phoneKey, allowRelay: true, authorityState: 'granted', revision: 1,
+					selectedRoute: { kind: 'access', origin, routeId: activeRoute },
+				},
+			},
+		}),
+		canDial: () => true,
+		canRelay: () => true,
+		accept: () => {},
+	})
+	dialer.start({ id: pairId, phoneKey })
+	assert.equal(sockets.length, 1)
+	assert.equal(sockets[0].headers['x-narwal-route-id'], routeA)
+	assert.equal(sockets[0].terminated, false)
+
+	// Same route start() stays a no-op
+	dialer.start({ id: pairId, phoneKey })
+	assert.equal(sockets.length, 1)
+
+	// Rotate route to routeB -> old socket is terminated immediately and routeB is dialed!
+	activeRoute = routeB
+	dialer.start({ id: pairId, phoneKey })
+	assert.equal(sockets[0].terminated, true, 'old routeA waiting socket must be torn down on route rotation')
+	assert.equal(sockets.length, 2)
+	assert.equal(sockets[1].headers['x-narwal-route-id'], routeB)
+	dialer.stopAll()
+
+	// R6-04: enroll() must send paired immediately while slow ensureRoute: true runs in background
+	const registerCalls = []
+	const sentFrames = []
+	let unblockCloud
+	const fakeService = {
+		bridge: { store: { getDesktopId: () => 'desk-1' } },
+		pairings: { claim: (p, pk) => ({ record: { id: pairId, phoneKey: pk, label: 'TestPhone', pending: p } }) },
+		converged: false,
+		bindAndTakePendingPhone: async () => null,
+		noise: { encrypt: (_s, b64) => b64 },
+		dialer: { start: () => {} },
+		startDialer: () => {},
+		controller: {
+			registerDevice: (_rec, opts) => {
+				registerCalls.push(opts)
+				if (opts?.ensureRoute === true) {
+					return new Promise(resolve => { unblockCloud = resolve })
+				}
+				return Promise.resolve()
+			},
+		},
+	}
+	const fakeSocket = {
+		readyState: 1,
+		bufferedAmount: 0,
+		send: (ciphertext, _opts, cb) => {
+			sentFrames.push(JSON.parse(Buffer.from(ciphertext).toString('utf8')))
+			cb?.()
+		},
+		close: () => {},
+		terminate: () => {},
+	}
+	await RelayV2.prototype.enroll.call(fakeService, 'pend-1', phoneKey, {}, fakeSocket, 'relay')
+	assert.equal(sentFrames.some(f => f.type === 'paired'), true, 'paired frame must be sent before cloud ensureRoute resolves')
+	assert.equal(registerCalls[0]?.ensureRoute, false)
+	assert.equal(registerCalls[1]?.ensureRoute, true)
+	unblockCloud?.()
+})
