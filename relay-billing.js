@@ -12,15 +12,17 @@ export * from './relay-billing-snapshot.js'
 const DIRECTIONS = new Set(['up', 'down'])
 const SETTLED_LIMIT = 4_096
 const REFRESH_MS = 60_000
+const PAUSED_REFRESH_MS = 5_000
 const RETRY_MS = 2_000
 
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
 /** 按 pairId 保存当前路由与历史连接代际；以「操作 ID + 累计水位」幂等结算。 */
 export class RelayBilling {
-	constructor({ http, credentials, now = Date.now, onChange, refreshMs = REFRESH_MS } = {}) {
+	constructor({ http, credentials, now = Date.now, onChange, refreshMs = REFRESH_MS, pausedRefreshMs = PAUSED_REFRESH_MS } = {}) {
 		this.http = http; this.credentials = typeof credentials === 'function' ? credentials : () => null
 		this.now = now; this.refreshMs = refreshMs
+		this.pausedRefreshMs = refreshMs > 0 ? Math.min(pausedRefreshMs, refreshMs) : 0
 		this.listeners = new Set(); if (typeof onChange === 'function') this.listeners.add(onChange)
 		this.records = new Map(); this.settled = new Map(); this.refreshTimers = new Map(); this.syncing = new Map()
 	}
@@ -91,7 +93,11 @@ export class RelayBilling {
 		return record.current
 	}
 
-	#arm(pairId, connectionGen, delay = this.refreshMs) {
+	#refreshDelay(pairId) {
+		if (this.refreshMs <= 0) return 0
+		return this.#current(pairId)?.snapshot?.canRelay !== true && this.#credentialSafe(pairId) ? this.pausedRefreshMs : this.refreshMs
+	}
+	#arm(pairId, connectionGen, delay = this.#refreshDelay(pairId)) {
 		this.#disarm(pairId)
 		if (!Number.isSafeInteger(delay) || delay <= 0) return
 		const timer = setTimeout(() => {
@@ -103,8 +109,7 @@ export class RelayBilling {
 				if (latest?.connectionGen === connectionGen) this.#arm(pairId, connectionGen)
 			})
 		}, delay)
-		timer.unref?.()
-		this.refreshTimers.set(pairId, timer)
+		timer.unref?.(); this.refreshTimers.set(pairId, timer)
 	}
 
 	#disarm(pairId) {
@@ -168,9 +173,9 @@ export class RelayBilling {
 		if (routeId) context.routeId = routeId
 		if (!previous || previous.entitlementRevision !== snapshot.entitlementRevision || routeChanged || capabilityChanged) {
 			this.#emit({ type: 'entitlement', pairId, routeId: context.routeId, connectionGen: context.connectionGen,
-				current: context === record.current, snapshot, routeChanged,
-				previousRouteId, previousConnectionGen })
+				current: context === record.current, snapshot, routeChanged, previousRouteId, previousConnectionGen })
 		}
+		if (context === record.current && (!this.refreshTimers.has(pairId) || previous?.canRelay !== snapshot.canRelay)) this.#arm(pairId, context.connectionGen)
 		return snapshot
 	}
 

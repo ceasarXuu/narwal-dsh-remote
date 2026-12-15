@@ -3622,3 +3622,61 @@ test('R18-05/R18-06/R18-07: unsubscribe drops queued Relay backlog, explicitSub 
 	assert.notEqual(newInstanceAt, openRes.value.terminal.createdAt)
 })
 
+test('R20-08: paused Free route fast-polls entitlement refresh until cellular purchase unlocks canRelay, then slows to refreshMs', async () => {
+	const { RelayBilling } = await import('../relay-billing.js')
+	let syncCalls = 0
+	const events = []
+	const routeId = '0123456789abcdef0123456789abcdef'
+	const now = Date.now()
+	const paidSnapshot = {
+		userId: 'user-r2008',
+		plan: 'plus',
+		subscriptionState: 'ACTIVE',
+		entitlementRevision: 2,
+		entitlementEndsAt: now + 86_400_000,
+		willRenew: true,
+		nextPlan: null,
+		canRelay: true,
+		canRelayLocalWeb: false,
+		maxPairedHosts: 3,
+		allowedHostIds: ['desk-1'],
+		usage: { usedBytes: 0, limitBytes: 10_000_000, windowId: 'w1', resetsAt: now + 86_400_000, threshold: 0 },
+	}
+	const freeSnapshot = {
+		userId: 'user-r2008',
+		plan: 'free',
+		subscriptionState: 'NONE',
+		entitlementRevision: 1,
+		entitlementEndsAt: null,
+		willRenew: false,
+		nextPlan: null,
+		canRelay: false,
+		canRelayLocalWeb: false,
+		maxPairedHosts: 1,
+		allowedHostIds: [],
+		usage: { usedBytes: 0, limitBytes: 0, windowId: 'w1', resetsAt: now + 86_400_000, threshold: 0 },
+	}
+	const billing = new RelayBilling({
+		refreshMs: 60_000,
+		pausedRefreshMs: 25,
+		credentials: pairId => pairId === 'p1' ? { origin: 'https://astropath.work', desktopToken: 'd'.repeat(64), routeId } : null,
+		http: {
+			billingEntitlement: async () => {
+				syncCalls += 1
+				return paidSnapshot
+			},
+		},
+		onChange: event => events.push(event),
+	})
+
+	billing.beginConnection('p1', { routeId, connectionGen: 1 })
+	billing.bind('p1', freeSnapshot, { routeId, connectionGen: 1 })
+	await new Promise(r => setTimeout(r, 60))
+	assert.equal(syncCalls, 1, 'paused Free route must fast-poll within pausedRefreshMs')
+	assert.equal(events.some(e => e.type === 'entitlement' && e.snapshot?.canRelay === true), true)
+
+	await new Promise(r => setTimeout(r, 80))
+	assert.equal(syncCalls, 1, 'after canRelay unlocks, polling returns to normal 60s cadence without extra fast polls')
+	billing.close()
+})
+
