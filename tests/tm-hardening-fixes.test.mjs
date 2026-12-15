@@ -21,7 +21,7 @@ import { DeviceNameStore } from '../device-name.js'
 import { compareDshVersion, isHostFloorCompatible, isMethodNotFoundError } from '../dsh-compat.js'
 import { invokeMaidCompanion } from '../maid-companion.js'
 import { RelayAccessController } from '../relay-access-controller.js'
-import { RelayAccessHttp } from '../relay-access-http.js'
+import { RelayAccessHttp, RelayHttpError } from '../relay-access-http.js'
 import { RelayAccessStore } from '../relay-access-store.js'
 import { prepareBillingRoute } from '../relay-billing-route.js'
 import { chargeTerminalRelay, flushTerminalRelayMeters } from '../relay-billing-transfer.js'
@@ -1385,4 +1385,259 @@ test('Round 6 plugin fixes: R6-03 dialer restarts immediately on route rotation 
 	assert.equal(registerCalls[0]?.ensureRoute, false)
 	assert.equal(registerCalls[1]?.ensureRoute, true)
 	unblockCloud?.()
+})
+
+test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-02 serialized prepareRoute, R7-03 region switch, R7-04 ordered terminal writes, R7-05 upload settle coalescing & 429 retry', async t => {
+	const dir = await tempDir(t, 'narwal-r7-fixes-')
+	const store = new RelayAccessStore(dir)
+	const originA = 'https://relay-cn.astropath.work'
+	const originB = 'https://relay-us.astropath.work'
+	const pairA = '1'.repeat(32)
+	const pairB = '2'.repeat(32)
+	const phoneA = 'a'.repeat(64)
+	const phoneB = 'b'.repeat(64)
+	const routeA = '3'.repeat(32)
+	const routeB = '4'.repeat(32)
+	const deskToken = 'd'.repeat(64)
+	const mobToken = 'f'.repeat(64)
+
+	// R7-01 & R7-03: seed pairA on originA, revoke it on a blocked HTTP mock -> targetOrigin resets to null;
+	// meanwhile registerLocalDevice(pairB) resolves immediately without waiting for the blocked queue.
+	await store.update(() => store.load(), () => ({
+		format: 1,
+		migration: null,
+		policy: { enabled: true, defaultAllowRelay: true },
+		targetOrigin: originA,
+		accountsByOrigin: {
+			[originA]: {
+				ownerId: 'owner_a', relayDesktopId: 'desk_1',
+				desktopToken: deskToken, accountEpoch: 1, desktopEpoch: 1, verificationState: 'verified',
+			},
+		},
+		accessRoutes: {
+			[routeA]: {
+				routeId: routeA, origin: originA, ownerId: 'owner_a', relayDesktopId: 'desk_1',
+				routeEpoch: 1, expiresAt: Date.now() + 600_000, remoteState: 'active', phoneToken: mobToken, pairId: pairA,
+			},
+		},
+		devices: {
+			[pairA]: {
+				phoneKey: phoneA, allowRelay: true, authorityId: '5'.repeat(32), revision: 1,
+				authorityState: 'granted', selectedRoute: { kind: 'access', origin: originA, routeId: routeA },
+			},
+		},
+		pendingOps: [],
+		receipts: [],
+		revocations: [],
+	}))
+
+	let releaseRevokeHttp
+	const pairingsMap = new Map([[pairA, { id: pairA, phoneKey: phoneA }], [pairB, { id: pairB, phoneKey: phoneB }]])
+	const controller = new RelayAccessController({
+		store,
+		http: {
+			recoverOperation: async () => {
+				throw new RelayHttpError('not found', { status: 404 })
+			},
+			setRouteState: () => new Promise(resolve => {
+				releaseRevokeHttp = () => resolve({ routeId: routeA, state: 'revoked', routeEpoch: 2 })
+			}),
+		},
+		pairings: () => ({ list: () => [...pairingsMap.values()], paired: id => pairingsMap.get(id) ?? null }),
+		dialer: () => null,
+		defaultOrigin: () => originA,
+		bridge: { store: { getDesktopId: () => 'desk_1' }, log: { warn() {} } },
+		terminate: () => {},
+		reconcileDelayMs: 0,
+	})
+	t.after(() => controller.stop())
+
+	const revokePromise = controller.revokePairing(pairA)
+	// Wait until setRouteState is in-flight inside controller.#run
+	for (let i = 0; i < 40 && !releaseRevokeHttp; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.ok(releaseRevokeHttp, 'revokePairing should hold the cloud queue')
+
+	const regDone = await Promise.race([
+		controller.registerLocalDevice({ id: pairB, phoneKey: phoneB }).then(() => 'registered'),
+		new Promise(r => setTimeout(() => r('timed_out'), 300)),
+	])
+	assert.equal(regDone, 'registered', 'R7-01: registerLocalDevice must not stall behind slow cloud revokePairing')
+
+	releaseRevokeHttp()
+	await revokePromise
+	pairingsMap.delete(pairA)
+	const afterRevoke = store.verify()
+	assert.equal(afterRevoke.devices[pairA], undefined)
+	// Pure check of R7-03: finalizeRevokedPairingState clears targetOrigin when last active device leaves
+	const { finalizeRevokedPairingState } = await import('../relay-access-revocations.js')
+	const finalized = finalizeRevokedPairingState({
+		...afterRevoke,
+		targetOrigin: originA,
+		devices: { [pairA]: { phoneKey: phoneA, allowRelay: true, authorityId: '5'.repeat(32), revision: 1, authorityState: 'revoked', selectedRoute: 'none' } },
+	}, pairA, { targets: [], records: [] }, new Set())
+	assert.equal(finalized.targetOrigin, null, 'R7-03: targetOrigin must reset when last pairing is removed')
+
+	// Now pairB (registered with selectedRoute: 'none' and no active originA pairings left) runs R7-02 + R7-03 on originB
+	const { RelayBilling } = await import('../relay-billing.js')
+	const routeResult = await prepareBillingRoute({
+		controller,
+		access: store,
+		pairings: { paired: id => pairingsMap.get(id) ?? null },
+		bridge: { store: { getDesktopId: () => 'desk_1' } },
+		billing: new RelayBilling({ http: {}, credentials: () => null }),
+		http: {
+			billingAttach: async () => ({
+				routeId: routeB,
+				desktopToken: deskToken,
+				mobileToken: mobToken,
+				userId: 'user_us',
+				relayDesktopId: 'desk_1',
+				entitlement: {
+					userId: 'user_us', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+				},
+			}),
+		},
+		startDialer: () => {},
+	}, pairB, {
+		claimToken: 'a'.repeat(64),
+		relayUrl: originB,
+		hostId: 'desk_1',
+	})
+	assert.equal(routeResult.relayUrl, originB)
+	assert.equal(store.verify().targetOrigin, originB, 'R7-03: new region phone updates targetOrigin after old region emptied')
+
+	// R7-04: back-to-back writeRemoteTerminal writes serialize through Relay billing in strict FIFO order & fail-stop on error
+	const writtenData = []
+	const sentRpc = []
+	let releaseFirstCharge
+	let chargeCount = 0
+	const makeRelayBridge = failFirst => ({
+		stopping: false,
+		hostIncompatible: false,
+		ctx: { get: key => (key === 'subprocess' ? { spawnTerminal: () => {} } : undefined) },
+		billing: {
+			connection: () => ({ routeId: routeB, connectionGen: 1 }),
+			reserve: async () => ({ operationId: '0'.repeat(32), limitBytes: 1_000_000 }),
+			assertBusiness: () => ({ snapshot: { canRelay: true } }),
+			assertQuota: () => {},
+			snapshot: () => ({ canRelay: true }),
+			usage: () => ({ effectiveUsedBytes: 0, limitBytes: 1_000_000 }),
+			charge: () => {
+				chargeCount += 1
+				if (chargeCount === 1) {
+					return new Promise((resolve, reject) => {
+						releaseFirstCharge = () => (failFirst ? reject(Object.assign(new Error('quota'), { code: 'narwal/business-quota-exhausted' })) : resolve({ operationId: '1'.repeat(32) }))
+					})
+				}
+				return Promise.resolve({ operationId: '2'.repeat(32) })
+			},
+		},
+		remoteTerminal: {
+			invoke: async (_method, args) => {
+				writtenData.push(args.data)
+				return { ok: true }
+			},
+		},
+		send: (_dev, frame) => sentRpc.push(frame),
+	})
+	const devOrdered = {
+		tokenId: pairB, active: true, activityRevision: 1, transport: 'relay', peer: {}, streams: new Map(), pendingUnsub: new Set(),
+	}
+	const orderedBridge = makeRelayBridge(false)
+	handleDeviceFrame(orderedBridge, devOrdered, { id: 'w1', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't1', data: 'echo ok' } })
+	handleDeviceFrame(orderedBridge, devOrdered, { id: 'w2', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't1', data: '\r' } })
+	for (let i = 0; i < 40 && !releaseFirstCharge; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.ok(releaseFirstCharge, 'R7-04: first write must enter billing.charge')
+	assert.deepEqual(writtenData, [], 'R7-04: second write (Return) must wait behind first write billing')
+	releaseFirstCharge()
+	for (let i = 0; i < 40 && writtenData.length < 2; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.deepEqual(writtenData, ['echo ok', '\r'], 'R7-04: writes preserve input order despite delayed billing')
+
+	// Burst fail-stop: when first write fails billing, queued trailing Return aborts too
+	writtenData.length = 0
+	sentRpc.length = 0
+	chargeCount = 0
+	releaseFirstCharge = null
+	const failBridge = makeRelayBridge(true)
+	const devFail = {
+		tokenId: pairB, active: true, activityRevision: 1, transport: 'relay', peer: {}, streams: new Map(), pendingUnsub: new Set(),
+	}
+	handleDeviceFrame(failBridge, devFail, { id: 'w3', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't1', data: 'rm -i ' } })
+	handleDeviceFrame(failBridge, devFail, { id: 'w4', ns: 'narwal', method: 'writeRemoteTerminal', args: { terminalId: 't1', data: '\r' } })
+	for (let i = 0; i < 40 && !releaseFirstCharge; i += 1) await new Promise(r => setTimeout(r, 5))
+	releaseFirstCharge()
+	for (let i = 0; i < 40 && sentRpc.length < 2; i += 1) await new Promise(r => setTimeout(r, 5))
+	assert.deepEqual(writtenData, [], 'R7-04: trailing Return must abort when earlier queued batch fails')
+	assert.equal(sentRpc.every(frame => frame.ok === false), true)
+
+	// R7-05: 2 MiB chunked upload coalesces settle calls (<= 12 instead of 187) & RelayBilling retries transient 429
+	const { AttachmentUploads } = await import('../attachment-uploads.js')
+	const tmpUploadDir = await tempDir(t, 'narwal-r7-upload-')
+	const settleWatermarks = []
+	let settle429Triggered = false
+	let uploadReceiptCount = 0
+	const r7Billing = new RelayBilling({
+		http: {
+			billingReserve: async () => ({
+				reservationId: 'a'.repeat(32), grantedBytes: 2 * 1024 * 1024,
+				usedBytes: 0, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+			}),
+			billingSettle: async ({ watermark }) => {
+				if (!settle429Triggered) {
+					settle429Triggered = true
+					const err = new Error('rate limited')
+					err.status = 429
+					err.retryAfter = 0
+					throw err
+				}
+				settleWatermarks.push(watermark)
+				return {
+					usedBytes: watermark, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				}
+			},
+		},
+		credentials: () => ({ origin: originB, routeId: routeB, desktopToken: deskToken }),
+	})
+	r7Billing.beginConnection(pairB, { routeId: routeB, connectionGen: 1 })
+	r7Billing.bind(pairB, {
+		userId: 'user_us', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
+		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+	}, { routeId: routeB, connectionGen: 1 })
+
+	const drainUpload = async ({ data }) => {
+		for await (const _chunk of data) { /* drain */ }
+		uploadReceiptCount += 1
+		return { receiptId: `rcpt-${uploadReceiptCount}` }
+	}
+	const uploads = new AttachmentUploads({
+		store: { dir: tmpUploadDir },
+		billing: r7Billing,
+		log: { warn() {} },
+		ctx: {
+			get: key => (key === 'fileUploads' ? { uploadStream: drainUpload, uploadImageStream: drainUpload } : undefined),
+		},
+		relayV2: { pairings: { paired: () => true } },
+	})
+	t.after(() => uploads.close())
+	const totalBytes = 2 * 1024 * 1024
+	const chunkSize = 11_250
+	const payloadBuf = Buffer.alloc(totalBytes, 0x61)
+	const devUpload = { tokenId: pairB, active: true, transport: 'relay', peer: {} }
+	await uploads.invoke(devUpload, { action: 'open', sessionId: 's1', uploadId: 'u-r7', name: 'big.bin', size: totalBytes })
+	for (let off = 0; off < totalBytes; off += chunkSize) {
+		const slice = payloadBuf.subarray(off, Math.min(off + chunkSize, totalBytes))
+		await uploads.invoke(devUpload, {
+			action: 'append', sessionId: 's1', uploadId: 'u-r7', offset: off, data: slice,
+		})
+	}
+	const finishPos = await uploads.invoke(devUpload, { action: 'finish', sessionId: 's1', uploadId: 'u-r7' })
+	assert.equal(finishPos.receiptId, 'rcpt-1')
+	assert.equal(settle429Triggered, true, 'R7-05: transient 429 must be retried transparently')
+	assert.ok(settleWatermarks.length <= 12, `R7-05: 2 MiB upload must coalesce settlements (got ${settleWatermarks.length})`)
+	assert.equal(settleWatermarks.at(-1), totalBytes)
 })

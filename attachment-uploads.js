@@ -316,8 +316,8 @@ export class AttachmentUploads {
 			if (typeof result?.receiptId !== 'string' || !result.receiptId) throw unavailable()
 			upload.receiptId = result.receiptId
 		} finally { data.destroy() }
-		// 文件已经交付给宿主：确认完整水位后归还预约余量；结算失败不能吞掉已完成的附件。
-		try { await upload.meter?.advance(upload.offset) } catch { /* retried by the next settle */ }
+		// 文件已经交付给宿主：强制推清末尾批次水位并归还预约余量；结算失败不能吞掉已完成的附件（R7-05）。
+		try { await upload.meter?.advance(upload.offset, { force: true }) } catch { /* retried by the next settle */ }
 		await upload.meter?.release()
 		upload.meter = undefined
 		await this.releaseFile(upload).catch(() => this.reportCleanupFailure())

@@ -62,6 +62,18 @@ function routeRecord(state, pairId, { origin, routeId, ownerId, relayDesktopId, 
 	}
 }
 
+function canSwitchTargetOrigin(state, pairId, origin) {
+	if (!state?.targetOrigin || state.targetOrigin === origin) return true
+	const hasActiveDevice = Object.entries(state.devices ?? {}).some(
+		([id, dev]) => dev && dev.authorityState !== 'revoked' && !(id === pairId && (!dev.selectedRoute || dev.selectedRoute === 'none')),
+	)
+	if (hasActiveDevice) return false
+	const hasActiveOriginRoute = Object.values(state.accessRoutes ?? {}).some(
+		route => route && route.origin === state.targetOrigin && route.remoteState !== 'revoked',
+	)
+	return !hasActiveOriginRoute
+}
+
 /** 锁内把新路由归属到设备；不依赖旧邀请账户或旧邀请额度，同时保留既有策略并锁内复查 origin/配对。 */
 async function persistRoute(relay, pairId, material) {
 	const desktopId = relay.bridge?.store?.getDesktopId?.() ?? material.relayDesktopId
@@ -69,7 +81,7 @@ async function persistRoute(relay, pairId, material) {
 	const { record } = selectedRoute(relay.access.verify() ?? emptyAccessState(), pairId)
 	const now = Date.now()
 	await relay.access.update(() => relay.access.load(), current => {
-		if (current.targetOrigin !== null && current.targetOrigin !== material.origin) {
+		if (!canSwitchTargetOrigin(current, pairId, material.origin)) {
 			throw billingUnavailable('route-origin-mismatch')
 		}
 		const pairing = relay.pairings?.paired?.(pairId)
@@ -121,7 +133,7 @@ async function persistRoute(relay, pairId, material) {
 			state: {
 				...current,
 				policy: current.policy ?? { enabled: true, defaultAllowRelay: true },
-				targetOrigin: current.targetOrigin ?? material.origin,
+				targetOrigin: material.origin,
 				accountsByOrigin: { ...current.accountsByOrigin, [material.origin]: built.account },
 				accessRoutes: { ...current.accessRoutes, [material.routeId]: built.route },
 				devices,
@@ -143,66 +155,70 @@ export async function prepareBillingRoute(relay, pairId, args = {}) {
 	if (typeof hostId !== 'string' || !HOST.test(hostId)) throw billingUpdateRequired('host-id')
 	const origin = strictRelayOrigin(args.relayUrl)
 	if (!origin) throw billingUpdateRequired('relay-url')
-	let state
-	try { state = relay.access.verify() } catch { throw billingUnavailable('route-access-unreadable') }
-	// 必须在任何带 desktopToken 的出网请求前完成 origin 校验，防止配对客户端把现有桌面凭据导向陌生域名。
-	if (state?.targetOrigin && state.targetOrigin !== origin) {
-		throw billingUnavailable('route-origin-mismatch')
-	}
-	if (!isApprovedRelayOrigin(relay, origin)) {
-		throw billingUnavailable('route-origin-unapproved')
-	}
-	// 全新安装从未发布过 access 时 verify() 返回 null：首次 Free 路由仍必须能登记。
-	const { route } = selectedRoute(state ?? emptyAccessState(), pairId)
-	if (route && route.origin !== origin) {
-		throw billingUnavailable('route-origin-mismatch')
-	}
-	// 只使用同源账户的桌面凭据，绝不把其它 origin 的 desktopToken 发送给本次请求的 origin。
-	const originAccount = state?.accountsByOrigin?.[origin] ?? null
-	const hadAccount = Boolean(originAccount)
-	const expectedPhoneKey = relay.pairings?.paired?.(pairId)?.phoneKey ?? null
-	const hadDevice = Boolean(state?.devices?.[pairId])
-	const connection = relay.billing?.connection(pairId)
-	let attached
-	try {
-		attached = await relay.http.billingAttach({
-			origin, claimToken: args.claimToken, hostId,
-			...(route ? { routeId: route.routeId } : {}),
-			...(originAccount?.desktopToken ? { desktopToken: originAccount.desktopToken } : {}),
+	const run = fn => (relay?.controller?.runSerialized ? relay.controller.runSerialized(fn) : fn())
+	return run(async () => {
+		let state
+		try { state = relay.access.verify() } catch { throw billingUnavailable('route-access-unreadable') }
+		// 必须在任何带 desktopToken 的出网请求前完成 origin 校验，防止配对客户端把现有桌面凭据导向陌生域名；
+		// 仅当桌面已无其它活跃配对/路由时允许切换区域（R7-03）。
+		if (!canSwitchTargetOrigin(state, pairId, origin)) {
+			throw billingUnavailable('route-origin-mismatch')
+		}
+		if (!isApprovedRelayOrigin(relay, origin)) {
+			throw billingUnavailable('route-origin-unapproved')
+		}
+		// 全新安装从未发布过 access 时 verify() 返回 null：首次 Free 路由仍必须能登记。
+		const { route } = selectedRoute(state ?? emptyAccessState(), pairId)
+		if (route && route.origin !== origin) {
+			throw billingUnavailable('route-origin-mismatch')
+		}
+		// 只使用同源账户的桌面凭据，绝不把其它 origin 的 desktopToken 发送给本次请求的 origin。
+		const originAccount = state?.accountsByOrigin?.[origin] ?? null
+		const hadAccount = Boolean(originAccount)
+		const expectedPhoneKey = relay.pairings?.paired?.(pairId)?.phoneKey ?? null
+		const hadDevice = Boolean(state?.devices?.[pairId])
+		const connection = relay.billing?.connection(pairId)
+		let attached
+		try {
+			attached = await relay.http.billingAttach({
+				origin, claimToken: args.claimToken, hostId,
+				...(route ? { routeId: route.routeId } : {}),
+				...(originAccount?.desktopToken ? { desktopToken: originAccount.desktopToken } : {}),
+			})
+		} catch (error) {
+			throw translateBillingError(error, null)
+		}
+		const routeId = attached?.routeId ?? route?.routeId
+		if (!ROUTE.test(routeId ?? '')) throw billingUpdateRequired('route-id')
+		const desktopToken = attached?.desktopToken ?? originAccount?.desktopToken
+		if (!TOKEN.test(desktopToken ?? '')) throw billingUpdateRequired('desktop-token')
+		const mobileToken = attached?.mobileToken ?? route?.phoneToken
+		if (!TOKEN.test(mobileToken ?? '')) throw billingUpdateRequired('mobile-token')
+		let entitlement
+		try { entitlement = readEntitlement(attached?.entitlement ?? attached) } catch (error) {
+			if (error?.code) throw error
+			throw billingUpdateRequired('entitlement-missing')
+		}
+		const ownerId = typeof attached?.userId === 'string' && attached.userId ? attached.userId : entitlement.userId
+		const updatedState = await persistRoute(relay, pairId, {
+			origin, routeId, ownerId, desktopToken, mobileToken, entitlement,
+			expectedRevision: state?.devices?.[pairId]?.revision ?? null,
+			expectedAccountEpoch: originAccount?.accountEpoch ?? null,
+			expectedDesktopEpoch: originAccount?.desktopEpoch ?? null,
+			expectedPhoneKey,
+			hadAccount,
+			hadDevice,
+			relayDesktopId: attached?.relayDesktopId ?? relay.bridge?.store?.getDesktopId?.() ?? 'desktop',
 		})
-	} catch (error) {
-		throw translateBillingError(error, null)
-	}
-	const routeId = attached?.routeId ?? route?.routeId
-	if (!ROUTE.test(routeId ?? '')) throw billingUpdateRequired('route-id')
-	const desktopToken = attached?.desktopToken ?? originAccount?.desktopToken
-	if (!TOKEN.test(desktopToken ?? '')) throw billingUpdateRequired('desktop-token')
-	const mobileToken = attached?.mobileToken ?? route?.phoneToken
-	if (!TOKEN.test(mobileToken ?? '')) throw billingUpdateRequired('mobile-token')
-	let entitlement
-	try { entitlement = readEntitlement(attached?.entitlement ?? attached) } catch (error) {
-		if (error?.code) throw error
-		throw billingUpdateRequired('entitlement-missing')
-	}
-	const ownerId = typeof attached?.userId === 'string' && attached.userId ? attached.userId : entitlement.userId
-	const updatedState = await persistRoute(relay, pairId, {
-		origin, routeId, ownerId, desktopToken, mobileToken, entitlement,
-		expectedRevision: state?.devices?.[pairId]?.revision ?? null,
-		expectedAccountEpoch: originAccount?.accountEpoch ?? null,
-		expectedDesktopEpoch: originAccount?.desktopEpoch ?? null,
-		expectedPhoneKey,
-		hadAccount,
-		hadDevice,
-		relayDesktopId: attached?.relayDesktopId ?? relay.bridge?.store?.getDesktopId?.() ?? 'desktop',
+		const generation = connection?.connectionGen ?? 1
+		relay.billing.beginConnection(pairId, { routeId, connectionGen: generation })
+		relay.billing.bind(pairId, entitlement, { routeId, connectionGen: generation })
+		// Free 首次落盘的路由先保持 paused；购买解锁后由权益刷新重新拉起这条拨号链。
+		try { relay.startDialer?.(relay.pairings?.paired?.(pairId)) } catch { /* dialing is best-effort */ }
+		const relayAccess = relay.authorization?.(pairId, expectedPhoneKey)
+			?? relayAccessActivation(updatedState, pairId, { now: Date.now(), phoneKey: expectedPhoneKey })
+		return { routeId, mobileToken, relayUrl: origin, entitlement, ...(relayAccess ? { relayAccess } : {}) }
 	})
-	const generation = connection?.connectionGen ?? 1
-	relay.billing.beginConnection(pairId, { routeId, connectionGen: generation })
-	relay.billing.bind(pairId, entitlement, { routeId, connectionGen: generation })
-	// Free 首次落盘的路由先保持 paused；购买解锁后由权益刷新重新拉起这条拨号链。
-	try { relay.startDialer?.(relay.pairings?.paired?.(pairId)) } catch { /* dialing is best-effort */ }
-	const relayAccess = relay.authorization?.(pairId, expectedPhoneKey)
-		?? relayAccessActivation(updatedState, pairId, { now: Date.now(), phoneKey: expectedPhoneKey })
-	return { routeId, mobileToken, relayUrl: origin, entitlement, ...(relayAccess ? { relayAccess } : {}) }
 }
 
 const MAX_RELAY_TERMINAL_COALESCE_BYTES = 32 * 1024

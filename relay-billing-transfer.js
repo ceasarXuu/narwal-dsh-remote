@@ -62,31 +62,43 @@ export async function assertLocalWebAccessAsync(bridge, device) {
 	billing.assertLocalWeb(device.tokenId); return billing
 }
 
+const UPLOAD_SETTLE_BATCH_BYTES = 256 * 1024
+const UPLOAD_SETTLE_INTERVAL_MS = 500
+
 class UploadMeter {
 	constructor(billing, pairId, reservation, offset = 0) {
 		const conn = billing.connection?.(pairId)
 		Object.assign(this, {
 			billing, pairId, reservation, operationId: reservation.operationId, offset,
 			limit: reservation.limitBytes, routeId: conn?.routeId, connectionGen: conn?.connectionGen,
+			pendingWatermark: 0, settledWatermark: 0, lastSettleAt: 0,
 		})
 	}
-
-	/** 手机已送到的累计字节；同一水位重放不会重复扣量，也绝不放行超过 grantedBytes。 */
-	async advance(bytes) {
+	/** 手机已送到的累计字节；首片/恢复立即结算，连续高速分片按 256KiB / 250ms 合并结算，避免 429 限流（R7-05）。 */
+	async advance(bytes, { force = false } = {}) {
 		const pending = bytes - this.offset
 		if (pending > this.limit) throw businessQuotaExhausted(this.billing.snapshot(this.pairId))
-		await this.billing.settle({ pairId: this.pairId, operationId: this.operationId,
-			bytes: Math.max(0, Math.min(pending, this.limit)) })
+		const nextWatermark = Math.max(this.pendingWatermark, Math.max(0, Math.min(pending, this.limit)))
+		this.pendingWatermark = nextWatermark
+		const due = force || nextWatermark >= this.limit || (nextWatermark > this.settledWatermark && this.settledWatermark === 0)
+			|| (nextWatermark - this.settledWatermark) >= UPLOAD_SETTLE_BATCH_BYTES
+			|| (nextWatermark > this.settledWatermark && Date.now() - this.lastSettleAt >= UPLOAD_SETTLE_INTERVAL_MS)
+		if (!due) return
+		await this.billing.settle({ pairId: this.pairId, operationId: this.operationId, bytes: nextWatermark })
+		this.settledWatermark = Math.max(this.settledWatermark, nextWatermark)
+		this.lastSettleAt = Date.now()
 	}
-
 	async release() {
 		try {
-			await this.billing.release({ pairId: this.pairId, operationId: this.operationId })
+			if (this.pendingWatermark > this.settledWatermark) {
+				await this.billing.settle({ pairId: this.pairId, operationId: this.operationId, bytes: this.pendingWatermark, final: true })
+				this.settledWatermark = this.pendingWatermark
+				this.lastSettleAt = Date.now()
+			} else {
+				await this.billing.release({ pairId: this.pairId, operationId: this.operationId })
+			}
 			return true
-		} catch {
-			// 归还失败的预约必须保留：调用方据此保留清理记录并重试。
-			return false
-		}
+		} catch { return false }
 	}
 }
 

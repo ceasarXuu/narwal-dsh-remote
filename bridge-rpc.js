@@ -259,7 +259,7 @@ export function handleDeviceFrame(bridge, device, text) {
 		}
 		const BILLABLE_TERMINAL_METHODS = new Set(['openRemoteTerminal', 'runRemoteTerminalResume', 'readRemoteTerminal', 'writeRemoteTerminal'])
 		const rpcOpts = { isCancelled: () => !isStillCurrent(), requireCommercial: true }
-		void (async () => {
+		const executeTerminalRpc = async () => {
 			if (BILLABLE_TERMINAL_METHODS.has(method) && isRelayTransport(device)) {
 				const billing = await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
 				if (!isStillCurrent()) return
@@ -285,7 +285,41 @@ export function handleDeviceFrame(bridge, device, text) {
 			}
 			if (!isStillCurrent()) return
 			sendResult({ id, ok: true, value })
-		})().catch(error => {
+		}
+		let task
+		if (method === 'writeRemoteTerminal') {
+			// 先按终端 ID 串行排队再计费/写 PTY，保证先输入的正文不会在后输入的 Return 之后才落到 PTY（R7-04）。
+			device._terminalWriteQueues ??= new Map()
+			const queueKey = typeof args?.terminalId === 'string' && args.terminalId
+				? args.terminalId
+				: (typeof args?.id === 'string' && args.id ? args.id : '__default__')
+			let queue = device._terminalWriteQueues.get(queueKey)
+			if (!queue) {
+				queue = { tail: Promise.resolve(), pending: 0, abortedError: null }
+				device._terminalWriteQueues.set(queueKey, queue)
+			}
+			queue.pending += 1
+			const next = queue.tail.then(async () => {
+				if (queue.abortedError) throw queue.abortedError
+				try {
+					await executeTerminalRpc()
+				} catch (error) {
+					if (queue.pending > 1) queue.abortedError = error
+					throw error
+				} finally {
+					queue.pending -= 1
+					if (queue.pending === 0) {
+						queue.abortedError = null
+						device._terminalWriteQueues?.delete(queueKey)
+					}
+				}
+			})
+			queue.tail = next.catch(() => {})
+			task = next
+		} else {
+			task = executeTerminalRpc()
+		}
+		void task.catch(error => {
 			const code = typeof error?.code === 'string' && (error.code.startsWith('narwal/remote-terminal-') || isBillingCode(error.code))
 				? error.code
 				: 'narwal/remote-terminal-failed'

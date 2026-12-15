@@ -16,6 +16,14 @@ export const isRevisionMismatch = error => error?.code === 'entitlement_revision
 	error?.code === 'epoch_conflict' || error?.payload?.error === 'entitlement_revision_mismatch' ||
 	error?.payload?.error === 'epoch_conflict'
 
+/** HTTP 429 临时限流的有界退避等待（毫秒），优先遵循服务端 Retry-After，非 429 或超出重试上限返回 null（R7-05）。 */
+export function rateLimitRetryDelayMs(error, attempt) {
+	if (error?.status !== 429 || attempt >= 2) return null
+	const raw = error?.headers?.get?.('retry-after') ?? error?.headers?.['retry-after'] ?? error?.retryAfter
+	const secs = raw !== undefined ? Number(raw) : NaN
+	return Number.isFinite(secs) && secs >= 0 ? Math.min(Math.ceil(secs * 1000), 2_000) : [250, 600][attempt]
+}
+
 const payloadOf = error => (error?.payload && typeof error.payload === 'object' ? error.payload : {})
 const detailsOf = error => {
 	const payload = payloadOf(error)

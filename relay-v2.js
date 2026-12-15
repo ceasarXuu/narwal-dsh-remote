@@ -449,9 +449,11 @@ export class RelayV2 {
 		const { record } = enrolled
 		// 交付只在这一步之后：绑定与消费同一事务，access 不可用时仍继续直连配对。
 		const delivered = deliveryMode === 'relay' ? await this.bindAndTakePendingPhone(record) : null
-		// 本地设备策略只同步写盘（ensureRoute: false），绝不阻塞 `paired` 回包等待云端 HTTP 建路；
-		// 弱网（>4s）时先完成 Wi-Fi 直连配对，再在后台异步补齐云端路由与拨号链（R6-04）。
-		await this.controller?.registerDevice(record, { deliveryMode, ensureRoute: false }).catch(() => {})
+		// 本地设备策略只同步写盘（只抢本地锁，不等待排队的云端 HTTP 操作 R7-01/R6-04），确保 4s 内返回 `paired`；
+		// 云端路由补齐与拨号链在后台串行执行。
+		await (this.controller?.registerLocalDevice
+			? this.controller.registerLocalDevice(record)
+			: this.controller?.registerDevice(record, { deliveryMode, ensureRoute: false }))?.catch(() => {})
 		this.startDialer(record)
 		sendControl(this.noise, session, socket, {
 			type: 'paired', desktopId, hostname: hostname(), ...(delivered ? { relay: delivered } : {}),

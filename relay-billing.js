@@ -5,7 +5,7 @@ import {
 	billingUpdateRequired, businessQuotaExhausted, cloneSnapshot, entitlementActive, isCount, isText,
 	localWebProRequired, newOperationId, readEntitlement, readTimestamp, usageThreshold,
 } from './relay-billing-snapshot.js'
-import { isRevisionMismatch, translateBillingError } from './relay-billing-http.js'
+import { isRevisionMismatch, rateLimitRetryDelayMs, translateBillingError } from './relay-billing-http.js'
 
 export * from './relay-billing-snapshot.js'
 
@@ -174,24 +174,19 @@ export class RelayBilling {
 		return snapshot
 	}
 
-	async #call(pairId, task, { refresh = true, refreshContext } = {}) {
-		try {
-			return await task()
-		} catch (error) {
+	async #call(pairId, task, { refresh = true, refreshContext, rateLimitRetries = 0 } = {}) {
+		try { return await task() } catch (error) {
+			const retryMs = rateLimitRetryDelayMs(error, rateLimitRetries)
+			if (retryMs !== null) { await new Promise(r => setTimeout(r, retryMs)); return this.#call(pairId, task, { refresh, refreshContext, rateLimitRetries: rateLimitRetries + 1 }) }
 			if (isRevisionMismatch(error) && refresh) {
-				const current = this.#current(pairId)
-				const before = current?.snapshot?.entitlementRevision ?? 0
+				const current = this.#current(pairId), before = current?.snapshot?.entitlementRevision ?? 0
 				try {
-					if (error.entitlement) this.bind(pairId, error.entitlement,
-						{ routeId: current?.routeId, connectionGen: current?.connectionGen })
+					if (error.entitlement) this.bind(pairId, error.entitlement, { routeId: current?.routeId, connectionGen: current?.connectionGen })
 					else await this.sync(pairId, { connectionGen: current?.connectionGen })
 				} catch { /* keep the previous verified snapshot */ }
 				const latest = this.#current(pairId)
-				const after = latest?.snapshot?.entitlementRevision ?? 0
-				// 刷新失败或服务端仍返回旧版本时绝不再发旧 entitlementRevision。
-				if (after > before) {
-					refreshContext?.(latest)
-					return this.#call(pairId, task, { refresh: false })
+				if ((latest?.snapshot?.entitlementRevision ?? 0) > before) {
+					refreshContext?.(latest); return this.#call(pairId, task, { refresh: false, rateLimitRetries })
 				}
 				throw translateBillingError(error, latest?.snapshot)
 			}

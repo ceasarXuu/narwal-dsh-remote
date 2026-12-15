@@ -326,7 +326,7 @@ export class RelayAccessController {
 		return active
 	}
 
-	async #registerDevice(record, { ensureRoute = true } = {}) {
+	async #applyLocalDeviceRegistration(record) {
 		if (!record?.id || !isToken(record.phoneKey ?? '')) return null
 		await this.store.update(() => this.store.load(), current => {
 			const device = current.devices[record.id]
@@ -339,11 +339,22 @@ export class RelayAccessController {
 				authorityState: 'unconfigured', revision: 1, selectedRoute: 'none',
 			} } } }
 		})
-		const latest = this.#state(), device = latest.devices[record.id]
-		if (ensureRoute && this.#converged() && latest.policy.enabled === true && device?.allowRelay === true) await this.#ensureRoute(record.id)
-		return device ?? null
+		return this.#state().devices[record.id] ?? null
 	}
-
+	async #registerDevice(record, { ensureRoute = true } = {}) {
+		const device = await this.#applyLocalDeviceRegistration(record)
+		if (!device) return null
+		const latest = this.#state()
+		if (ensureRoute && this.#converged() && latest.policy.enabled === true && latest.devices[record.id]?.allowRelay === true) await this.#ensureRoute(record.id)
+		return this.#state().devices[record.id] ?? device
+	}
+	/** 仅在本地持久化新扫码设备（只拿本地文件锁，绕过队列中的慢云端撤销请求 R7-01）。 */
+	registerLocalDevice(record) { return this.stopped ? Promise.resolve(null) : this.#applyLocalDeviceRegistration(record) }
+	/** 与控制器共享串行链的外部入口（如 prepareBillingRoute R7-02），避免和后台建路并发改同一设备。 */
+	runSerialized(task) {
+		if (this.stopped) return Promise.reject(new RelayAccessError('ACCESS_STOPPED', 'relay access controller is stopped'))
+		return this.#run(() => { if (this.stopped) throw new RelayAccessError('ACCESS_STOPPED', 'relay access controller is stopped'); return task() })
+	}
 	/** 领取入口也走串行队列；内部调用私有实现避免重入。 */
 	registerDevice(record, options = {}) { return this.#run(() => this.#registerDevice(record, options)) }
 
@@ -437,55 +448,40 @@ export class RelayAccessController {
 		this.#assertConverged()
 		const receipt = await this.tx.recoverable(prepared, () => this.http.setRouteState({ origin: route.origin,
 			desktopToken: account.desktopToken, routeId: route.routeId, operationId: prepared.operationId,
-			expectedRouteEpoch: prepared.expectedEpoch, state: stateValue }),
-		() => this.tx.recoverWith(prepared, [account.desktopToken], 'desktop'))
-		this.#assertConverged()
-		return this.tx.commitRoute(prepared, prepared.subject.pairId, receipt)
+			expectedRouteEpoch: prepared.expectedEpoch, state: stateValue }), () => this.tx.recoverWith(prepared, [account.desktopToken], 'desktop'))
+		this.#assertConverged(); return this.tx.commitRoute(prepared, prepared.subject.pairId, receipt)
 	}
 	async #prepareRoute(pairId, kind, extra = {}) {
-		const state = this.#state(), device = state.devices[pairId]
-		// 既有路线一律使用实体自身 origin/归属账户；只有新建路线才用 targetOrigin。
-		const route = routeForDevice(state, pairId)
-		const origin = route?.origin ?? this.#origin(state)
-		const account = origin ? state.accountsByOrigin[origin] : null
+		const state = this.#state(), device = state.devices[pairId], route = routeForDevice(state, pairId)
+		const origin = route?.origin ?? this.#origin(state), account = origin ? state.accountsByOrigin[origin] : null
 		if (!device || !account) throw new RelayAccessError('ACCESS_ACCOUNT_UNKNOWN', 'device has no relay account')
 		const routeId = extra.routeId ?? route?.routeId ?? operationId()
 		const prepared = await this.tx.prepare({ kind, opOrigin: origin, expectedEpoch: extra.expectedEpoch ?? (route?.routeEpoch ?? 0),
-			routeId, state: extra.state, subject: { pairId, phoneKey: device.phoneKey, ownerId: account.ownerId },
-			candidates: extra.candidates ?? {} })
+			routeId, state: extra.state, subject: { pairId, phoneKey: device.phoneKey, ownerId: account.ownerId }, candidates: extra.candidates ?? {} })
 		return { state, device, account, route, routeId, prepared }
 	}
 	async #applyRecovered(operation, receipt) {
-		if (this.stopped) return
+		if (this.stopped || !receipt) return
 		this.#assertConverged()
-		if (!receipt) return
 		if (operation.kind === 'redeem' || operation.kind === 'recover') {
-			await this.tx.commitAccount(operation, receipt, operation.candidates)
-			await this.#afterAccountBound()
-			return
+			await this.tx.commitAccount(operation, receipt, operation.candidates); await this.#afterAccountBound(); return
 		}
 		if (operation.kind === 'rotate-account' || operation.kind === 'rotate-desktop') {
 			const account = this.#state().accountsByOrigin[operation.opOrigin]
 			await this.tx.commitAccount(operation, receipt, {
 				accountToken: operation.kind === 'rotate-account' ? operation.candidates.accountToken : account?.accountToken,
 				desktopToken: operation.kind === 'rotate-desktop' ? operation.candidates.desktopToken : account?.desktopToken,
-			})
-			this.#rebuildDialers(operation.opOrigin)
-			return
+			}); this.#rebuildDialers(operation.opOrigin); return
 		}
 		if (ROUTE_KINDS.has(operation.kind)) {
 			await this.tx.commitRoute(operation, operation.subject.pairId, receipt, operation.candidates)
-			this.#dialer()?.stop(operation.subject.pairId)
-			await this.#ensureRoute(operation.subject.pairId)
+			this.#dialer()?.stop(operation.subject.pairId); await this.#ensureRoute(operation.subject.pairId)
 		}
 	}
-
-	/** 账户首次绑定/恢复后：总开关已开时为已允许设备补建路由。 */
 	async #afterAccountBound() {
 		if (!this.#converged() || this.#state().policy.enabled !== true) return
 		for (const [pairId, device] of Object.entries(this.#state().devices)) {
 			if (!device.phoneKey || device.allowRelay !== true) continue
-			// 单台补建失败不能阻断其余设备。
 			try { await this.#ensureRoute(pairId) } catch (error) { if (error?.code === 'ACCESS_READONLY') throw error; this.#log('relay route provisioning failed for %s: %s', pairId, error?.message) }
 		}
 	}

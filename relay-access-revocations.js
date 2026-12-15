@@ -77,6 +77,16 @@ export function persistRevocations(state, targets, { now = Date.now(), newId } =
 	return { ...state, revocations }
 }
 
+function shouldClearTargetOrigin(current, devices, routes) {
+	if (current.targetOrigin === null) return false
+	const hasActiveDevice = Object.values(devices ?? {}).some(device => device && device.authorityState !== 'revoked')
+	if (hasActiveDevice) return false
+	const hasActiveOriginRoute = Object.values(routes ?? {}).some(
+		route => route && route.origin === current.targetOrigin && route.remoteState !== 'revoked',
+	)
+	return !hasActiveOriginRoute
+}
+
 export async function reconcileRevocation({ store, http, tx, assertConverged = () => {} }, revocation, { keepRevocation = false, cleanupPair = false } = {}) {
 	assertConverged()
 	const state = store.verify()
@@ -151,6 +161,7 @@ export async function reconcileRevocation({ store, http, tx, assertConverged = (
 			devices = rest
 		}
 		return { state: { ...current, devices, accessRoutes, pendingOps,
+			...(shouldClearTargetOrigin(current, devices, accessRoutes) ? { targetOrigin: null } : {}),
 			revocations: keepRevocation ? current.revocations : (current.revocations ?? []).filter(item => item.operationId !== revocation.operationId) } }
 	})
 }
@@ -197,6 +208,7 @@ export function finalizeRevokedPairingState(current, pairId, snapshot, confirmed
 	})
 	return {
 		...current,
+		...(shouldClearTargetOrigin(current, devices, routes) ? { targetOrigin: null } : {}),
 		devices,
 		accessRoutes: routes,
 		pendingOps,
