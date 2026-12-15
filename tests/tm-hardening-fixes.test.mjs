@@ -2968,3 +2968,105 @@ test('R13-01/R13-02/R13-04: 0.6.5 migrated desktop enables new paying phones, se
 	assert.equal(listAfterExplicitClose.terminals.some(item => item.id === opened.terminal.id), false, 'R13-04: explicit closeRemoteTerminal deletes dormant record')
 })
 
+test('R14-01: interrupted runRemoteTerminalResume on exited terminal preserves dormant record and scrollback across DSH restart', async t => {
+	const { mkdtempSync, rmSync } = await import('node:fs')
+	const termDir = mkdtempSync(join(tmpdir(), 'narwal-r1401-'))
+	t.after(() => rmSync(termDir, { recursive: true, force: true }))
+	const handles = []
+	let spawnCalls = 0
+	let terminatedLate = 0
+	let releaseResumeSpawn = null
+	const resumeSpawnGate = new Promise(resolve => { releaseResumeSpawn = resolve })
+	const makeHandle = idx => {
+		let finish
+		let waitPush = null
+		const pendingChunks = []
+		let ended = false
+		const pushChunk = val => {
+			if (val === null) ended = true
+			if (waitPush) { const w = waitPush; waitPush = null; w(val) }
+			else if (val !== null) pendingChunks.push(val)
+		}
+		const handle = {
+			done: new Promise(resolve => { finish = resolve }),
+			output: {
+				[Symbol.asyncIterator]() {
+					return {
+						next() {
+							if (pendingChunks.length > 0) return Promise.resolve({ done: false, value: Buffer.from(pendingChunks.shift(), 'utf8') })
+							if (ended) return Promise.resolve({ done: true, value: undefined })
+							return new Promise(resolve => {
+								waitPush = val => resolve(val === null ? { done: true, value: undefined } : { done: false, value: Buffer.from(val, 'utf8') })
+							})
+						},
+					}
+				},
+			},
+			write: async () => {},
+			resize: async () => {},
+			pushOutput: pushChunk,
+			exitShell: (exitCode = 0) => {
+				pushChunk(null)
+				finish?.({ exitCode })
+			},
+			terminate: async () => {
+				if (idx === 2) terminatedLate += 1
+				pushChunk(null)
+				finish?.({ exitCode: 0 })
+			},
+		}
+		handles.push(handle)
+		return handle
+	}
+	const fakeSubprocess = {
+		spawnTerminal: async () => {
+			spawnCalls += 1
+			const idx = spawnCalls
+			if (idx === 2) await resumeSpawnGate
+			return makeHandle(idx)
+		},
+	}
+	const ctx = { get: key => (key === 'subprocess' ? fakeSubprocess : undefined) }
+	const resumeStore = createTerminalResumeStore(termDir)
+	const sessionId = '14011401-1401-4140-8140-140114011401'
+	const resumeRec = createAgentResumeRecord({ agentTool: 'claude', sessionId: '12345678-1234-4123-8123-1234567890ab', cwd: termDir })
+	assert.ok(resumeRec)
+	resumeStore.save([{ id: sessionId, workspaceId: null, title: 'Claude Code', customTitle: null, cwd: termDir, createdAt: 1000, updatedAt: Date.now(), autoResume: false, lastAgentResume: resumeRec }])
+	resumeStore.writeHistory(sessionId, 'exited session scrollback line\n')
+
+	const mgr1 = createRemoteTerminalManager(ctx, () => {}, () => {}, { stateDir: termDir })
+	const activeSession = await mgr1.invoke('readRemoteTerminal', { terminalId: sessionId, sinceSeq: 0 })
+	assert.equal(activeSession.terminal.state, 'running')
+	handles[0].exitShell(0)
+	for (let i = 0; i < 40; i += 1) {
+		const listed = await mgr1.invoke('listRemoteTerminals', {})
+		if (listed.terminals.find(item => item.id === sessionId)?.state === 'exited') break
+		await new Promise(r => setTimeout(r, 10))
+	}
+
+	// Cancel runRemoteTerminalResume mid-spawn
+	let cancelled = false
+	const interruptedResume = mgr1.invoke(
+		'runRemoteTerminalResume',
+		{ terminalId: sessionId },
+		{ isCancelled: () => cancelled },
+	)
+	for (let i = 0; i < 40 && spawnCalls < 2; i += 1) await new Promise(r => setTimeout(r, 10))
+	assert.equal(spawnCalls, 2)
+	cancelled = true
+	releaseResumeSpawn()
+	await assert.rejects(interruptedResume, err => err?.code === 'narwal/remote-terminal-cancelled')
+	assert.equal(terminatedLate, 1)
+
+	// Trigger persistAll() + pruneHistoryDir() via another open, then restart DSH (mgr2) and verify scrollback survives
+	await mgr1.invoke('openRemoteTerminal', { cols: 80, rows: 24, cwd: termDir })
+	const listedBeforeRestart = await mgr1.invoke('listRemoteTerminals', {})
+	assert.equal(listedBeforeRestart.terminals.some(item => item.id === sessionId && item.state === 'dormant'), true, 'R14-01: exited terminal remains dormant after cancelled resume')
+	await mgr1.close()
+
+	const mgr2 = createRemoteTerminalManager(ctx, () => {}, () => {}, { stateDir: termDir })
+	t.after(() => mgr2.close())
+	const revivedAfterRestart = await mgr2.invoke('readRemoteTerminal', { terminalId: sessionId, sinceSeq: 0 })
+	assert.equal(revivedAfterRestart.chunks.some(c => c.data.includes('exited session scrollback line')), true, 'R14-01: original scrollback survives interrupted Resume and DSH restart')
+})
+

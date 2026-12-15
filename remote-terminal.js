@@ -992,32 +992,36 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 					const rows = args?.rows !== undefined
 						? parseDimension(args.rows, MIN_ROWS, MAX_ROWS, 'rows')
 						: parseDimension(session.baseInfo.rows, MIN_ROWS, MAX_ROWS, 'rows')
-					const wsId = session.baseInfo.workspaceId
-					const auto = session.autoResume
-					spawning += 1
-					const restartTask = (async () => {
-						try {
-							sessions.delete(id)
-							await session.close().catch(() => {})
-							const revived = await spawnTerminalInstance({
-								id,
-								cols,
-								rows,
-								cwd: record.cwd || session.baseInfo.cwd,
-								workspaceId: wsId,
-								autoResume: auto,
-								lastAgentResume: record,
-								pendingStartupCommand: record,
-								isCancelled: opts?.isCancelled ?? null,
-							})
-							return { terminal: revived.info, resumed: true, command: resolveSafeResumeCommand(record, { shellName: revived.baseInfo.shellName }) ?? safeCmd }
-						} finally {
-							spawning -= 1
-							if (pendingStarts.get(id) === restartTask) pendingStarts.delete(id)
-						}
-					})()
-					pendingStarts.set(id, restartTask)
-					return restartTask
+					session.flushHistoryNow()
+					const info = session.info
+					dormant.set(id, {
+						id,
+						workspaceId: info.workspaceId ?? null,
+						title: info.title,
+						customTitle: info.customTitle ?? null,
+						cwd: record.cwd || info.cwd || homedir(),
+						cols,
+						rows,
+						state: 'dormant',
+						exitCode: null,
+						createdAt: info.createdAt,
+						updatedAt: info.updatedAt,
+						agentTool: record.agentTool ?? info.agentTool ?? null,
+						activityState: 'idle',
+						commandRunning: false,
+						turnRunning: false,
+						runningCommand: null,
+						commandStartedAt: null,
+						commandElapsedMs: null,
+						attentionEvent: null,
+						statusSummary: null,
+						autoResume: info.autoResume === true,
+						lastAgentResume: record,
+					})
+					sessions.delete(id)
+					await session.close().catch(() => {})
+					const revived = await reviveDormant(id, cols, rows, true, opts?.isCancelled ?? null)
+					return { terminal: revived.info, resumed: true, command: resolveSafeResumeCommand(record, { shellName: revived.baseInfo.shellName }) ?? safeCmd }
 				}
 				if (session.signals.commandActive) {
 					throw terminalError('narwal/remote-terminal-busy', '当前终端正在运行任务，请先退出当前任务再执行 Resume。')
