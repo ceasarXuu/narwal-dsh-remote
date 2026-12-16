@@ -460,7 +460,7 @@ class NarwalBridge {
 			event: 'hello',
 			payload: {
 				sessionId, label: device.label, host: hostMeta.deviceName, hostName: hostMeta.deviceName,
-				customHostName: hostMeta.customDeviceName, hostname: hostname(),
+				customHostName: hostMeta.customDeviceName, hostname: hostname(), platform: process.platform,
 				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
 				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
