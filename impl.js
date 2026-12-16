@@ -461,12 +461,12 @@ class NarwalBridge {
 			payload: {
 				sessionId, label: device.label, host: hostMeta.deviceName, hostName: hostMeta.deviceName,
 				customHostName: hostMeta.customDeviceName, hostname: hostname(), platform: process.platform,
-				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
+				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, workspaceFollowRevision: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
 				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
 				maidSessionId: maidReady ? this.ctx.get('maidConversation')?.sessionId : undefined,
 			},
-		})
+		}, { compress: false })
 		if (!transport) this.log.info('device %s (%s) connected', sessionId, device.label)
 	}
 	teardown(device) {
@@ -503,7 +503,7 @@ class NarwalBridge {
 		this.send(device, { id, ok: true, value: { active } })
 		if (changed && active) {
 			const account = device.transport === 'relay' ? this.relayAccount : lazyAvatar ? this.lazyAvatarAccount : this.account
-			this.send(device, { event: 'narwal/active', payload: { account } })
+			this.send(device, { event: 'narwal/active', payload: { account } }, { compress: false })
 		}
 	}
 
@@ -513,7 +513,7 @@ class NarwalBridge {
 		try { task.handle?.dispose?.() } catch { /* nop */ }
 	}
 
-	send(device, frame, { meter = true, unary = false } = {}) {
+	send(device, frame, { meter = true, unary = false, compress = true } = {}) {
 		if (device.disposed) return
 		try {
 			const wire = device.transport && Buffer.isBuffer(frame.wire) ? frame.wire : undefined
@@ -524,7 +524,7 @@ class NarwalBridge {
 			const sent = (error, wireBytes) => {
 				if (!error && bytes) this.traffic.record(transport, wireBytes ?? bytes)
 			}
-			if (device.transport) device.socket.send(payload, sent, unary && typeof frame.ok === 'boolean' && /^[ir][1-9]\d{0,15}$/.test(frame.id), wire ? LOCAL_WEB_WIRE_FLAG : undefined)
+			if (device.transport) device.socket.send(payload, sent, unary && typeof frame.ok === 'boolean' && /^[ir][1-9]\d{0,15}$/.test(frame.id), wire ? LOCAL_WEB_WIRE_FLAG : undefined, { compress })
 			else device.socket.send(payload, sent)
 		} catch { /* closing */ }
 	}

@@ -13,11 +13,13 @@ import { routeForDevice } from './relay-access-operations.js'
 
 export const RELAY_ACCESS_CAPABILITY = 'relayAccessV1'
 export const RELAY_BILLING_CAPABILITY = 'relayBillingV1'
+export const WIRE_COMPRESSION_CAPABILITY = 'wireCompressionV1'
 
-/** 已认证 session 的能力合并：relayAccessV1/relayBillingV1 恒开，refreshRead 仍按原规则。 */
+/** 已认证 session 的能力合并：relayAccessV1/relayBillingV1/wireCompressionV1 恒开，refreshRead 仍按原规则。 */
 export function offerCapabilities(mode, transport) {
 	if (mode !== 'session') return undefined
 	return { [RELAY_ACCESS_CAPABILITY]: true, [RELAY_BILLING_CAPABILITY]: true,
+		[WIRE_COMPRESSION_CAPABILITY]: true,
 		...(refreshCapability(mode, transport) ? { refreshRead: true } : {}) }
 }
 
@@ -30,6 +32,9 @@ export const echoedRelayAccess = control => control?.capabilities !== undefined 
 export const echoedRelayBilling = control => control?.capabilities !== undefined && control.capabilities !== null
 	? control.capabilities?.relayBillingV1 === true
 	: control?.relayBilling === true
+
+/** 只有在 activate.capabilities.wireCompressionV1 严格为 true 时才开启 Noise 预加密压缩。 */
+export const echoedWireCompression = control => control?.capabilities?.wireCompressionV1 === true
 
 const KEY = /^[0-9a-f]{64}$/
 const ROUTE = /^[0-9a-f]{32}$/

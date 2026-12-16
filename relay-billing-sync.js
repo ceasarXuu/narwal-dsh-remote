@@ -101,7 +101,7 @@ export function notifyBilling(billing, pairId, adapter) {
 	if (!billing || !adapter || adapter.closed || adapter.transport !== 'relay') return false
 	const notification = billingNotification(billing, pairId)
 	if (!notification) return false
-	try { adapter.send(JSON.stringify(notification)); return true } catch { return false }
+	try { adapter.send(JSON.stringify(notification), undefined, false, undefined, { compress: false }); return true } catch { return false }
 }
 
 export function createRelayBilling(relay) {

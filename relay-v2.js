@@ -23,7 +23,7 @@ import {
 import { RelayDialer } from './relay-dialer.js'
 import { RelayAccessController } from './relay-access-controller.js'
 import { RelayAccessHttp } from './relay-access-http.js'
-import { echoedRelayAccess, echoedRelayBilling, offerCapabilities, relayAccessActivation } from './relay-access-session.js'
+import { echoedRelayAccess, echoedRelayBilling, echoedWireCompression, offerCapabilities, relayAccessActivation } from './relay-access-session.js'
 import { createRelayBilling, pushBillingActivation } from './relay-billing-sync.js'
 import { preflightAccess, readPairingFormat, safeAccessPhase } from './relay-access-upgrade.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
@@ -382,8 +382,9 @@ export class RelayV2 {
 				if (control?.type !== 'activate') throw new Error('Invalid activation')
 				const activation = control
 				const compactReplies = offersCompactReplies && activation.compactReplies === true
+				const wireCompression = echoedWireCompression(activation)
 				const previous = this.active.get(id)
-				adapter = new RelaySecureSocket(socket, noise, session, transport, () => this.active.get(id) === adapter, compactReplies)
+				adapter = new RelaySecureSocket(socket, noise, session, transport, () => this.active.get(id) === adapter, compactReplies, { wireCompression })
 				this.highest.set(id, offered)
 				this.active.set(id, adapter)
 				this.candidates.delete(socket)
@@ -416,6 +417,7 @@ export class RelayV2 {
 				if (transport === 'relay') this.billing?.beginConnection(id, { connectionGen: offered })
 				const relayBilling = transport === 'relay' && echoedRelayBilling(activation) ? this.billing?.activation(id) : null
 				sendControl(noise, session, socket, { type: 'activated', ...(compactReplies ? { compactReplies: true } : {}),
+					...(wireCompression ? { wireCompression: true } : {}),
 					...(relayAccess ? { relayAccess } : {}), ...(relayBilling ? { billing: relayBilling } : {}) })
 				pushBillingActivation(this.billing, id, adapter, echoedRelayBilling(activation), transport, offered)
 				if (transport === 'relay') this.controller?.markReachable(id)

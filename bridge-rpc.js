@@ -19,6 +19,7 @@ import { createStreamCompactor } from './session-stream-compact.js'
 import { createSummaryGapMerger } from './session-summary-gap.js'
 import { pendingQuestionCallIds, projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
 import { readWorkspaceExpansion } from './workspace-expansion.js'
+import { workspaceFollowFilter } from './workspace-follow-revision.js'
 import { answerUserQuestion } from './user-questions.js?event-result-args'
 
 function streamLog(event, details) {
@@ -153,7 +154,7 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	if (ns === 'narwal' && (LIVE_ACTIVITY_METHODS.has(method) || ['pushEnroll', 'pushPresence', 'pushClaim'].includes(method))
 		&& request?.stream !== true) {
-		const reply = value => bridge.send(device, { id, ok: true, value }, { unary: true })
+		const reply = value => bridge.send(device, { id, ok: true, value }, { unary: true, compress: false })
 		void Promise.resolve().then(() => bridge.push?.handle(device, method, args) ?? false)
 			.then(reply, () => reply(false))
 		return
@@ -161,7 +162,7 @@ export function handleDeviceFrame(bridge, device, text) {
 	if (((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
 		|| (ns === 'narwal.billing' && method === 'prepareRoute')) && request?.stream !== true) {
 		const sendDirect = frame => {
-			if (!bridge.stopping && !device.disposed) bridge.send(device, frame, { unary: true })
+			if (!bridge.stopping && !device.disposed) bridge.send(device, frame, { unary: true, compress: false })
 		}
 		if (bridge.hostIncompatible === true) {
 			sendDirect({ id, ok: false, error: dshUpgradeError('core', bridge.dshVersion) })
@@ -566,10 +567,12 @@ export function handleDeviceFrame(bridge, device, text) {
 	if (ns === 'narwal' && method === 'getApiBalances') {
 		// Local provider account metadata is available only on the direct connection.
 		if (!device.peer || device.transport === 'relay' || device.socket === bridge.relay?.socket) {
-			sendResult({ id, ok: true, value: { status: 'unsupported' } })
+			if (device.activityRevision === revision) bridge.send(device, { id, ok: true, value: { status: 'unsupported' } }, { unary: true, compress: false })
 			return
 		}
-		void readApiBalances(bridge.ctx).then((value) => sendResult({ id, ok: true, value }))
+		void readApiBalances(bridge.ctx).then((value) => {
+			if (device.activityRevision === revision) bridge.send(device, { id, ok: true, value }, { unary: true, compress: false })
+		})
 		return
 	}
 	if (ns === 'narwal' && ['getGitHubProjects', 'installGitHubProjects', 'enableGitHubProjects'].includes(method)) {
@@ -646,7 +649,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 	let compactor
 	let gap
 	/* 私有信封永远不进宿主：即使 mode 不受支持，也只能把剥离后的参数交出去。 */
-	const { narwalFilter, narwalTranscript: _privateTranscript, ...hostArgs } = args
+	const { narwalFilter, narwalTranscript: _privateTranscript, narwalWorkspace, ...hostArgs } = args
 	const follow = ns === 'session' && method === 'follow'
 	const transcript = follow ? transcriptRequest(args, ['summary', 'live']) : undefined
 	/* #2 只对显式请求 `streamCompact` 的 live 订阅启用；还要等首帧声明 compact 后才真正生效。 */
@@ -655,7 +658,8 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 	/* #5 只对显式请求 `gapVersion: 1` 的 summary 订阅启用；还要等首帧回显后才真正生效。 */
 	const wantsGap = transcript?.selection.mode === 'summary' && transcript.selection.gapVersion === 1
 	const filter = transcript ? transcriptFollower(transcript.selection, { instance: bridge, compact: wantsCompact })
-		: ns === 'session' && method === 'control' ? sessionControlFilter(narwalFilter) : undefined
+		: ns === 'session' && method === 'control' ? sessionControlFilter(narwalFilter)
+			: ns === 'workspace' && method === 'follow' && narwalWorkspace ? workspaceFollowFilter(narwalWorkspace) : undefined
 	let streamArgs = transcript?.hostArgs ?? hostArgs
 	if (follow && streamArgs.request?.assistantStream === false) {
 		// DSH accepts true or omission. Older Narwal clients send false to hide the stream.

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { performance } from 'node:perf_hooks'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 
 import { decodeLocalWebRecord, MAX_WIRE_PAYLOAD, WIRE_DOWN_FLAG, WIRE_UP_FLAG } from './local-web-wire.js'
 
@@ -13,12 +14,37 @@ const RELAY_BYTES_PER_MS = 100
 const PROMPT_REPLY_BYTES = 4 * 1024
 const ARTIFACT_REPLY_FLAG = 4
 const BINARY_UPLOAD_FLAG = 5
-const MAX_UPLOAD_HEADER_BYTES = 1024
 const LIVENESS_FLAG = 2
+const COMPRESSED_FINAL_FLAG = 8
+const COMPRESSED_MORE_FLAG = 9
+const COMPRESSED_COMPACT_FLAG = 10
+const COMPRESS_MIN_BYTES = 1024
+const COMPRESS_LEVEL = 3
+const COMPRESS_HEADER_BYTES = 4
+const MAX_UPLOAD_HEADER_BYTES = 1024
 const MAX_LEGACY_CONTROL_BYTES = 256
 const COMPACT_PING_OPCODE = 0
 const COMPACT_PONG_OPCODE = 1
 export const LOCAL_WEB_WIRE_FLAG = WIRE_DOWN_FLAG
+
+function maybeCompress(body) {
+	if (body.length < COMPRESS_MIN_BYTES || body.length > MESSAGE_BYTES) return null
+	const deflated = deflateRawSync(body, { level: COMPRESS_LEVEL })
+	if (deflated.length + COMPRESS_HEADER_BYTES > Math.floor(body.length * 0.85)) return null
+	const packed = Buffer.allocUnsafe(COMPRESS_HEADER_BYTES + deflated.length)
+	packed.writeUInt32BE(body.length, 0)
+	deflated.copy(packed, COMPRESS_HEADER_BYTES)
+	return packed
+}
+
+function decompressMessage(payload) {
+	if (payload.length <= COMPRESS_HEADER_BYTES) throw new Error('Invalid compressed secure message')
+	const rawLength = payload.readUInt32BE(0)
+	if (rawLength <= 0 || rawLength > MESSAGE_BYTES) throw new Error('Invalid compressed secure message size')
+	const inflated = inflateRawSync(payload.subarray(COMPRESS_HEADER_BYTES), { maxOutputLength: MESSAGE_BYTES })
+	if (inflated.length !== rawLength) throw new Error('Compressed secure message size mismatch')
+	return inflated
+}
 
 export function encodeArtifactReply(id, data) {
 	if (typeof id !== 'string' || !/^i[1-9]\d{0,15}$/.test(id) || !data.length || data.length + id.length + 1 > CHUNK_BYTES) {
@@ -61,7 +87,7 @@ function sendProtected(noise, session, socket, plaintext, done) {
 }
 
 export class RelaySecureSocket extends EventEmitter {
-	constructor(socket, noise, session, transport, selected, compactReplies) {
+	constructor(socket, noise, session, transport, selected, compactReplies, options = {}) {
 		super()
 		this.socket = socket
 		this.noise = noise
@@ -69,8 +95,10 @@ export class RelaySecureSocket extends EventEmitter {
 		this.transport = transport
 		this.selected = selected
 		this.compactReplies = compactReplies
+		this.wireCompression = options?.wireCompression === true
 		this.fragments = []
 		this.inboundBytes = 0
+		this.fragmentCompressed = null
 		this.outgoing = []
 		this.outboundBytes = 0
 		this.nextSend = 0
@@ -86,20 +114,30 @@ export class RelaySecureSocket extends EventEmitter {
 		if (flag === LIVENESS_FLAG) return this.receiveControl(body)
 		if (flag === BINARY_UPLOAD_FLAG) return this.receiveUpload(body)
 		if (flag === WIRE_UP_FLAG) return this.receiveLocalWeb(body)
-		if ((flag !== 0 && flag !== 1) || !body.length || body.length > CHUNK_BYTES ||
+		const compressedFlag = flag === COMPRESSED_FINAL_FLAG || flag === COMPRESSED_MORE_FLAG
+		if (compressedFlag && !this.wireCompression) throw new Error('Unexpected compressed secure message')
+		if (!compressedFlag && flag !== 0 && flag !== 1) throw new Error('Invalid secure message fragment')
+		if (this.fragmentCompressed !== null && this.fragmentCompressed !== compressedFlag) {
+			throw new Error('Mixed compressed and uncompressed fragments')
+		}
+		const moreFlag = compressedFlag ? flag === COMPRESSED_MORE_FLAG : flag === 1
+		if (!body.length || body.length > CHUNK_BYTES || (moreFlag && body.length !== CHUNK_BYTES) ||
 			this.fragments.length >= MAX_FRAGMENTS || this.inboundBytes + body.length > MESSAGE_BYTES) {
 			throw new Error('Invalid secure message fragment')
 		}
-		if (flag === 1) {
+		if (moreFlag) {
 			if (!this.fragments.length) this.fragmentTimer = setTimeout(() => this.terminate(), FRAGMENT_TTL_MS).unref()
+			this.fragmentCompressed = compressedFlag
 			this.fragments.push(body)
 			this.inboundBytes += body.length
 			return
 		}
 		clearTimeout(this.fragmentTimer)
-		const message = this.fragments.length ? Buffer.concat([...this.fragments, body], this.inboundBytes + body.length) : body
+		const payload = this.fragments.length ? Buffer.concat([...this.fragments, body], this.inboundBytes + body.length) : body
 		this.fragments = []
 		this.inboundBytes = 0
+		this.fragmentCompressed = null
+		const message = compressedFlag ? decompressMessage(payload) : payload
 		const value = JSON.parse(message.toString('utf8'))
 		if (value?.type === 'ping' && Number.isSafeInteger(value.id) && value.id >= 0) {
 			this.send(JSON.stringify({ type: 'pong', id: value.id }))
@@ -152,9 +190,19 @@ export class RelaySecureSocket extends EventEmitter {
 		sendProtected(this.noise, this.session, this.socket, pong)
 	}
 
-	send(data, done, unary = false, flag) {
+	send(data, done, unary = false, flag, options = {}) {
 		const artifact = flag === undefined && Buffer.isBuffer(data)
-		const body = Buffer.isBuffer(data) ? data : Buffer.from(data)
+		const rawBody = Buffer.isBuffer(data) ? data : Buffer.from(data)
+		const compress = options?.compress !== false
+		let body = rawBody
+		let compressed = false
+		if (flag === undefined && !artifact && compress && this.wireCompression) {
+			const packed = maybeCompress(rawBody)
+			if (packed) {
+				body = packed
+				compressed = true
+			}
+		}
 		if (this.closed || !this.selected()) return done?.(new Error('Secure socket is no longer active'))
 		/* 带 flag 的记录必须整条落在一个 16 KiB 分块里，否则接收端会把续片当 JSON。 */
 		if (flag !== undefined && body.length > MAX_WIRE_PAYLOAD) {
@@ -167,7 +215,7 @@ export class RelaySecureSocket extends EventEmitter {
 			return
 		}
 		const compact = flag === undefined && this.compactReplies && unary && body.length <= CHUNK_BYTES
-		this.outgoing.push({ body, offset: 0, wireBytes: 0, interleavedBytes: 0, done, compact, artifact, flag })
+		this.outgoing.push({ body, offset: 0, wireBytes: 0, interleavedBytes: 0, done, compact, artifact, flag, compressed })
 		this.outboundBytes += body.length
 		this.writeNext()
 	}
@@ -200,7 +248,11 @@ export class RelaySecureSocket extends EventEmitter {
 		const end = Math.min(item.offset + CHUNK_BYTES, item.body.length)
 		const complete = end === item.body.length
 		const plaintext = Buffer.allocUnsafe(end - item.offset + 1)
-		plaintext[0] = item.flag ?? (item.artifact ? ARTIFACT_REPLY_FLAG : interruptedMessage ? 3 : complete ? 0 : 1)
+		plaintext[0] = item.flag ?? (item.artifact
+			? ARTIFACT_REPLY_FLAG
+			: item.compressed
+				? (interruptedMessage ? COMPRESSED_COMPACT_FLAG : complete ? COMPRESSED_FINAL_FLAG : COMPRESSED_MORE_FLAG)
+				: interruptedMessage ? 3 : complete ? 0 : 1)
 		item.body.copy(plaintext, 1, item.offset, end)
 		this.writing = true
 		try {
@@ -241,6 +293,7 @@ export class RelaySecureSocket extends EventEmitter {
 		clearTimeout(this.fragmentTimer)
 		clearTimeout(this.writeTimer)
 		this.fragments = []
+		this.fragmentCompressed = null
 		const outgoing = this.outgoing
 		this.outgoing = []
 		for (const item of outgoing) item.done?.(new Error('Secure socket closed'))
