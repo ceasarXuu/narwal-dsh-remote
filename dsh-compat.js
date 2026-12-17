@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
 export const MIN_DSH_VERSION = '0.2.1-rc.1'
+export const OFFICIAL_PLUGIN_UPDATES_DSH_VERSION = '0.3.0-rc.1'
 export const MAID_SESSION_SERVICES = [
 	'sessions', 'sessionController', 'sessionPersistence', 'sessionQuery',
 ]
@@ -75,8 +76,9 @@ function safeService(ctx, key) {
  * 安全探测当前运行的 DeepSeek Harness 版本；无法探测时返回 undefined，绝不抛出。
  */
 export function detectDshVersion(ctx) {
-	const direct = safeService(ctx, 'dshVersion') ?? process.env.DSH_VERSION
-	if (typeof direct === 'string' && direct.trim()) return direct.trim()
+	for (const candidate of [safeService(ctx, 'dshVersion'), process.env.DSH_CLIENT_VERSION, process.env.DSH_VERSION]) {
+		if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+	}
 	if (ctx && typeof ctx === 'object' && cachedVersions.has(ctx)) {
 		return cachedVersions.get(ctx)
 	}
@@ -188,6 +190,24 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 	}
 }
 
+/** 判断当前 DSH 宿主是否已内置官方插件更新体系（DSH >= 0.3.0-rc.1 或提供 pluginManager/updateBundle）。 */
+export function hasOfficialPluginUpdates(ctx, { dshVersion, hostManaged } = {}) {
+	if (hostManaged === true) return true
+	const gateway = safeService(ctx, 'typertGateway')
+	const officialMethods = ['pluginManager/updateBundle', 'pluginManager/listVersions']
+	if (hasGatewayMethod(gateway, officialMethods, false)) {
+		return true
+	}
+	if (gateway?.methods instanceof Set && officialMethods.some(name => gateway.methods.has(name))) {
+		return true
+	}
+	if (Array.isArray(gateway?.methods) && officialMethods.some(name => gateway.methods.includes(name))) {
+		return true
+	}
+	const cmp = compareDshVersion(dshVersion ?? detectDshVersion(ctx), OFFICIAL_PLUGIN_UPDATES_DSH_VERSION)
+	return cmp !== null && cmp >= 0
+}
+
 /** 供桌面面板 `/stats` 与诊断使用的兼容性摘要。 */
 export function buildCompatSnapshot(bridge) {
 	const dshVersion = bridge.dshVersion ?? detectDshVersion(bridge.ctx) ?? null
@@ -199,11 +219,13 @@ export function buildCompatSnapshot(bridge) {
 	const degradedFeatures = hostIncompatible
 		? ['core']
 		: Object.entries(capabilities).filter(([, ok]) => !ok).map(([name]) => name)
+	const hostManaged = bridge.hostManagedUpdates === true || bridge.updates?.snapshot?.()?.hostManaged === true
 	return {
 		dshVersion,
 		pluginVersion,
 		minDshVersion: MIN_DSH_VERSION,
 		hostIncompatible,
+		officialPluginUpdates: hasOfficialPluginUpdates(bridge.ctx, { dshVersion, hostManaged }),
 		capabilities,
 		degradedFeatures,
 	}

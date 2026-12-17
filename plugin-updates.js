@@ -34,6 +34,7 @@ export function createPluginUpdates(options) {
 	const {
 		config, directory, bundledVersion, currentVersion, log = () => {}, now = Date.now,
 		fetcher = fetch, runtimeUpdates,
+		hostManaged = false,
 		/** 测试钩子：读取当前已安装的 manifest；默认读磁盘上的 package.json。 */
 		readManifest = () => readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
 		/** 应用一个 overlay 发行版；失败必须抛出（由调用方恢复旧运行时）。 */
@@ -91,6 +92,23 @@ export function createPluginUpdates(options) {
 	const converge = (state) => convergeState(state, { active: activeVersion(), installed: installed() })
 
 	const snapshot = () => {
+		if (hostManaged) {
+			return {
+				bundleVersion: bundledVersion,
+				installedVersion: installed(),
+				activeVersion: activeVersion(),
+				candidateVersion: null,
+				manualVersion: null,
+				stagedVersion: null,
+				autoUpdate: false,
+				autoUpdateSource: 'host',
+				autoUpdateLocked: true,
+				hostManaged: true,
+				status: 'host-managed',
+				lastCheckedAt: null,
+				errorCode: null,
+			}
+		}
 		const state = read()
 		const patch = converge(state)
 		/* 只读：GET 是轮询入口，不能因为推导就写盘（否则 onState 会自我递归）。 */
@@ -108,6 +126,7 @@ export function createPluginUpdates(options) {
 			autoUpdate,
 			autoUpdateSource: source,
 			autoUpdateLocked: locked,
+			hostManaged: false,
 			status: view.status,
 			lastCheckedAt: view.lastCheckedAt ?? null,
 			errorCode: view.errorCode ?? null,
@@ -130,6 +149,7 @@ export function createPluginUpdates(options) {
 	 * overlay 成功后 `active` 本来就领先 `installed`。
 	 */
 	const reconcile = () => {
+		if (hostManaged) return snapshot()
 		const state = read()
 		const active = activeVersion()
 		/* 磁盘上的包领先正在跑的运行时 = 已落盘、还没生效。overlay 成功时方向相反。 */
@@ -190,6 +210,7 @@ export function createPluginUpdates(options) {
 	 * @param owner 本次受理自己的令牌：它自己要做的检查不能被自己的受理挡住。
 	 */
 	async function check(force = false, owner, allowNetwork) {
+		if (hostManaged) return null
 		if (checking) return checking
 		/* 热切换正在进行：检查结果不能覆盖 updating，直接回报当前候选。 */
 		if (busy(owner)) return read().candidateVersion ?? null
@@ -317,6 +338,7 @@ export function createPluginUpdates(options) {
 		 * @param facts.rolledBack 是否真的发生了回退。
 		 */
 		reportBoot({ rejected, dropped, rolledBack } = {}) {
+			if (hostManaged) return null
 			const filtered = Array.isArray(dropped) ? dropped.filter(version => newerVersion(version, activeVersion())) : []
 			/*
 			 * 被预过滤丢掉的那一版才是用户上次升到的版本：它比随包运行时新，却由于缓存身份、
@@ -338,9 +360,10 @@ export function createPluginUpdates(options) {
 			if (cause) patch.stagedVersion = cause
 			return publish(patch).state
 		},
-		/** 面板写入自动检查开关；显式 Cordis 配置存在时拒绝。 */
+		/** 面板写入自动检查开关；显式 Cordis 配置或新版 DSH 官方接管时拒绝。 */
 		setAuto(enabled) {
 			if (typeof enabled !== 'boolean') return { ok: false, error: 'invalid-request' }
+			if (hostManaged) return { ok: false, error: 'host-managed' }
 			if (resolveAutoUpdate(config?.autoUpdate, read().autoUpdate).locked) {
 				return { ok: false, error: 'locked-by-config' }
 			}
@@ -362,6 +385,9 @@ export function createPluginUpdates(options) {
 		 * - 没候选 / 不可写 / 已被运行时拒绝：见下。
 		 */
 		async requestApply(options = {}) {
+			if (hostManaged) {
+				return { ok: false, status: 'host-managed', error: 'host-managed' }
+			}
 			/*
 			 * 已经有一个事务在跑（无论任务是刚建好还是正要建好）：这次点击不是新的受理，
 			 * 回 `ok: false / in-progress` 由 HTTP 层给 409。假受理会让用户以为又开了一次

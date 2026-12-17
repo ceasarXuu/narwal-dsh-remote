@@ -208,6 +208,13 @@ test('the current version survives an unreachable bridge instead of the block va
 	assert.equal(box.props.disabled, true, 'an unreachable bridge also disables the switch')
 })
 
+test('initial pending load before first snapshot does not expose legacy update controls', () => {
+	const { update: tree } = renderUpdate({ UpdateSection: [null, false, false] }, { clientVersion: '0.6.9' })
+	assert.equal(nodesOf(tree).some(node => node.type === 'button' || node.type === 'input'), false)
+	const hosted = update({ ...IDLE, status: 'host-managed', hostManaged: true, autoUpdate: false, autoUpdateLocked: true })
+	assert.equal(hosted.nodes.some(node => node.type === 'button' || node.type === 'input'), false)
+})
+
 test('a bridge that goes offline after a successful load hides every stale action', () => {
 	/*
 	 * 复核问题：先成功读到 available、随后桥断开（DSH 重启或进程退出）时，

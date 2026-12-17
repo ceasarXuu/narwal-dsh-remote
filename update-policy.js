@@ -7,6 +7,90 @@
 import { newerVersion } from './runtime-updates.js'
 
 export const PACKAGE = 'narwal-dsh-remote'
+export const OFFICIAL_PLUGIN_UPDATES_DSH_VERSION = '0.3.0-rc.1'
+
+const POLICY_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/
+
+function parsePolicySemver(version) {
+	if (typeof version !== 'string') return null
+	const m = POLICY_SEMVER_RE.exec(version.trim())
+	if (!m) return null
+	return {
+		major: Number(m[1]),
+		minor: Number(m[2]),
+		patch: Number(m[3]),
+		prerelease: m[4] ? m[4].split('.').map(part => (/^\d+$/.test(part) ? Number(part) : part)) : null,
+	}
+}
+
+export function comparePolicySemver(a, b) {
+	const pa = parsePolicySemver(a)
+	const pb = parsePolicySemver(b)
+	if (!pa || !pb) return null
+	for (const key of ['major', 'minor', 'patch']) {
+		if (pa[key] !== pb[key]) return pa[key] > pb[key] ? 1 : -1
+	}
+	if (!pa.prerelease && !pb.prerelease) return 0
+	if (!pa.prerelease) return 1
+	if (!pb.prerelease) return -1
+	const len = Math.max(pa.prerelease.length, pb.prerelease.length)
+	for (let i = 0; i < len; i += 1) {
+		if (i >= pa.prerelease.length) return -1
+		if (i >= pb.prerelease.length) return 1
+		const left = pa.prerelease[i]
+		const right = pb.prerelease[i]
+		if (left === right) continue
+		if (typeof left === 'number' && typeof right === 'number') return left > right ? 1 : -1
+		if (typeof left === 'number') return -1
+		if (typeof right === 'number') return 1
+		return left > right ? 1 : -1
+	}
+	return 0
+}
+
+/**
+ * 新版本 DSH（>= 0.3.0-rc.1 或内置 pluginManager/updateBundle）已由宿主接管插件更新；
+ * Narwal 自建更新体系仅保留对旧版 DSH 的兼容维护，不再面向新版本演进或后台轮询。
+ */
+export function detectHostManagedUpdates({ ctx, dshVersion } = {}) {
+	let gateway
+	try {
+		gateway = typeof ctx?.get === 'function' ? ctx.get('typertGateway') : ctx?.typertGateway
+	} catch { gateway = undefined }
+	const officialMethods = ['pluginManager/updateBundle', 'pluginManager/listVersions']
+	if (gateway) {
+		if (typeof gateway.hasMethod === 'function' && officialMethods.some(name => Boolean(gateway.hasMethod(name)))) {
+			return true
+		}
+		if (gateway.methods instanceof Set && officialMethods.some(name => gateway.methods.has(name))) {
+			return true
+		}
+		if (Array.isArray(gateway.methods) && officialMethods.some(name => gateway.methods.includes(name))) {
+			return true
+		}
+	}
+	let rawVersion = typeof dshVersion === 'string' && dshVersion.trim() ? dshVersion.trim() : undefined
+	if (!rawVersion) {
+		try {
+			const ctxVersion = typeof ctx?.get === 'function' ? ctx.get('dshVersion') : ctx?.dshVersion
+			for (const candidate of [ctxVersion, process.env.DSH_CLIENT_VERSION, process.env.DSH_VERSION]) {
+				if (typeof candidate === 'string' && candidate.trim()) {
+					rawVersion = candidate.trim()
+					break
+				}
+			}
+		} catch {
+			for (const candidate of [process.env.DSH_CLIENT_VERSION, process.env.DSH_VERSION]) {
+				if (typeof candidate === 'string' && candidate.trim()) {
+					rawVersion = candidate.trim()
+					break
+				}
+			}
+		}
+	}
+	const cmp = comparePolicySemver(rawVersion, OFFICIAL_PLUGIN_UPDATES_DSH_VERSION)
+	return cmp !== null && cmp >= 0
+}
 
 /**
  * 开关优先级：显式 Cordis 布尔 > 面板持久值 > 默认开。

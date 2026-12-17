@@ -114,8 +114,9 @@ async function pluginUpdateRequest(bridge, req, res, corsHeaders) {
 	if (body?.action === 'set-auto') {
 		const result = updates.setAuto(body.enabled)
 		if (!result.ok) {
-			const status = result.error === 'locked-by-config' ? 409 : result.error === 'state-unwritable' ? 503 : 400
-			return replyJson(res, noStore, { ok: false, error: result.error }, status)
+			const status = (result.error === 'locked-by-config' || result.error === 'host-managed') ? 409
+				: result.error === 'state-unwritable' ? 503 : 400
+			return replyJson(res, noStore, { ok: false, error: result.error, state: updates.snapshot() }, status)
 		}
 		return replyJson(res, noStore, { ok: true, state: updates.snapshot() })
 	}

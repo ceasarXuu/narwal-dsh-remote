@@ -550,6 +550,7 @@ async function build(ctx, config, runtime) {
 	})
 	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
 	bridge.updates = runtime.updates ?? null
+	bridge.hostManagedUpdates = Boolean(runtime.hostManagedUpdates ?? runtime.updates?.snapshot?.()?.hostManaged)
 	bridge.dshVersion = runtime.dshVersion ?? detectDshVersion(ctx)
 	bridge.pluginVersion = runtime.version ?? null
 	bridge.hostIncompatible = !isHostFloorCompatible(ctx)

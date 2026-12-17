@@ -21,6 +21,7 @@ const clientVersion = __NARWAL_CLIENT_VERSION__
  */
 const ACTION_REASONS = {
 	manual: 'updateActionManual',
+	'host-managed': 'updateActionHostManaged',
 	'locked-by-config': 'updateAutoLocked',
 	'state-unwritable': 'updateActionStateUnwritable',
 	'in-progress': 'updateActionInProgress',
@@ -152,6 +153,7 @@ export function UpdateSection({ port, t }) {
 	const unreachable = offline && !state
 	const version = state?.activeVersion ?? state?.bundleVersion ?? clientVersion ?? ''
 	const status = unreachable ? 'unreachable' : state?.status
+	const hostManaged = state?.hostManaged === true || status === 'host-managed'
 	// Disk alone says nothing about activation. Only compare the installed package's
 	// client version once the Host has loaded that same bootstrap (overlay or not).
 	const installed = state?.installedVersion
@@ -163,6 +165,7 @@ export function UpdateSection({ port, t }) {
 		'up-to-date': t('updateUpToDate'),
 		available: t('updateAvailable').replace('{version}', candidate || ''),
 		manual: t('updateManual').replace('{version}', candidate || ''),
+		'host-managed': t('updateHostManaged'),
 		updating: t('updateUpdating'),
 		updated: t('updateUpdated').replace('{version}', state?.stagedVersion || version),
 		'restart-required': t('updateRestart'),
@@ -210,6 +213,8 @@ export function UpdateSection({ port, t }) {
 	const writeLocked = offline || (status === 'failed' && !retryable) || status === 'restore-failed'
 	const toggleLocked = writeLocked || state?.autoUpdateLocked === true
 
+	const showLegacyControls = Boolean(state) ? !hostManaged : offline
+
 	return React.createElement('section', { style: { marginTop: 24 }, 'aria-label': t('updateTitle') },
 		React.createElement('div', { style: title }, t('updateTitle')),
 		React.createElement('div', { style: { ...card, padding: 16, marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 } },
@@ -219,16 +224,16 @@ export function UpdateSection({ port, t }) {
 				installed && installed !== version
 					? React.createElement('span', { style: sub }, `${t('updateInstalledVersion')} ${installed}`) : null,
 				React.createElement('span', { style: { ...sub, color: tone } }, note)),
-			React.createElement('label', { style: { ...sub, display: 'flex', alignItems: 'center', gap: 8, cursor: toggleLocked ? 'default' : 'pointer' } },
+			showLegacyControls ? React.createElement('label', { style: { ...sub, display: 'flex', alignItems: 'center', gap: 8, cursor: toggleLocked ? 'default' : 'pointer' } },
 				React.createElement('input', {
 					type: 'checkbox',
 					checked: state?.autoUpdate === true,
 					disabled: busy || toggleLocked,
 					onChange: (event) => { void post({ action: 'set-auto', enabled: event.target.checked }) },
 				}),
-				t('updateAuto')),
-			state?.autoUpdateLocked ? React.createElement('div', { style: sub }, t('updateAutoLocked')) : null,
-			React.createElement('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+				t('updateAuto')) : null,
+			showLegacyControls && state?.autoUpdateLocked ? React.createElement('div', { style: sub }, t('updateAutoLocked')) : null,
+			showLegacyControls ? React.createElement('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
 				React.createElement('button', {
 					type: 'button', style: btn, disabled: working || writeLocked,
 					onClick: () => { void post({ action: 'check' }) },
@@ -236,5 +241,5 @@ export function UpdateSection({ port, t }) {
 				canApply ? React.createElement('button', {
 					type: 'button', style: btn, disabled: working || writeLocked,
 					onClick: () => { void post({ action: 'apply' }) },
-				}, t('updateApply')) : null)))
+				}, t('updateApply')) : null) : null))
 }

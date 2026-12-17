@@ -101,6 +101,8 @@ var en = {
   updateActionNotStarted: "The update did not start because the panel could not finish its request. Try again.",
   updateRolledBack: "The new version could not start. The previous version is running again.",
   updateRestoreFailed: "The new version could not start and the previous one could not be restored. Reinstall Narwal from DSH.",
+  updateHostManaged: "Updates are managed by DeepSeek Harness Plugin Manager. Check and install updates in DSH Settings \u2192 Plugins.",
+  updateActionHostManaged: "Updates are managed by DeepSeek Harness Plugin Manager.",
   compatCoreTitle: "DeepSeek Harness upgrade required",
   compatCoreDesc: "This DeepSeek Harness version ({current}) is too old for Narwal remote connections. Please upgrade DeepSeek Harness to v{min} or later (this is a DSH desktop upgrade, not a Narwal plugin update).",
   compatDegradedTitle: "Some features require a newer DeepSeek Harness",
@@ -172,6 +174,8 @@ var zh = {
   updateActionNotStarted: "\u9762\u677F\u6CA1\u80FD\u628A\u8BF7\u6C42\u53D1\u5B8C\uFF0C\u66F4\u65B0\u6CA1\u6709\u5F00\u59CB\u3002\u8BF7\u91CD\u8BD5\u3002",
   updateRolledBack: "\u65B0\u7248\u672C\u65E0\u6CD5\u542F\u52A8\uFF0C\u5DF2\u6062\u590D\u4E0A\u4E00\u4E2A\u7248\u672C\u3002",
   updateRestoreFailed: "\u65B0\u7248\u672C\u65E0\u6CD5\u542F\u52A8\uFF0C\u65E7\u7248\u672C\u4E5F\u6CA1\u80FD\u6062\u590D\uFF0C\u8BF7\u5728 DSH \u91CC\u91CD\u65B0\u5B89\u88C5 Narwal\u3002",
+  updateHostManaged: "\u5DF2\u7531 DeepSeek Harness \u63D2\u4EF6\u7BA1\u7406\u7EDF\u4E00\u8D1F\u8D23\u66F4\u65B0\uFF0C\u8BF7\u5728 DSH\u300C\u8BBE\u7F6E \u2192 \u63D2\u4EF6\u300D\u4E2D\u68C0\u67E5\u4E0E\u66F4\u65B0\u3002",
+  updateActionHostManaged: "\u66F4\u65B0\u5DF2\u7531 DeepSeek Harness \u63D2\u4EF6\u7BA1\u7406\u63A5\u7BA1\u3002",
   compatCoreTitle: "\u9700\u8981\u5347\u7EA7 DeepSeek Harness \u684C\u9762\u7AEF",
   compatCoreDesc: "\u5F53\u524D DeepSeek Harness\uFF08{current}\uFF09\u7248\u672C\u8FC7\u4F4E\uFF0C\u6682\u65E0\u6CD5\u63D0\u4F9B Narwal \u8FDC\u7A0B\u8FDE\u63A5\u3002\u8BF7\u5347\u7EA7 DeepSeek Harness \u81F3 v{min} \u6216\u66F4\u9AD8\u7248\u672C\uFF08\u9700\u5347\u7EA7 DSH \u684C\u9762\u7AEF\u672C\u4F53\uFF0C\u800C\u975E\u4EC5\u66F4\u65B0 Narwal \u63D2\u4EF6\uFF09\u3002",
   compatDegradedTitle: "\u90E8\u5206\u80FD\u529B\u9700\u8981\u5347\u7EA7 DeepSeek Harness",
@@ -296,6 +300,7 @@ var import_react2 = __toESM(require("react"), 1);
 var clientVersion = narwalClientVersion;
 var ACTION_REASONS = {
   manual: "updateActionManual",
+  "host-managed": "updateActionHostManaged",
   "locked-by-config": "updateAutoLocked",
   "state-unwritable": "updateActionStateUnwritable",
   "in-progress": "updateActionInProgress",
@@ -389,6 +394,7 @@ function UpdateSection({ port, t }) {
   const unreachable = offline && !state;
   const version = state?.activeVersion ?? state?.bundleVersion ?? clientVersion ?? "";
   const status = unreachable ? "unreachable" : state?.status;
+  const hostManaged = state?.hostManaged === true || status === "host-managed";
   const installed = state?.installedVersion;
   const staleInterface = Boolean(clientVersion && installed) && state.bundleVersion === installed && installed !== clientVersion;
   const candidate = state?.candidateVersion ?? state?.manualVersion;
@@ -397,6 +403,7 @@ function UpdateSection({ port, t }) {
     "up-to-date": t("updateUpToDate"),
     available: t("updateAvailable").replace("{version}", candidate || ""),
     manual: t("updateManual").replace("{version}", candidate || ""),
+    "host-managed": t("updateHostManaged"),
     updating: t("updateUpdating"),
     updated: t("updateUpdated").replace("{version}", state?.stagedVersion || version),
     "restart-required": t("updateRestart"),
@@ -419,6 +426,7 @@ function UpdateSection({ port, t }) {
   const retryable = state?.errorCode === "start-aborted";
   const writeLocked = offline || status === "failed" && !retryable || status === "restore-failed";
   const toggleLocked = writeLocked || state?.autoUpdateLocked === true;
+  const showLegacyControls = Boolean(state) ? !hostManaged : offline;
   return import_react2.default.createElement(
     "section",
     { style: { marginTop: 24 }, "aria-label": t("updateTitle") },
@@ -434,7 +442,7 @@ function UpdateSection({ port, t }) {
         installed && installed !== version ? import_react2.default.createElement("span", { style: sub }, `${t("updateInstalledVersion")} ${installed}`) : null,
         import_react2.default.createElement("span", { style: { ...sub, color: tone } }, note)
       ),
-      import_react2.default.createElement(
+      showLegacyControls ? import_react2.default.createElement(
         "label",
         { style: { ...sub, display: "flex", alignItems: "center", gap: 8, cursor: toggleLocked ? "default" : "pointer" } },
         import_react2.default.createElement("input", {
@@ -446,9 +454,9 @@ function UpdateSection({ port, t }) {
           }
         }),
         t("updateAuto")
-      ),
-      state?.autoUpdateLocked ? import_react2.default.createElement("div", { style: sub }, t("updateAutoLocked")) : null,
-      import_react2.default.createElement(
+      ) : null,
+      showLegacyControls && state?.autoUpdateLocked ? import_react2.default.createElement("div", { style: sub }, t("updateAutoLocked")) : null,
+      showLegacyControls ? import_react2.default.createElement(
         "div",
         { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
         import_react2.default.createElement("button", {
@@ -467,7 +475,7 @@ function UpdateSection({ port, t }) {
             void post({ action: "apply" });
           }
         }, t("updateApply")) : null
-      )
+      ) : null
     )
   );
 }

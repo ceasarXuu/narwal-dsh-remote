@@ -12,6 +12,7 @@ import * as ws from 'ws'
 import { bootRuntime } from './bootstrap-runtime.js'
 import { createPluginUpdates } from './plugin-updates.js'
 import { createRuntimeUpdates } from './runtime-updates.js'
+import { detectHostManagedUpdates } from './update-policy.js'
 import { createUpdateScheduler } from './update-scheduler.js'
 
 const IMPL = fileURLToPath(new URL('./impl.js', import.meta.url))
@@ -19,6 +20,28 @@ const manifest = JSON.parse(readFileSync(new URL('./package.json', import.meta.u
 const STATUS_DIR = join(process.env.NARWAL_PROFILE_HOME || process.env.DSH_HOME || join(homedir(), '.dsh'), 'narwal-server')
 const UPDATE_DIR = join(STATUS_DIR, 'runtime')
 const require = createRequire(import.meta.url)
+
+function detectBootstrapDshVersion(ctx) {
+	try {
+		const ctxVersion = typeof ctx?.get === 'function' ? ctx.get('dshVersion') : ctx?.dshVersion
+		for (const candidate of [ctxVersion, process.env.DSH_CLIENT_VERSION, process.env.DSH_VERSION]) {
+			if (typeof candidate === 'string' && candidate.trim()) return candidate.trim()
+		}
+	} catch { /* ignore */ }
+	try {
+		const profileDir = typeof ctx?.get === 'function' ? ctx.get('profileContext')?.dir : ctx?.profileContext?.dir
+		if (typeof profileDir === 'string' && profileDir.trim()) {
+			const profileReq = createRequire(join(profileDir, 'package.json'))
+			const pkg = profileReq('@deepseek-ai/dsh-base/package.json')
+			if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+		}
+	} catch { /* ignore */ }
+	try {
+		const pkg = require('@deepseek-ai/dsh-base/package.json')
+		if (typeof pkg?.version === 'string' && pkg.version.trim()) return pkg.version.trim()
+	} catch { /* ignore */ }
+	return undefined
+}
 
 async function maidDependencies() {
 	try {
@@ -91,7 +114,9 @@ export async function apply(ctx, config) {
 	}
 	const bundled = { version: manifest.version, entry: IMPL }
 	const development = manifest.private === true
-	const updates = development ? null : createRuntimeUpdates(UPDATE_DIR, bundled.version)
+	const bootstrapDshVersion = detectBootstrapDshVersion(ctx)
+	const hostManagedUpdates = detectHostManagedUpdates({ ctx, dshVersion: bootstrapDshVersion })
+	const updates = (development || hostManagedUpdates) ? null : createRuntimeUpdates(UPDATE_DIR, bundled.version)
 	const maid = await maidDependencies()
 	const bundledNoiseDirectory = fileURLToPath(new URL('./vendor/relay-crypto', import.meta.url))
 	// 支持多平台 prebuilds/<platform>-<arch>/narwal_noise.node（公开 npm 包）以及旧单文件布局；
@@ -150,6 +175,8 @@ export async function apply(ctx, config) {
 		try {
 			const handle = await release.start(ctx, { ...config, port }, {
 				ws, maid, bundledNoiseDirectory, requireNative, version: release.version,
+				dshVersion: bootstrapDshVersion,
+				hostManagedUpdates,
 				updates: updatesController,
 				registerStop(stop) { dispose = stop },
 			})
@@ -182,6 +209,7 @@ export async function apply(ctx, config) {
 		config,
 		directory: UPDATE_DIR,
 		bundledVersion: bundled.version,
+		hostManaged: hostManagedUpdates,
 		/* 真实运行版本按当下读：启动对账不能信状态文件里那份可能撒谎的记录。 */
 		currentVersion: () => current?.version ?? bundled.version,
 		log,
@@ -249,7 +277,7 @@ export async function apply(ctx, config) {
 	 * 所以用不吞错的 `enqueueStrict` 并把它 await 出去，让关键失败传播给宿主。
 	 */
 	await enqueueStrict(async () => {
-		const cached = updates?.installed() ?? { releases: [] }
+		const cached = hostManagedUpdates ? { releases: [] } : (updates?.installed() ?? { releases: [] })
 		rejectedVersion = cached.rejected
 		const booted = await bootRuntime({
 			releases: cached.releases,
@@ -268,22 +296,26 @@ export async function apply(ctx, config) {
 			updateStatus = 'rolled-back'
 			updates?.remember(current, previousRelease, rejectedVersion)
 		}
-		/*
-		 * 启动对账之前先**发布已发生的回退事实**：缓存里的新版起不来、已经回到旧版时，
-		 * `update.json` 里还留着上一次成功写下的 `updated / stagedVersion`。对账只比对
-		 * 磁盘与运行版本，回退之后两者相等，于是它会把那条早已过时的「已更新」原样
-		 * 保留下来，面板继续宣称一个根本没在跑的版本。`reportBoot()` 把已知事实写进去，
-		 * 对账随后才对得上。
-		 *
-		 * `dropped` 是另一种回退事实：`installed()` 的预过滤把整条 overlay 滤掉了，
-		 * `bootRuntime` 从头到尾没见过它，所以它自己的 `rejected` 是空的。少了这一项，
-		 * 同一份 `updated / 0.6.6` 在缓存版本被篡改后会被继续当真。
-		 */
-		updatesController.reportBoot({
-			rejected: booted.rejected, dropped: cached.dropped, rolledBack: booted.rolledBack,
-		})
-		/* 启动对账：上次没做完的事务在这里收敛成明确状态。 */
-		updatesController.reconcile()
+		if (!hostManagedUpdates) {
+			/*
+			 * 启动对账之前先**发布已发生的回退事实**：缓存里的新版起不来、已经回到旧版时，
+			 * `update.json` 里还留着上一次成功写下的 `updated / stagedVersion`。对账只比对
+			 * 磁盘与运行版本，回退之后两者相等，于是它会把那条早已过时的「已更新」原样
+			 * 保留下来，面板继续宣称一个根本没在跑的版本。`reportBoot()` 把已知事实写进去，
+			 * 对账随后才对得上。
+			 *
+			 * `dropped` 是另一种回退事实：`installed()` 的预过滤把整条 overlay 滤掉了，
+			 * `bootRuntime` 从头到尾没见过它，所以它自己的 `rejected` 是空的。少了这一项，
+			 * 同一份 `updated / 0.6.6` 在缓存版本被篡改后会被继续当真。
+			 */
+			updatesController.reportBoot({
+				rejected: booted.rejected, dropped: cached.dropped, rolledBack: booted.rolledBack,
+			})
+			/* 启动对账：上次没做完的事务在这里收敛成明确状态。 */
+			updatesController.reconcile()
+		} else {
+			updateStatus = updatesController.reconcile().status
+		}
 		report()
 	}).catch(async error => {
 		stopped = true
@@ -294,14 +326,14 @@ export async function apply(ctx, config) {
 		writeStatus({ ok: false, version: current?.version, impl: current?.entry ?? IMPL, update: updateStatus, failedVersion: rejectedVersion })
 		throw error
 	})
-	scheduler.arm()
+	if (!hostManagedUpdates) scheduler.arm()
 	ctx.on('loader/volatile-update', () => {
 		/*
 		 * volatile 变化意味着 Cordis 配置被重新读到：端口可能要换，自动检查的显式值
 		 * 也可能刚被设上或撤掉。两件事都要重新对齐——只重绑端口会让排程停留在
 		 * 变更之前的决定上（配置关掉了却还在定时检查，或配置打开了却一条链都没有）。
 		 */
-		scheduler?.sync()
+		if (!hostManagedUpdates) scheduler?.sync()
 		void enqueue(async () => {
 			if (!current || current.port === configuredPort()) return
 			await switchRuntime(current)
