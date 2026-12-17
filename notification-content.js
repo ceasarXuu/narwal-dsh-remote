@@ -127,7 +127,7 @@ export function taskTurnNotices(ctx, emit) {
 
 export function sendLegacyNotice(bridge, payload) {
 	for (const device of bridge.devices.values()) {
-		if (!device.active && device.peer && device.socket !== bridge.relay?.socket && !device.pushLocal) {
+		if (device.peer && !device.disposed && device.socket !== bridge.relay?.socket) {
 			bridge.send(device, { event: 'narwal/notification', payload })
 		}
 	}

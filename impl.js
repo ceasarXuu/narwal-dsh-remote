@@ -323,8 +323,8 @@ class NarwalBridge {
 			})
 		}
 		listen('session/event', taskTurnNotices(this.ctx, payload => {
+			sendLegacyNotice(this, payload)
 			this.push?.publish(payload)
-			if (payload.kind === 'task-complete') sendLegacyNotice(this, payload)
 		}), { global: true })
 		if (this.push) listenForPushRequests(this, listen)
 	}
@@ -441,7 +441,6 @@ class NarwalBridge {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
 			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(),
 			terminalSubscriptions: new Map(), terminalUnsubEpochs: new Map(), explicitTerminalSubs: false, connectedAt: Date.now(),
-			...this.push?.localDevice(tokenRecord.pushForeground, tokenRecord.pushTaskActions),
 		}
 		this.devices.set(sessionId, device)
 		this.refreshQuestionWatcher()
@@ -463,7 +462,7 @@ class NarwalBridge {
 				customHostName: hostMeta.customDeviceName, hostname: hostname(), platform: process.platform,
 				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, workspaceFollowRevision: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
-				push: device.pushLocal === true, liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
+				push: Boolean(transport && this.push), pushSink: Boolean(transport && this.push), liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
 				maidSessionId: maidReady ? this.ctx.get('maidConversation')?.sessionId : undefined,
 			},
 		}, { compress: false })

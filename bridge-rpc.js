@@ -152,7 +152,7 @@ export function handleDeviceFrame(bridge, device, text) {
 		bridge.setDeviceActive(device, id, args.active, args.lazyAvatar === true)
 		return
 	}
-	if (ns === 'narwal' && (LIVE_ACTIVITY_METHODS.has(method) || ['pushEnroll', 'pushPresence', 'pushClaim'].includes(method))
+	if (ns === 'narwal' && (LIVE_ACTIVITY_METHODS.has(method) || method === 'setPushSink')
 		&& request?.stream !== true) {
 		const reply = value => bridge.send(device, { id, ok: true, value }, { unary: true, compress: false })
 		void Promise.resolve().then(() => bridge.push?.handle(device, method, args) ?? false)

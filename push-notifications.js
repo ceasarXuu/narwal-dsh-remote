@@ -1,11 +1,10 @@
 import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto'
 import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { notificationPreview, notificationTitles } from './notification-content.js?push'
+import { notificationPreview, notificationTitles, sendLegacyNotice } from './notification-content.js'
 import { LIVE_ACTIVITY_METHODS, LiveActivities } from './live-activities.js'
 
 const hex = (value, size) => typeof value === 'string' && value.length === size && /^[a-f0-9]+$/.test(value)
-const digest = value => createHash('sha256').update(value).digest('hex')
 const derive = (seed, purpose) => createHmac('sha256', Buffer.from(seed, 'hex')).update(purpose).digest('hex')
 const expiry = 120
 const PREVIEW_DOMAIN = 'narwal/push/preview/v1'
@@ -13,15 +12,32 @@ const PREVIEW_MAX_LENGTH = 1_600
 const PREVIEW_ENVELOPE_MAX_LENGTH = 3_200
 const PREVIEW_SOURCE_MAX_LENGTH = 2_048
 const taskKinds = new Set(['task-complete', 'agent-question', 'task-failed', 'tool-approval'])
+const APPROVED_PUSH_HOSTS = new Set(['astropath.work', 'relay-us.astropath.work'])
 
-function credentials(record) {
-	const { seed } = record
+function normalizeSinkOrigin(value) {
+	if (typeof value !== 'string' || !value) return null
+	try {
+		const url = new URL(value)
+		if (url.pathname !== '/' || url.search || url.hash) return null
+		if (url.protocol === 'https:' && APPROVED_PUSH_HOSTS.has(url.hostname)) return url.origin
+		if (url.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port) return url.origin
+		return null
+	} catch {
+		return null
+	}
+}
+
+function parseSink(raw) {
+	if (!raw || typeof raw !== 'object') return null
+	const url = normalizeSinkOrigin(raw.url)
+	if (!url || !hex(raw.binding, 32) || !hex(raw.token, 64) || !hex(raw.seal, 64)) return null
+	if (raw.previewKey !== undefined && !hex(raw.previewKey, 64)) return null
 	return {
-		binding: derive(seed, 'narwal/push/binding').slice(0, 32),
-		phone: derive(seed, 'narwal/push/phone'),
-		desktop: derive(seed, 'narwal/push/desktop'),
-		seal: derive(seed, 'narwal/push/seal'),
-		previewKey: derive(seed, PREVIEW_DOMAIN),
+		url,
+		binding: raw.binding,
+		token: raw.token,
+		seal: raw.seal,
+		...(raw.previewKey ? { previewKey: raw.previewKey } : {}),
 	}
 }
 
@@ -59,119 +75,76 @@ function load(file) {
 		const stat = lstatSync(file)
 		if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Unsafe push state permissions')
 		const data = JSON.parse(readFileSync(file, 'utf8'))
-		if (data?.format !== 1 || !Array.isArray(data.bindings) || !Array.isArray(data.events)) throw new Error('Invalid push state')
-		return { bindings: new Map(data.bindings), events: new Map(data.events) }
+		if (data?.format !== 2 || !Array.isArray(data.sinks) || !Array.isArray(data.events)) throw new Error('Invalid push state')
+		const sinks = new Map()
+		for (const entry of data.sinks) {
+			if (!Array.isArray(entry) || typeof entry[0] !== 'string') continue
+			const parsed = parseSink(entry[1])
+			if (parsed) sinks.set(entry[0], parsed)
+		}
+		return { sinks, events: new Map(data.events) }
 	} catch (error) {
 		if (error?.code !== 'ENOENT') throw error
-		return { bindings: new Map(), events: new Map() }
+		return { sinks: new Map(), events: new Map() }
 	}
 }
 
 export class PushNotifications {
-	constructor({ ctx, url, clientUrl, admission, directory, pairings, devices, send, log }) {
-		this.url = url
-		this.clientUrl = clientUrl
-		this.admission = admission
+	constructor({ ctx, directory, pairings, log }) {
 		this.pairings = pairings
-		this.devices = devices
-		this.send = send
 		this.log = log
-		this.file = join(directory, 'push-v1.json')
+		this.file = join(directory, 'push-sinks-v2.json')
 		Object.assign(this, load(this.file))
-		this.offers = new Map()
 		this.liveActivities = new LiveActivities(ctx, {
-			binding: id => this.bindings.get(id),
-			bindings: () => this.bindings,
-			set: (id, activity) => {
-				const record = this.bindings.get(id)
-				if (record && !record.revoked && record.activity !== activity) {
-					this.save(new Map(this.bindings).set(id, { ...record, activity }))
-				}
-			},
-			paired: id => Boolean(this.pairings().paired(id) && !this.bindings.get(id)?.revoked),
-			provision: id => this.enroll(id),
-			request: (id, path, method, role, data, signal) => {
-				const record = this.bindings.get(id)
-				if (!record || record.revoked) return 410
-				const keys = credentials(record)
-				return this.request(keys.binding, path, method, keys[role], data, signal)
-			},
+			binding: () => undefined,
+			bindings: () => new Map(),
+			set: () => {},
+			paired: id => Boolean(this.pairings().paired(id) && this.sinks.has(id)),
+			provision: () => null,
+			request: async () => 403,
 		})
 	}
 
 	close() { this.liveActivities.close() }
 
-	save(bindings = this.bindings, events = this.events) {
+	save(sinks = this.sinks, events = this.events) {
 		const tmp = this.file + '.' + randomBytes(8).toString('hex') + '.tmp'
 		try {
-			writeFileSync(tmp, JSON.stringify({ format: 1, bindings: [...bindings], events: [...events] }),
+			writeFileSync(tmp, JSON.stringify({ format: 2, sinks: [...sinks], events: [...events] }),
 				{ mode: 0o600, flag: 'wx', flush: true })
 			renameSync(tmp, this.file)
 		} finally {
 			rmSync(tmp, { force: true })
 		}
-		this.bindings = bindings
+		this.sinks = sinks
 		this.events = events
 	}
 
-	localDevice(foreground, taskActions) {
-		if (typeof foreground !== 'boolean') return
-		return { pushLocal: true, pushTaskActions: taskActions === true, pushUntil: foreground ? Date.now() + 15_000 : 0 }
-	}
-
-	request(binding, suffix, method, token, data, signal) {
+	request(url, binding, suffix, method, token, data) {
 		const timeout = AbortSignal.timeout(5_000)
-		return fetch(this.url + '/v1/bindings/' + binding + suffix, {
-			method, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+		return fetch(url + '/v1/bindings/' + binding + suffix, {
+			method, redirect: 'error', signal: timeout,
 			headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
 			body: data === undefined ? undefined : JSON.stringify(data),
 		}).then(r => r.status)
-	}
-
-	async enroll(id) {
-		if (!this.pairings().paired(id)) return null
-		let record = this.bindings.get(id)
-		if (!record) {
-			record = { seed: randomBytes(32).toString('hex'), enabled: false }
-			this.save(new Map(this.bindings).set(id, record))
-		}
-		const keys = credentials(record)
-		const status = await this.request(keys.binding, '', 'PUT', this.admission, {
-			phoneHash: digest(keys.phone), desktopHash: digest(keys.desktop),
-		})
-		if (status !== 204 || !this.pairings().paired(id)) return null
-		return {
-			binding: keys.binding, registration: keys.phone, seal: keys.seal,
-			url: this.clientUrl, previewKey: keys.previewKey,
-		}
 	}
 
 	handle(device, method, args) {
 		if (!device.transport || !device.peer || !this.pairings().paired(device.tokenId)) return false
 		const id = device.tokenId
 		if (LIVE_ACTIVITY_METHODS.has(method)) return this.liveActivities.handle(id, device.active === true, method, args)
-		if (!device.pushLocal) return false
-		if (method === 'pushEnroll') return this.enroll(id)
-		if (method === 'pushPresence') {
-			const record = this.bindings.get(id)
-			if (typeof args.foreground !== 'boolean') return false
-			if (record) {
-				const enabled = record.enabled || args.registered === true
-				const taskActions = device.pushTaskActions
-				const preview = typeof args.preview === 'boolean' ? args.preview : record.preview === true
-				const previewChanged = typeof args.preview === 'boolean' && preview !== record.preview
-				if (enabled !== record.enabled || taskActions !== Boolean(record.taskActions) || previewChanged) {
-					this.save(new Map(this.bindings).set(id, {
-						...record, enabled, taskActions, ...(typeof args.preview === 'boolean' ? { preview } : {}),
-					}))
-				}
+		if (method !== 'setPushSink') return false
+		if (args?.sink === null) {
+			if (this.sinks.has(id)) {
+				const next = new Map(this.sinks)
+				next.delete(id)
+				this.save(next)
 			}
-			device.pushUntil = args.foreground ? Date.now() + 15_000 : 0
 			return true
 		}
-		const offer = this.offers.get(args.eventKey)
-		if (!offer || offer.device !== device || !(device.pushUntil > Date.now())) return false
-		offer.finish(true)
+		const sink = parseSink(args?.sink ?? args)
+		if (!sink) return false
+		this.save(new Map(this.sinks).set(id, sink))
 		return true
 	}
 
@@ -179,39 +152,30 @@ export class PushNotifications {
 		if (!payload.eventId || typeof payload.sessionId !== 'string' || payload.sessionId.length > 512
 			|| !taskKinds.has(payload.kind)) return
 		for (const pair of this.pairings().list()) {
-			if (pair.phoneKey) void this.deliver(pair.id, payload).catch(() => this.log.warn('Push delivery could not be submitted'))
+			if (pair.phoneKey && this.sinks.has(pair.id)) {
+				void this.deliver(pair.id, payload).catch(() => this.log.warn('Push delivery could not be submitted'))
+			}
 		}
 	}
 
 	async deliver(id, payload) {
 		const time = Date.now()
-		const connected = [...this.devices()].find(value => value.pushLocal && !value.disposed && value.tokenId === id)
-		const device = connected && connected.pushUntil > time ? connected : undefined
-		let record = this.bindings.get(id)
-		if ((payload.kind === 'tool-approval' || payload.kind === 'task-failed')
-			&& !(connected?.pushTaskActions ?? record?.taskActions)) return
-		if (!record?.enabled && !device) return
-		if (!record) {
-			record = { seed: randomBytes(32).toString('hex'), enabled: false }
-			this.save(new Map(this.bindings).set(id, record))
-		}
-		const keys = credentials(record)
+		const sink = this.sinks.get(id)
+		if (!sink || !this.pairings().paired(id)) return
 		const identity = JSON.stringify([payload.kind, payload.sessionId, payload.eventId])
-		const eventKey = derive(keys.seal, identity)
+		const eventKey = derive(sink.seal, identity)
 		if (this.events.has(eventKey)) return
 		const events = new Map([...this.events].filter(([, recorded]) => time - recorded < 86_400_000))
 		if (events.size >= 16_384) return
-		// The journal is written before either side can produce a visible notification.
-		this.save(this.bindings, events.set(eventKey, time))
-		if (device && await this.offer(device, eventKey, payload)) return
-		if (!record.enabled || !this.pairings().paired(id) || Date.now() >= time + expiry * 1_000) return
-		const envelope = sealLink(keys.seal, payload)
+		this.save(this.sinks, events.set(eventKey, time))
+		if (!this.pairings().paired(id) || Date.now() >= time + expiry * 1_000) return
+		const envelope = sealLink(sink.seal, payload)
 		const expiresAt = Math.floor(time / 1_000) + expiry
 		let preview
-		if (record.preview === true) {
+		if (sink.previewKey) {
 			const content = previewContent(payload)
 			if (content) {
-				preview = sealPreview(keys.previewKey, keys.binding, eventKey, content)
+				preview = sealPreview(sink.previewKey, sink.binding, eventKey, content)
 				if (preview.length > PREVIEW_MAX_LENGTH
 					|| preview.length + envelope.length > PREVIEW_ENVELOPE_MAX_LENGTH) {
 					preview = undefined
@@ -219,52 +183,30 @@ export class PushNotifications {
 			}
 		}
 		const data = { eventKey, envelope, expiresAt, ...(preview ? { preview } : {}) }
-		let status = await this.request(keys.binding, '/deliveries', 'POST', keys.desktop, data)
+		let status = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, data)
 		if (status === 422 && preview) {
 			// Older gateways reject the preview field before admitting the delivery.
-			status = await this.request(keys.binding, '/deliveries', 'POST', keys.desktop, { eventKey, envelope, expiresAt })
+			status = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, { eventKey, envelope, expiresAt })
+		}
+		if (status === 410 && this.sinks.get(id)?.binding === sink.binding) {
+			const next = new Map(this.sinks)
+			next.delete(id)
+			this.save(next)
+			return
 		}
 		if (status !== 202 && status !== 409 && status !== 410) this.log.warn('Push service did not accept a delivery (%d)', status)
 	}
 
-	offer(device, eventKey, notification) {
-		return new Promise(resolve => {
-			const finish = accepted => {
-				clearTimeout(timer)
-				this.offers.delete(eventKey)
-				resolve(accepted)
-			}
-			const timer = setTimeout(() => finish(false), 500)
-			this.offers.set(eventKey, { device, finish })
-			this.send(device, { event: 'narwal/pushOffer', payload: { eventKey, notification } })
-		})
-	}
-
 	revoke(id) {
-		const record = this.bindings.get(id)
-		if (!record) return
-		this.save(new Map(this.bindings).set(id, { ...record, revoked: true, activity: undefined }))
+		if (this.sinks.has(id)) {
+			const next = new Map(this.sinks)
+			next.delete(id)
+			this.save(next)
+		}
 		this.liveActivities.forget(id)
 	}
 
-	flushRevocations() {
-		if (this.revoking) return
-		this.revoking = true
-		void (async () => {
-			for (const [id, record] of this.bindings) {
-				if (!record.revoked || this.pairings().paired(id)) continue
-				try {
-					const keys = credentials(record)
-					const status = await this.request(keys.binding, '', 'DELETE', keys.desktop)
-					if (status === 204 || status === 404) {
-						const remaining = new Map(this.bindings)
-						remaining.delete(id)
-						this.save(remaining)
-					}
-				} catch { /* Retry on the next heartbeat. */ }
-			}
-		})().finally(() => { this.revoking = false })
-	}
+	flushRevocations() {}
 }
 
 export function listenForPushRequests(bridge, listen) {
@@ -277,11 +219,13 @@ export function listenForPushRequests(bridge, listen) {
 		const question = kind === 'agent-question' && Array.isArray(request.questions)
 			? request.questions.find(item => item?.intent?.kind !== 'approval' && typeof item?.question === 'string' && item.question.trim())
 			: undefined
-		bridge.push.publish({
+		const payload = {
 			kind, sessionId: session.id, callId, eventId,
 			...notificationTitles(bridge.ctx, session.id, session),
 			...(question ? { preview: question.question.slice(0, PREVIEW_SOURCE_MAX_LENGTH) } : {}),
-		})
+		}
+		sendLegacyNotice(bridge, payload)
+		bridge.push?.publish(payload)
 	}
 	const options = { global: true, prepend: true }
 	listen('approval/request', (request, next) => {
@@ -297,31 +241,17 @@ export function listenForPushRequests(bridge, listen) {
 		}
 		return next()
 	}, options)
-	bridge.push.liveActivities?.install(listen)
-}
-
-function origin(value) {
-	const url = new URL(value)
-	const loopback = url.hostname === '127.0.0.1' && url.protocol === 'http:'
-	if ((!loopback && url.protocol !== 'https:') || url.href !== url.origin + '/') throw new Error('Invalid push URL')
-	return url.origin
+	bridge.push?.liveActivities?.install(listen)
 }
 
 export function createPushNotifications(bridge) {
-	const file = process.env.NARWAL_PUSH_ADMISSION_FILE
-	const endpoint = process.env.NARWAL_PUSH_URL
-	if (!file || !endpoint || !bridge.relayV2) return
+	if (!bridge.relayV2) return
 	try {
-		const stat = lstatSync(file)
-		if (!stat.isFile() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Unsafe push admission file')
-		const admission = readFileSync(file, 'utf8').trim()
-		if (!hex(admission, 64)) throw new Error('Invalid push admission key')
 		return new PushNotifications({
 			ctx: bridge.ctx,
-			url: origin(endpoint), clientUrl: origin(process.env.NARWAL_PUSH_CLIENT_URL ?? endpoint),
-			admission, directory: bridge.store.dir, log: bridge.log,
-			pairings: () => bridge.relayV2.pairings, devices: () => bridge.devices.values(),
-			send: (device, frame) => bridge.send(device, frame),
+			directory: bridge.store.dir,
+			log: bridge.log,
+			pairings: () => bridge.relayV2.pairings,
 		})
 	} catch { bridge.log.warn('Unable to initialize Narwal Push') }
 }
