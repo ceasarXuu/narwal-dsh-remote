@@ -6,6 +6,7 @@ import { createRemoteTerminalManager } from './remote-terminal.js'
 import { deliverTerminalOutputOverRelay, flushTerminalRelayMeters, isRelayTransport } from './relay-billing-transfer.js'
 import { AttachmentUploads } from './attachment-uploads.js'
 import { configuredTailnetHost, handlePanelRequest } from './bridge-panel.js?websocket-preview'
+import { pairHosts } from './bridge-pairing.js'
 import { handleDeviceFrame } from './bridge-rpc.js?attachment-upload'
 import { createGitHubProjectsInstaller } from './github-projects-install.js'
 import { readDesktopAccount } from './desktop-account.js'
@@ -455,11 +456,16 @@ class NarwalBridge {
 		ws.on('error', () => { /* close follows */ })
 		const maidReady = Boolean(transport && !this.hostIncompatible && !this.maidIncompatible && this.ctx.get('maidConversation'))
 		const hostMeta = this.deviceNameSnapshot()
+		const directLanHosts = transport ? pairHosts(this, this.tailnetHost) : undefined
+		const directLanPort = transport ? (Number(this.config?.port) || 48317) : undefined
 		this.send(device, {
 			event: 'hello',
 			payload: {
 				sessionId, label: device.label, host: hostMeta.deviceName, hostName: hostMeta.deviceName,
 				customHostName: hostMeta.customDeviceName, hostname: hostname(), platform: process.platform,
+				...(directLanHosts?.length ? { lanHosts: directLanHosts } : {}),
+				...(directLanPort ? { lanPort: directLanPort } : {}),
+				...(transport && this.tailnetHost ? { tailnetHost: this.tailnetHost } : {}),
 				account: active ? this.account : undefined, githubProjects: transport !== 'relay', sessionSummaries: true, filteredSessionControl: true, sessionTranscript: true, summaryGap: 1, workspaceExpansion: true, workspaceFollowRevision: true, compactHeartbeat: true, maid: maidReady, localWeb: Boolean(transport), localWebWire: transport ? 1 : undefined, desktopId: this.store.getDesktopId(),
 				...helloCapabilities(this, transport),
 				push: Boolean(transport && this.push), pushSink: Boolean(transport && this.push), liveActivity: Boolean(transport && this.push?.liveActivities?.enabled),
