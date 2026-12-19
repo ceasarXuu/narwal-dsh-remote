@@ -98,13 +98,29 @@ export class PushNotifications {
 		this.log = log
 		this.file = join(directory, 'push-sinks-v2.json')
 		Object.assign(this, load(this.file))
+		this.activities = new Map()
 		this.liveActivities = new LiveActivities(ctx, {
-			binding: () => undefined,
-			bindings: () => new Map(),
-			set: () => {},
+			binding: id => this.sinks.has(id) ? { activity: this.activities.get(id), revoked: false } : undefined,
+			bindings: () => new Map([...this.sinks.keys()].map(id => [id, { activity: this.activities.get(id), revoked: false }])),
+			set: (id, activity) => {
+				if (activity) this.activities.set(id, activity)
+				else this.activities.delete(id)
+			},
 			paired: id => Boolean(this.pairings().paired(id) && this.sinks.has(id)),
-			provision: () => null,
-			request: async () => 403,
+			provision: id => Boolean(this.sinks.get(id)),
+			request: async (id, suffix, method, role, data, signal) => {
+				if (role !== 'desktop') return 403
+				const sink = this.sinks.get(id)
+				if (!sink) return 403
+				const timeout = signal
+					? AbortSignal.any([signal, AbortSignal.timeout(5_000)])
+					: AbortSignal.timeout(5_000)
+				return fetch(sink.url + '/v1/bindings/' + sink.binding + suffix, {
+					method, redirect: 'error', signal: timeout,
+					headers: { Authorization: 'Bearer ' + sink.token, 'Content-Type': 'application/json' },
+					body: data === undefined ? undefined : JSON.stringify(data),
+				}).then(r => r.status)
+			},
 		})
 	}
 
@@ -206,6 +222,7 @@ export class PushNotifications {
 			next.delete(id)
 			this.save(next)
 		}
+		this.activities.delete(id)
 		this.liveActivities.forget(id)
 	}
 
