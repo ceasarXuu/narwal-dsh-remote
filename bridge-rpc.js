@@ -605,6 +605,10 @@ export function handleDeviceFrame(bridge, device, text) {
 		return
 	}
 	if (ns === 'narwal' && READ_ALOUD_METHODS.has(method)) {
+		if (!device.peer || device.tokenId === 'relay') {
+			sendResult({ id, ok: true, value: { kind: 'unavailable', reason: 'not-supported' } })
+			return
+		}
 		void invokeReadAloud(bridge, device, method, args, { isCancelled: () => !isStillCurrent() }).then(value => {
 			sendResult({ id, ok: true, value })
 		}).catch(error => {
@@ -635,6 +639,10 @@ export function handleDeviceFrame(bridge, device, text) {
 		const readList = () => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: device.peer })
 		result = readSessionSummaries(readList, args.knownRevision, Boolean(device.transport && args.encoding === 'gzip-shape'))
 	} else if (ns === 'narwal' && SIDE_CHAT_METHODS.has(method)) {
+		if (!device.peer || device.tokenId === 'relay') {
+			sendResult({ id, ok: true, value: { kind: 'unavailable', reason: 'not-supported' } })
+			return
+		}
 		result = invokeSideChatRpc(bridge, device, method, args)
 	} else if (ns === 'session' && method === 'modelCatalog') {
 		result = invokeModelCatalogCompat(bridge, device, args)
@@ -697,6 +705,10 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		const request = { ...streamArgs.request }
 		delete request.assistantStream
 		streamArgs = { ...streamArgs, request }
+	}
+	if (ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD && (!device.peer || device.tokenId === 'relay')) {
+		bridge.send(device, { id, ok: false, error: { code: 'narwal/read-aloud-unavailable', message: '当前连接不支持语音朗读。' } })
+		return
 	}
 	try {
 		handle = ns === 'narwal' && method === 'userQuestionEvents'

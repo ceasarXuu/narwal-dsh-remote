@@ -150,9 +150,11 @@ export function probeSideChatCapabilities(ctx) {
 	const sidechatService = safeService(ctx, 'sidechat')
 	const hasSidechatFork = Boolean(sidechatService?.fork) || hasGatewayMethod(gateway, 'sidechat/fork')
 	const hasSidechatArchive = Boolean(sidechatService?.archiveUnused) || hasGatewayMethod(gateway, 'sidechat/archiveUnused')
-	const hasCoreFork = typeof gateway?.invoke === 'function' && (
-		hasGatewayMethod(gateway, 'session/fork')
-		|| (typeof gateway.hasMethod !== 'function' && !(gateway.methods instanceof Set) && !Array.isArray(gateway.methods))
+	const sessionController = safeService(ctx, 'sessionController')
+	const hasCoreFork = Boolean(
+		hasSidechatFork
+		|| hasGatewayMethod(gateway, 'session/fork')
+		|| typeof sessionController?.fork === 'function',
 	)
 	return {
 		coreFork: hasCoreFork,

@@ -96,7 +96,16 @@ function collectBase64(chunks) {
 test('hello advertises variants and fidelity uploads only when their backends exist', () => {
 	const dshMeta = {
 		minDshVersion: MIN_DSH_VERSION,
-		dshCapabilities: { remoteTerminal: false, modelCatalog: false, maid: false, workspaceCreate: false, userQuestions: false },
+		dshCapabilities: {
+			remoteTerminal: false,
+			modelCatalog: false,
+			maid: false,
+			workspaceCreate: false,
+			userQuestions: false,
+			readAloud: false,
+			sideChat: false,
+			codeReview: false,
+		},
 	}
 	const bridge = uploads => ({
 		ctx: {},

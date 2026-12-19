@@ -222,9 +222,12 @@ export function buildCompatSnapshot(bridge) {
 	const capabilities = probeDshCapabilities(bridge.ctx, {
 		maidReady: !bridge.maidIncompatible && Boolean(safeService(bridge.ctx, 'maidConversation') && hasMaidSessionServices(bridge.ctx)),
 	})
+	const OPTIONAL_EXTENSION_FEATURES = new Set(['readAloud', 'sideChat', 'codeReview'])
 	const degradedFeatures = hostIncompatible
 		? ['core']
-		: Object.entries(capabilities).filter(([, ok]) => !ok).map(([name]) => name)
+		: Object.entries(capabilities)
+			.filter(([name, ok]) => !ok && !OPTIONAL_EXTENSION_FEATURES.has(name))
+			.map(([name]) => name)
 	const hostManaged = bridge.hostManagedUpdates === true || bridge.updates?.snapshot?.()?.hostManaged === true
 	return {
 		dshVersion,
