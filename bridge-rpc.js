@@ -1,3 +1,6 @@
+import { READ_ALOUD_METHODS, READ_ALOUD_STREAM_METHOD, invokeReadAloud, openReadAloudStream } from './read-aloud.js'
+import { CODE_REVIEW_METHODS, handleCodeReviewRpc } from './code-review.js'
+import { SIDE_CHAT_METHODS, invokeSideChatRpc } from './side-chat.js'
 import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
 import { dshUpgradeError, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
@@ -591,6 +594,32 @@ export function handleDeviceFrame(bridge, device, text) {
 		})
 		return
 	}
+	if (ns === 'narwal' && CODE_REVIEW_METHODS.includes(method)) {
+		if (!device.peer || device.tokenId === 'relay') {
+			sendResult({ id, ok: true, value: { kind: 'unavailable', reason: 'not-supported' } })
+			return
+		}
+		void handleCodeReviewRpc({ ctx: bridge.ctx, deps: bridge.deps, peer: device.peer, method, args })
+			.then(value => sendResult({ id, ok: true, value }))
+			.catch(error => sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/code-review', message: error?.message ?? 'Code review request failed.', details: error?.details ?? {} } }))
+		return
+	}
+	if (ns === 'narwal' && READ_ALOUD_METHODS.has(method)) {
+		void invokeReadAloud(bridge, device, method, args, { isCancelled: () => !isStillCurrent() }).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			sendResult({
+				id,
+				ok: false,
+				error: {
+					code: typeof error?.code === 'string' ? error.code : 'narwal/read-aloud-failed',
+					message: error?.message ?? '语音朗读请求失败。',
+					details: error?.details ?? {},
+				},
+			})
+		})
+		return
+	}
 	let result
 	const transcript = ns === 'session' && method === 'page' ? transcriptRequest(args, ['summary', 'process']) : undefined
 	if (transcript) {
@@ -605,6 +634,8 @@ export function handleDeviceFrame(bridge, device, text) {
 	} else if (ns === 'narwal' && method === 'getSessionSummaries') {
 		const readList = () => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: device.peer })
 		result = readSessionSummaries(readList, args.knownRevision, Boolean(device.transport && args.encoding === 'gzip-shape'))
+	} else if (ns === 'narwal' && SIDE_CHAT_METHODS.has(method)) {
+		result = invokeSideChatRpc(bridge, device, method, args)
 	} else if (ns === 'session' && method === 'modelCatalog') {
 		result = invokeModelCatalogCompat(bridge, device, args)
 	} else if (ns === 'workspace' && method === 'create') {
@@ -670,7 +701,11 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 	try {
 		handle = ns === 'narwal' && method === 'userQuestionEvents'
 			? bridge.deps.openQuestionEvents(device)
-			: await bridge.deps.stream({ namespace: ns, method, args: streamArgs, peer: device.peer })
+			: ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD
+				? await openReadAloudStream(bridge, device, streamArgs, {
+					isCancelled: () => bridge.stopping || device.disposed || !device.active || device.activityRevision !== revision,
+				})
+				: await bridge.deps.stream({ namespace: ns, method, args: streamArgs, peer: device.peer })
 	} catch (error) {
 		if (device.activityRevision !== revision) return
 		bridge.send(device, {

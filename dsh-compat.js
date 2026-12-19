@@ -1,6 +1,8 @@
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
+import { hasCodeReviewCapability } from './code-review.js'
+import { probeSideChatCapabilities } from './side-chat.js'
 export const MIN_DSH_VERSION = '0.2.1-rc.1'
 export const OFFICIAL_PLUGIN_UPDATES_DSH_VERSION = '0.3.0-rc.1'
 export const MAID_SESSION_SERVICES = [
@@ -187,6 +189,10 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 			|| typeof gateway?.onRemoteEvent === 'function'
 			|| typeof connection?.createSharedFetchHandler === 'function',
 		),
+		readAloud: hasGatewayMethod(gateway, ['readAloud/plan', 'readAloud/synthesize', 'readAloud/follow'], false)
+			|| Boolean(safeService(ctx, 'textToSpeech') && safeService(ctx, 'readAloud')),
+		sideChat: probeSideChatCapabilities(ctx).coreFork,
+		codeReview: hasCodeReviewCapability(ctx),
 	}
 }
 

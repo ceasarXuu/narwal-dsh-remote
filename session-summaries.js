@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 
 const SHAPE_FIELDS = new Set([
-	'sessionId', 'parentSessionId', 'updatedAt', 'running', 'blank', 'cwd', 'projections', 'values', 'title', 'tokenUsage',
+	'sessionId', 'parentSessionId', 'origin', 'updatedAt', 'running', 'blank', 'cwd', 'projections', 'values', 'title', 'tokenUsage',
 	'uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens',
 ])
 const MAX_SHAPE_BYTES = 256 * 1024
@@ -15,6 +15,7 @@ export async function readSessionSummaries(readList, knownRevision, gzipShape = 
 		return {
 			sessionId: item.sessionId,
 			parentSessionId: item.parentSessionId,
+			...(item.origin === 'side' || item.origin === 'subagent' || item.origin === 'rewind' ? { origin: item.origin } : {}),
 			updatedAt: item.updatedAt,
 			running: item.running,
 			blank: item.blank,

@@ -1,0 +1,463 @@
+import { isMethodNotFoundError } from './dsh-compat.js'
+
+export const CODE_REVIEW_METHODS = [
+	'codeReviewStatus',
+	'listCodeReviews',
+	'getCodeReviewDetail',
+	'getCodeReviewDiff',
+	'refreshCodeReviews',
+	'stageCodeReviewSession',
+	'trackCodeReview',
+	'postCodeReviewComment',
+]
+
+const VALID_STATES = new Set(['open', 'closed', 'merged'])
+const VALID_ORDERS = new Set(['updated', 'newest', 'oldest'])
+const VALID_LIST_KINDS = ['review-requested', 'authored', 'involved']
+const MAX_URL_LENGTH = 2048
+const MAX_SESSION_ID_LENGTH = 256
+const MAX_COMMENT_LENGTH = 65_536
+const MAX_LIST_ITEMS_PER_BUCKET = 100
+const MAX_LIST_FRAMES = 8
+const MAX_DIFF_FILES = 120
+const MAX_HUNK_LINES = 240
+const MAX_ACTIVITY_ITEMS = 80
+const DEFAULT_TIMEOUT_MS = 25_000
+
+const KNOWN_FORGE_ERRORS = new Set([
+	'forgePanel/unrecognized-url',
+	'forgePanel/not-bound',
+	'forgePanel/stale-head',
+	'forgePanel/action-failed',
+	'forgePanel/action-unknown',
+	'forgePanel/diff-too-large',
+	'forgePanel/diff-failed',
+	'forgePanel/checks-failed',
+	'forgePanel/description-failed',
+	'forgePanel/activity-failed',
+	'forgePanel/review-unsupported',
+	'forgePanel/review-failed',
+	'forgePanel/worktrees-unavailable',
+	'forgePanel/session-busy',
+])
+
+function safeService(ctx, key) {
+	if (!ctx) return undefined
+	if (typeof ctx.get === 'function') {
+		try {
+			return ctx.get(key)
+		} catch {
+			return undefined
+		}
+	}
+	try {
+		return ctx[key]
+	} catch {
+		return undefined
+	}
+}
+
+function codeReviewError(code, message, details = {}) {
+	return Object.assign(new Error(message), { code, details })
+}
+
+export function isSafeForgeUrl(value) {
+	if (typeof value !== 'string') return false
+	const trimmed = value.trim()
+	if (!trimmed || trimmed.length > MAX_URL_LENGTH) return false
+	try {
+		const url = new URL(trimmed)
+		if (url.protocol !== 'https:') return false
+		if (url.username || url.password) return false
+		if (!url.hostname) return false
+		return true
+	} catch {
+		return false
+	}
+}
+
+function requireForgeUrl(value) {
+	if (!isSafeForgeUrl(value)) {
+		throw codeReviewError('narwal/bad-request', '需要有效的 HTTPS 代码审查链接。', { field: 'url' })
+	}
+	return value.trim()
+}
+
+function requireSessionId(value) {
+	const trimmed = typeof value === 'string' ? value.trim() : ''
+	if (!trimmed || trimmed.length > MAX_SESSION_ID_LENGTH) {
+		throw codeReviewError('narwal/bad-request', '缺少有效的会话标识。', { field: 'sessionId' })
+	}
+	return trimmed
+}
+
+function normalizeQuery(args) {
+	const rawStates = Array.isArray(args?.states) ? args.states : ['open']
+	const states = [...new Set(rawStates.filter(s => typeof s === 'string' && VALID_STATES.has(s)))]
+	const order = typeof args?.order === 'string' && VALID_ORDERS.has(args.order) ? args.order : 'updated'
+	const author = typeof args?.author === 'string' && args.author.trim() ? args.author.trim().slice(0, 128) : null
+	let repository = null
+	if (args?.repository && typeof args.repository === 'object') {
+		const host = typeof args.repository.host === 'string' ? args.repository.host.trim() : ''
+		const owner = typeof args.repository.owner === 'string' ? args.repository.owner.trim() : ''
+		const name = typeof args.repository.name === 'string' ? args.repository.name.trim() : ''
+		if (host && owner && name && host.length <= 256 && owner.length <= 128 && name.length <= 256) {
+			repository = { host, owner, name }
+		}
+	}
+	return {
+		repository,
+		states: states.length > 0 ? states : ['open'],
+		order,
+		author,
+	}
+}
+
+function isUnavailableError(error) {
+	if (isMethodNotFoundError(error)) return true
+	const code = typeof error?.code === 'string' ? error.code : ''
+	if (code === 'narwal/dsh-upgrade-required' || code === 'gateway/unknown-namespace' || code === 'gateway/unknown-method') {
+		return true
+	}
+	const message = typeof error?.message === 'string' ? error.message : ''
+	return /\bforgePanel\b[^\n]*(?:not\s+found|unknown|unavailable|not\s+registered)/i.test(message)
+}
+
+function normalizeForgeError(error) {
+	const code = typeof error?.code === 'string' ? error.code : ''
+	if (KNOWN_FORGE_ERRORS.has(code) || code === 'narwal/bad-request') {
+		return codeReviewError(code, error?.message ?? '代码审查请求失败。', error?.details ?? {})
+	}
+	return codeReviewError('narwal/code-review', error?.message ?? '桌面端无法读取代码审查数据。', {
+		causeCode: code || 'unknown',
+	})
+}
+
+export function hasCodeReviewCapability(ctx) {
+	const gateway = safeService(ctx, 'typertGateway')
+	if (safeService(ctx, 'forgePanel')) return true
+	if (!gateway) return false
+	const probes = ['forgePanel/reviewLists', 'forgePanel/providerHosts']
+	if (typeof gateway.hasMethod === 'function') {
+		return probes.some(name => Boolean(gateway.hasMethod(name)))
+	}
+	if (gateway.methods instanceof Set) {
+		return probes.some(name => gateway.methods.has(name))
+	}
+	if (Array.isArray(gateway.methods)) {
+		return probes.some(name => gateway.methods.includes(name))
+	}
+	return false
+}
+
+async function withTimeout(promise, timeoutMs, message = '桌面端读取代码审查数据超时。') {
+	let timer
+	try {
+		return await Promise.race([
+			promise,
+			new Promise((_, reject) => {
+				timer = setTimeout(() => reject(codeReviewError('narwal/timeout', message, { reason: 'timeout' })), timeoutMs)
+				timer.unref?.()
+			}),
+		])
+	} finally {
+		if (timer) clearTimeout(timer)
+	}
+}
+
+async function closeStream(iterator, handle) {
+	try { await iterator?.return?.() } catch { /* ignore */ }
+	try { handle?.dispose?.() } catch { /* ignore */ }
+}
+
+async function readStreamFrames(deps, peer, method, args, { maxFrames = 1, timeoutMs = DEFAULT_TIMEOUT_MS, stopWhen } = {}) {
+	if (typeof deps?.stream !== 'function') {
+		throw codeReviewError('narwal/bridge', 'stream() bridge not wired')
+	}
+	const handle = await withTimeout(
+		deps.stream({ namespace: 'forgePanel', method, args, peer }),
+		timeoutMs,
+	)
+	const iterator = handle?.[Symbol.asyncIterator]?.()
+	if (!iterator) {
+		await closeStream(null, handle)
+		throw codeReviewError('narwal/bridge', `forgePanel/${method} returned no async iterator`)
+	}
+	const frames = []
+	const deadline = Date.now() + timeoutMs
+	try {
+		while (frames.length < maxFrames) {
+			const remaining = Math.max(100, deadline - Date.now())
+			const next = await withTimeout(iterator.next(), remaining)
+			if (next?.done) break
+			frames.push(next.value)
+			if (stopWhen && stopWhen(next.value)) break
+		}
+		return frames
+	} finally {
+		await closeStream(iterator, handle)
+	}
+}
+
+function invokeForge(deps, peer, method, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
+	if (typeof deps?.invoke !== 'function') {
+		return Promise.reject(codeReviewError('narwal/bridge', 'invoke() bridge not wired'))
+	}
+	return withTimeout(
+		deps.invoke({ namespace: 'forgePanel', method, args, peer }),
+		timeoutMs,
+	)
+}
+
+function normalizeSummary(item) {
+	if (!item || typeof item !== 'object') return null
+	const ref = item.ref
+	const repo = ref?.repository
+	if (!repo || typeof repo.owner !== 'string' || typeof repo.name !== 'string' || !Number.isSafeInteger(ref?.number)) {
+		return null
+	}
+	const url = isSafeForgeUrl(item.url) ? item.url.trim() : null
+	if (!url) return null
+	return {
+		ref: {
+			repository: {
+				forge: typeof repo.forge === 'string' ? repo.forge : 'github',
+				host: typeof repo.host === 'string' ? repo.host : '',
+				owner: repo.owner,
+				name: repo.name,
+			},
+			number: ref.number,
+		},
+		state: typeof item.state === 'string' ? item.state : 'open',
+		url,
+		title: typeof item.title === 'string' ? item.title : '',
+		draft: item.draft === true,
+		author: typeof item.author === 'string' ? item.author : null,
+		headSha: typeof item.headSha === 'string' ? item.headSha : null,
+		checksRollup: typeof item.checksRollup === 'string' ? item.checksRollup : 'none',
+		reviewDecision: typeof item.reviewDecision === 'string' ? item.reviewDecision : 'none',
+		viewerReview: item.viewerReview && typeof item.viewerReview === 'object' ? {
+			verdict: typeof item.viewerReview.verdict === 'string' ? item.viewerReview.verdict : 'commented',
+			reviewedSha: typeof item.viewerReview.reviewedSha === 'string' ? item.viewerReview.reviewedSha : null,
+		} : null,
+		viewerRequest: item.viewerRequest && typeof item.viewerRequest === 'object'
+			? { team: typeof item.viewerRequest.team === 'string' ? item.viewerRequest.team : null }
+			: null,
+		updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+		createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
+	}
+}
+
+function normalizeReviewFrame(frame) {
+	const rawHosts = Array.isArray(frame?.hosts) ? frame.hosts : []
+	const hosts = rawHosts.map((entry) => {
+		const rawLists = entry?.lists && typeof entry.lists === 'object' ? entry.lists : {}
+		const lists = {}
+		for (const kind of VALID_LIST_KINDS) {
+			const bucket = rawLists[kind]
+			if (!bucket || typeof bucket !== 'object') continue
+			const rawItems = Array.isArray(bucket.items) ? bucket.items : null
+			const normalized = rawItems
+				? rawItems.slice(0, MAX_LIST_ITEMS_PER_BUCKET).map(normalizeSummary).filter(Boolean)
+				: null
+			lists[kind] = {
+				items: normalized,
+				total: Number.isSafeInteger(bucket.total) ? bucket.total : (normalized?.length ?? 0),
+				truncated: Boolean(bucket.truncated || (rawItems && rawItems.length > MAX_LIST_ITEMS_PER_BUCKET)),
+				...(typeof bucket.error === 'string' ? { error: bucket.error } : {}),
+			}
+		}
+		return {
+			forge: typeof entry?.forge === 'string' ? entry.forge : 'github',
+			host: typeof entry?.host === 'string' ? entry.host : '',
+			viewer: typeof entry?.viewer === 'string' ? entry.viewer : null,
+			signIn: typeof entry?.signIn === 'string' ? entry.signIn : null,
+			lists,
+		}
+	})
+	return {
+		kind: 'lists',
+		hosts,
+		reading: frame?.reading === true,
+		generatedAt: new Date().toISOString(),
+	}
+}
+
+function capDiffFiles(rawDiff) {
+	const files = Array.isArray(rawDiff?.files) ? rawDiff.files : []
+	const truncatedFiles = files.length > MAX_DIFF_FILES
+	let anyHunkTruncated = false
+	const cappedFiles = files.slice(0, MAX_DIFF_FILES).map((file) => {
+		const hunks = Array.isArray(file?.hunks) ? file.hunks : []
+		let remaining = MAX_HUNK_LINES
+		const keptHunks = []
+		for (const hunk of hunks) {
+			if (remaining <= 0) {
+				anyHunkTruncated = true
+				break
+			}
+			const lines = Array.isArray(hunk?.lines) ? hunk.lines : []
+			if (lines.length > remaining) {
+				anyHunkTruncated = true
+				keptHunks.push({ ...hunk, lines: lines.slice(0, remaining), truncated: true })
+				remaining = 0
+			} else {
+				keptHunks.push(hunk)
+				remaining -= lines.length
+			}
+		}
+		return {
+			path: typeof file?.path === 'string' ? file.path : '',
+			previousPath: typeof file?.previousPath === 'string' ? file.previousPath : null,
+			status: typeof file?.status === 'string' ? file.status : 'modified',
+			binary: file?.binary === true,
+			oversized: file?.oversized === true,
+			untracked: file?.untracked === true,
+			submodule: file?.submodule === true,
+			additions: Number.isSafeInteger(file?.additions) ? file.additions : 0,
+			deletions: Number.isSafeInteger(file?.deletions) ? file.deletions : 0,
+			hunks: keptHunks,
+		}
+	})
+	const rawFileUrls = rawDiff?.fileUrls && typeof rawDiff.fileUrls === 'object' ? rawDiff.fileUrls : {}
+	const fileUrls = {}
+	for (const file of cappedFiles) {
+		const candidate = rawFileUrls[file.path]
+		if (isSafeForgeUrl(candidate)) fileUrls[file.path] = candidate
+	}
+	return {
+		kind: 'diff',
+		headSha: typeof rawDiff?.headSha === 'string' ? rawDiff.headSha : null,
+		files: cappedFiles,
+		localAhead: Number.isSafeInteger(rawDiff?.localAhead) ? rawDiff.localAhead : null,
+		fileUrls,
+		truncated: truncatedFiles || anyHunkTruncated,
+	}
+}
+
+function normalizeActivity(raw) {
+	if (!raw || typeof raw !== 'object') return null
+	const items = Array.isArray(raw.items) ? raw.items : []
+	return {
+		items: items.slice(-MAX_ACTIVITY_ITEMS),
+		truncated: Boolean(raw.truncated || items.length > MAX_ACTIVITY_ITEMS),
+		viewerCanComment: raw.viewerCanComment === true,
+	}
+}
+
+export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+	if (!CODE_REVIEW_METHODS.includes(method)) {
+		throw codeReviewError('narwal/bad-request', `未知代码审查方法：${String(method)}`, { method })
+	}
+	if (!peer) {
+		return { kind: 'unavailable', reason: 'not-supported' }
+	}
+	try {
+		switch (method) {
+			case 'codeReviewStatus': {
+				const frames = await readStreamFrames(deps, peer, 'providerHosts', {}, { maxFrames: 1, timeoutMs })
+				const providers = Array.isArray(frames[0]?.providers) ? frames[0].providers : []
+				let reviewRequested = null
+				try {
+					const countFrames = await readStreamFrames(deps, peer, 'reviewCount', {}, { maxFrames: 1, timeoutMs: Math.min(timeoutMs, 8000) })
+					if (typeof countFrames[0]?.reviewRequested === 'number') reviewRequested = countFrames[0].reviewRequested
+				} catch { /* optional */ }
+				return { kind: 'ready', providers, reviewRequested }
+			}
+			case 'listCodeReviews': {
+				const query = normalizeQuery(args)
+				const frames = await readStreamFrames(
+					deps,
+					peer,
+					'reviewLists',
+					{ query },
+					{
+						maxFrames: MAX_LIST_FRAMES,
+						timeoutMs,
+						stopWhen: frame => frame?.reading === false,
+					},
+				)
+				const latest = frames.at(-1)
+				if (!latest) return normalizeReviewFrame({ hosts: [], reading: false })
+				return normalizeReviewFrame(latest)
+			}
+			case 'refreshCodeReviews': {
+				await invokeForge(deps, peer, 'reviewRefresh', {}, timeoutMs)
+				return { kind: 'ok' }
+			}
+			case 'getCodeReviewDetail': {
+				const url = requireForgeUrl(args?.url)
+				const frames = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
+				let changeRequest = frames[0] ?? null
+				if (!changeRequest?.snapshot) {
+					try {
+						await invokeForge(deps, peer, 'reviewPoll', { url }, timeoutMs)
+						const polled = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
+						if (polled[0]) changeRequest = polled[0]
+					} catch { /* keep initial frame */ }
+				}
+				const headSha = typeof changeRequest?.snapshot?.headSha === 'string' ? changeRequest.snapshot.headSha : null
+				const [descriptionResult, activityResult, checksResult] = await Promise.allSettled([
+					invokeForge(deps, peer, 'reviewDescription', { url }, timeoutMs),
+					invokeForge(deps, peer, 'reviewActivity', { url }, timeoutMs),
+					headSha ? invokeForge(deps, peer, 'reviewChecks', { url, headSha }, timeoutMs) : Promise.resolve(null),
+				])
+				return {
+					kind: 'detail',
+					url,
+					ref: changeRequest?.ref ?? null,
+					forge: changeRequest?.forge ?? null,
+					update: changeRequest?.update ?? null,
+					snapshot: changeRequest?.snapshot ?? null,
+					reviewRevision: typeof changeRequest?.reviewRevision === 'number' ? changeRequest.reviewRevision : 0,
+					description: descriptionResult.status === 'fulfilled' ? descriptionResult.value ?? null : null,
+					descriptionError: descriptionResult.status === 'rejected' ? normalizeForgeError(descriptionResult.reason).code : null,
+					activity: activityResult.status === 'fulfilled' ? normalizeActivity(activityResult.value) : null,
+					activityError: activityResult.status === 'rejected' ? normalizeForgeError(activityResult.reason).code : null,
+					checks: checksResult.status === 'fulfilled' ? checksResult.value ?? null : null,
+					checksError: checksResult.status === 'rejected' ? normalizeForgeError(checksResult.reason).code : null,
+				}
+			}
+			case 'getCodeReviewDiff': {
+				const url = requireForgeUrl(args?.url)
+				const frames = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
+				if (!frames[0]?.snapshot) {
+					try {
+						await invokeForge(deps, peer, 'reviewPoll', { url }, timeoutMs)
+					} catch { /* let reviewDiff return exact error */ }
+				}
+				const diff = await invokeForge(deps, peer, 'reviewDiff', { url, commits: null }, timeoutMs)
+				return capDiffFiles(diff)
+			}
+			case 'stageCodeReviewSession': {
+				const sessionId = requireSessionId(args?.sessionId)
+				const url = args?.url === null ? null : requireForgeUrl(args?.url)
+				await invokeForge(deps, peer, 'reviewStage', { sessionId, url }, timeoutMs)
+				return { kind: 'ok', sessionId, url }
+			}
+			case 'trackCodeReview': {
+				const session = requireSessionId(args?.session ?? args?.sessionId)
+				const url = requireForgeUrl(args?.url)
+				await invokeForge(deps, peer, 'track', { session, url }, timeoutMs)
+				return { kind: 'ok', sessionId: session, url }
+			}
+			case 'postCodeReviewComment': {
+				const url = requireForgeUrl(args?.url)
+				const body = typeof args?.body === 'string' ? args.body.trim() : ''
+				if (!body || body.length > MAX_COMMENT_LENGTH) {
+					throw codeReviewError('narwal/bad-request', '评论内容不能为空且不可超过长度限制。', { field: 'body' })
+				}
+				const result = await invokeForge(deps, peer, 'reviewComment', { url, body }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			default:
+				throw codeReviewError('narwal/bad-request', `未知代码审查方法：${String(method)}`)
+		}
+	} catch (error) {
+		if (error?.code === 'narwal/bad-request' || error?.code === 'narwal/timeout') throw error
+		if (isUnavailableError(error)) {
+			return { kind: 'unavailable', reason: 'not-enabled' }
+		}
+		throw normalizeForgeError(error)
+	}
+}
