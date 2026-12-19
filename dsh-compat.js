@@ -265,5 +265,5 @@ export function isMethodNotFoundError(error) {
 	if (/^(?:(?:method|procedure|rpc|route|namespace|handler)[-_]?not[-_]?found|unknown[-_]?(?:method|namespace|route|procedure)|unimplemented|method[-_]?unsupported|err[-_]?method[-_]?not[-_]?found)$/i.test(code)) {
 		return true
 	}
-	return /(?:unknown\s+(?:method|namespace|route|procedure)|(?:method|procedure|route)\b[^\n]*\bnot\s+found|no\s+(?:such\s+)?(?:handler|method|route|procedure)|method\s+not\s+implemented)/i.test(message)
+	return /(?:unknown\s+(?:method|namespace|route|procedure)|(?:method|procedure|route)\b[^\n]*\bnot\s+found|no\s+(?:such\s+)?(?:handler|method|route|procedure)|no\s+active\s+remote\s+method|method\s+not\s+implemented)/i.test(message)
 }
