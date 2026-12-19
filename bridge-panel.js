@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module'
 
 import {
-	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingRequest,
+	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingPinRequest, v2PairingRequest,
 } from './bridge-pairing.js'
 import { buildCompatSnapshot } from './dsh-compat.js'
 import { grantLocalWeb, revokeLocalWeb } from './local-web.js?websocket-preview'
@@ -264,6 +264,11 @@ export async function handlePanelRequest(bridge, req, res) {
 	}
 	if (req.method === 'GET' && ['/v2/qr.svg', '/v2/pairing-uri'].includes(url.pathname)) {
 		try { await v2PairingRequest(bridge, req, res, url, corsHeaders, localPanel) }
+		catch { if (!res.headersSent) res.writeHead(500).end() }
+		return
+	}
+	if (req.method === 'GET' && url.pathname === '/v2/pairing-pin') {
+		try { await v2PairingPinRequest(bridge, req, res, url, corsHeaders, localPanel) }
 		catch { if (!res.headersSent) res.writeHead(500).end() }
 		return
 	}

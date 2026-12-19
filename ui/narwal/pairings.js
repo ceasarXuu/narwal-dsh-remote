@@ -3,6 +3,115 @@ import { bridgeHost } from './bridge.js'
 import { border, sub, title, btn, btnDanger, card } from './styles.js'
 import { UpdateSection } from './update.js'
 
+function formatPinDigits(pin) {
+	const raw = String(pin ?? '').replace(/\D/g, '').slice(0, 6)
+	return raw.length === 6 ? `${raw.slice(0, 3)} ${raw.slice(3)}` : raw
+}
+
+function formatCountdown(remainingMs) {
+	const secs = Math.max(0, Math.ceil(remainingMs / 1000))
+	const mins = Math.floor(secs / 60)
+	const rem = secs % 60
+	return `${mins}:${String(rem).padStart(2, '0')}`
+}
+
+function PairingPinCard({ tokenId, port, t }) {
+	const [state, setState] = useState({ status: 'loading', pin: null, expiresAt: 0, error: null })
+	const [now, setNow] = useState(() => Date.now())
+	const [copied, setCopied] = useState(false)
+	const stopRef = useRef(false)
+	const copyTimerRef = useRef(null)
+
+	const loadPin = useCallback(async (refresh = false) => {
+		setState(prev => ({ ...prev, status: 'loading', error: null }))
+		try {
+			const qs = `id=${encodeURIComponent(tokenId)}${refresh ? '&refresh=1' : ''}`
+			const res = await fetch(`http://${bridgeHost}:${port}/v2/pairing-pin?${qs}`)
+			const body = await res.json().catch(() => null)
+			if (stopRef.current) return
+			if (res.ok && body?.ok && /^\d{6}$/.test(String(body.pin ?? ''))) {
+				setState({ status: 'ready', pin: String(body.pin), expiresAt: Number(body.expiresAt) || (Date.now() + 300_000), error: null })
+				setNow(Date.now())
+				return
+			}
+			setState({
+				status: 'error',
+				pin: null,
+				expiresAt: 0,
+				error: res.status === 429 || body?.error === 'pin-rate-limited' ? 'pinRateLimited' : 'pinUnavailable',
+			})
+		} catch {
+			if (!stopRef.current) {
+				setState({ status: 'error', pin: null, expiresAt: 0, error: 'pinUnavailable' })
+			}
+		}
+	}, [tokenId, port])
+
+	useEffect(() => {
+		stopRef.current = false
+		void loadPin(false)
+		const tick = setInterval(() => setNow(Date.now()), 1000)
+		return () => {
+			stopRef.current = true
+			clearInterval(tick)
+			clearTimeout(copyTimerRef.current)
+		}
+	}, [loadPin])
+
+	const remainingMs = state.status === 'ready' ? state.expiresAt - now : 0
+	const expired = state.status === 'ready' && remainingMs <= 0
+
+	const copyPin = () => {
+		if (!state.pin || expired) return
+		try {
+			void navigator.clipboard?.writeText(state.pin)
+			setCopied(true)
+			clearTimeout(copyTimerRef.current)
+			copyTimerRef.current = setTimeout(() => setCopied(false), 1800)
+		} catch { /* ignore */ }
+	}
+
+	return React.createElement('div', {
+		style: {
+			marginTop: 6,
+			padding: '10px 14px',
+			borderRadius: 10,
+			border,
+			minWidth: 210,
+			display: 'flex',
+			flexDirection: 'column',
+			alignItems: 'center',
+			gap: 6,
+		},
+	},
+	React.createElement('div', { style: sub }, t('pinLabel')),
+	state.status === 'loading'
+		? React.createElement('div', { style: sub }, t('pinLoading'))
+		: state.status === 'ready'
+			? React.createElement(React.Fragment, null,
+				React.createElement('div', {
+					style: {
+						fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+						fontSize: 24,
+						fontWeight: 700,
+						letterSpacing: '0.12em',
+						fontVariantNumeric: 'tabular-nums',
+						opacity: expired ? 0.4 : 1,
+						userSelect: 'all',
+					},
+				}, formatPinDigits(state.pin)),
+				React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+					React.createElement('span', { style: sub },
+						expired ? t('pinExpired') : formatTemplate(t('pinExpiresIn'), { time: formatCountdown(remainingMs) })),
+					!expired
+						? React.createElement('button', { type: 'button', style: btn, onClick: copyPin }, copied ? t('pinCopied') : t('pinCopy'))
+						: null,
+					React.createElement('button', { type: 'button', style: btn, onClick: () => { void loadPin(true) } }, t('pinRefresh'))))
+			: React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+				React.createElement('span', { style: sub }, t(state.error || 'pinUnavailable')),
+				React.createElement('button', { type: 'button', style: btn, onClick: () => { void loadPin(true) } }, t('pinRefresh'))))
+}
+
 function QrBlock(props) {
 	const { token, port, t } = props
 	return React.createElement('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: '8px 16px 20px', textAlign: 'center' } },
@@ -14,6 +123,9 @@ function QrBlock(props) {
 			style: { width: 176, maxWidth: '100%', height: 'auto', aspectRatio: '1 / 1', boxSizing: 'border-box', imageRendering: 'pixelated', background: '#fff', padding: 8, borderRadius: 10 }
 		}),
 		React.createElement('div', { style: sub }, t('scanHint')),
+		token.protocol === 2 && token.expiresAt
+			? React.createElement(PairingPinCard, { tokenId: token.id, port, t })
+			: null,
 		token.expiresAt ? React.createElement('div', { style: sub }, t('codeExpiry')) : null,
 		React.createElement('a', {
 			href: 'https://apps.apple.com/app/id6834545882?ct=dsh_plugin&mt=8',

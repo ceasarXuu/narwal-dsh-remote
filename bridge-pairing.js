@@ -6,8 +6,12 @@ import { isIPv4 } from 'node:net'
 import { hostname, networkInterfaces } from 'node:os'
 
 import { PAIR_ID } from './relay-pairing-store.js'
+import { configuredRelayUrl } from './relay-origin.js'
 
 const MAX_PAIRING_HOSTS = 3
+const PIN_REFRESH_MARGIN_MS = 15_000
+const PIN_FETCH_TIMEOUT_MS = 6_000
+const SIX_DIGIT_PIN = /^\d{6}$/
 const DNS_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
 const TAILNET_DNS = new RegExp(`^${DNS_LABEL}\\.${DNS_LABEL}\\.ts\\.net$`)
 
@@ -104,6 +108,22 @@ export function relaySummary(v2, record) {
 	return { url: legacy.origin, expiresAt: legacy.expiresAt }
 }
 
+function buildV2PairingUri(bridge, id) {
+	const pairing = PAIR_ID.test(id) && bridge.relayV2?.pairings.pending(id)
+	if (!pairing) return { status: 404 }
+	// 冻结/只读装配可能没有身份：没有公钥就没有可扫描的邀请。
+	const publicKey = bridge.relayV2.pairings.identity?.publicKey
+	if (!publicKey) return { status: 503 }
+	const [host, ...alternateHosts] = pairHosts(bridge, bridge.tailnetHost)
+	const params = new URLSearchParams({
+		v: '2', host, port: String(Number(bridge.config?.port) || 48317), id,
+		key: publicKey, secret: pairing.secret, name: bridge.hostLabel(),
+	})
+	for (const alternate of alternateHosts) params.append('hostAlt', alternate)
+	if (bridge.tailnetHost) params.set('tailnetHost', bridge.tailnetHost)
+	return { status: 200, uri: `narwal://pair?${params}` }
+}
+
 /**
  * v2 配对邀请（`narwal://pair?v=2`）。
  *
@@ -112,20 +132,9 @@ export function relaySummary(v2, record) {
  */
 export async function v2PairingRequest(bridge, req, res, url, corsHeaders, local) {
 	if (!local) return res.writeHead(403).end()
-	const id = url.searchParams.get('id')
-	const pairing = PAIR_ID.test(id) && bridge.relayV2?.pairings.pending(id)
-	if (!pairing) return res.writeHead(404).end()
-	// 冻结/只读装配可能没有身份：没有公钥就没有可扫描的邀请。
-	const publicKey = bridge.relayV2.pairings.identity?.publicKey
-	if (!publicKey) return res.writeHead(503).end()
-	const [host, ...alternateHosts] = pairHosts(bridge, bridge.tailnetHost)
-	const params = new URLSearchParams({
-		v: '2', host, port: String(Number(bridge.config?.port) || 48317), id,
-		key: publicKey, secret: pairing.secret, name: bridge.hostLabel(),
-	})
-	for (const alternate of alternateHosts) params.append('hostAlt', alternate)
-	if (bridge.tailnetHost) params.set('tailnetHost', bridge.tailnetHost)
-	const uri = `narwal://pair?${params}`
+	const built = buildV2PairingUri(bridge, url.searchParams.get('id'))
+	if (built.status !== 200) return res.writeHead(built.status).end()
+	const { uri } = built
 	if (url.pathname === '/v2/pairing-uri') return replyJson(res, corsHeaders, { uri })
 	const { toQR } = await loadToqr(bridge)
 	if (bridge.stopping || res.destroyed) return
@@ -134,6 +143,68 @@ export async function v2PairingRequest(bridge, req, res, url, corsHeaders, local
 		'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
 	})
 	res.end(renderQrSvg(data, Math.round(Math.sqrt(data.length)) || 0))
+}
+
+/**
+ * 6 位纯数字配对 PIN 码（#32）：向 Relay 注册一次性短时效 PIN，供手机端免扫码输入配对。
+ *
+ * 仅服务本机回环面板；同一待配对 ID 在有效期内复用缓存，避免面板刷新耗尽 Relay 限额。
+ */
+export async function v2PairingPinRequest(bridge, req, res, url, corsHeaders, local) {
+	if (!local) return res.writeHead(403).end()
+	const id = url.searchParams.get('id') ?? ''
+	const built = buildV2PairingUri(bridge, id)
+	if (built.status !== 200) return res.writeHead(built.status).end()
+	const forceRefresh = url.searchParams.get('refresh') === '1'
+	bridge._pairingPinCache ||= new Map()
+	const now = Date.now()
+	const cached = bridge._pairingPinCache.get(id)
+	if (!forceRefresh && cached && cached.uri === built.uri && cached.expiresAt - now > PIN_REFRESH_MARGIN_MS) {
+		return replyJson(res, corsHeaders, {
+			ok: true,
+			pin: cached.pin,
+			expiresAt: cached.expiresAt,
+			ttlSeconds: Math.max(1, Math.floor((cached.expiresAt - now) / 1000)),
+		})
+	}
+	const relayOrigin = configuredRelayUrl(bridge)
+	if (!relayOrigin) {
+		return replyJson(res, corsHeaders, { ok: false, error: 'pin-unavailable' }, 503)
+	}
+	const fetchImpl = bridge.fetchImpl ?? globalThis.fetch
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), PIN_FETCH_TIMEOUT_MS)
+	try {
+		const response = await fetchImpl(`${relayOrigin}/v3/pairing-pins`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			body: JSON.stringify({ uri: built.uri }),
+			signal: controller.signal,
+		})
+		if (bridge.stopping || res.destroyed) return
+		const payload = await response.json().catch(() => null)
+		if (response.status === 429) {
+			return replyJson(res, corsHeaders, { ok: false, error: 'pin-rate-limited' }, 429)
+		}
+		if (!response.ok || !payload?.ok || !SIX_DIGIT_PIN.test(String(payload.pin ?? ''))) {
+			return replyJson(res, corsHeaders, { ok: false, error: 'pin-unavailable' }, 503)
+		}
+		const ttlSeconds = Number.isFinite(payload.ttlSeconds) && payload.ttlSeconds > 0 ? Math.floor(payload.ttlSeconds) : 300
+		const expiresAt = Number.isFinite(payload.expiresAt) && payload.expiresAt > now ? payload.expiresAt : now + ttlSeconds * 1000
+		const entry = { pin: String(payload.pin), uri: built.uri, expiresAt }
+		bridge._pairingPinCache.set(id, entry)
+		// 顺手回收已过期的缓存项，避免长跑累积
+		for (const [key, item] of bridge._pairingPinCache) {
+			if (item.expiresAt <= now) bridge._pairingPinCache.delete(key)
+		}
+		return replyJson(res, corsHeaders, { ok: true, pin: entry.pin, expiresAt: entry.expiresAt, ttlSeconds })
+	} catch {
+		if (!bridge.stopping && !res.destroyed) {
+			return replyJson(res, corsHeaders, { ok: false, error: 'pin-unavailable' }, 503)
+		}
+	} finally {
+		clearTimeout(timer)
+	}
 }
 
 /** 旧 v1 令牌二维码（`narwal://pair?v=1`），保持原契约。 */
