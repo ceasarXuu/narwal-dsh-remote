@@ -74,9 +74,9 @@ export function sendControl(noise, session, socket, control, done) {
 	sendProtected(noise, session, socket, Buffer.from(JSON.stringify(control)), done)
 }
 
-export function readControl(noise, session, data) {
+export function readControl(noise, session, data, maxBytes = 4096) {
 	const value = Buffer.from(noise.decrypt(session, readRecord(data)), 'base64')
-	if (value.length > 4096) throw new Error('Oversized encrypted control message')
+	if (value.length > maxBytes) throw new Error('Oversized encrypted control message')
 	return JSON.parse(value.toString('utf8'))
 }
 

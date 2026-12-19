@@ -1,3 +1,9 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { readFile, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { isMethodNotFoundError } from './dsh-compat.js'
 
 export const READ_ALOUD_METHODS = new Set([
@@ -18,6 +24,9 @@ export const MAX_SEGMENT_PCM_BYTES = 16 * 1024 * 1024
 export const MAX_STREAM_CHUNK_BYTES = 192 * 1024
 export const MAX_UNARY_WAV_BYTES = 1_200_000
 export const READ_ALOUD_STATUS_TIMEOUT_MS = 5_000
+export const DEFAULT_TRANSCODE_TIMEOUT_MS = 10_000
+export const M4A_BITRATE = 48_000
+export const MAX_TRANSCODED_BYTES = 16 * 1024 * 1024
 export const MIN_SAMPLE_RATE = 8_000
 export const MAX_SAMPLE_RATE = 96_000
 
@@ -177,7 +186,14 @@ export function validateSynthesizeArgs(args) {
 		throw makeError('narwal/read-aloud-invalid-args', 'segment exceeds maximum character length', { field: 'end', maxChars: MAX_SEGMENT_CHARS })
 	}
 	const sampleRate = args?.sampleRate !== undefined ? sanitizeSampleRate(args.sampleRate) : DEFAULT_SAMPLE_RATE
-	return { sessionId, messageId, seq, voice, start, end, sampleRate }
+	let format
+	if (args?.format !== undefined) {
+		if (args.format !== 'wav' && args.format !== 'm4a') {
+			throw makeError('narwal/read-aloud-invalid-args', 'format must be "wav" or "m4a"', { field: 'format' })
+		}
+		format = args.format
+	}
+	return { sessionId, messageId, seq, voice, start, end, sampleRate, ...(format ? { format } : {}) }
 }
 
 export function normalizeReadAloudStatus(raw) {
@@ -351,17 +367,184 @@ function decodePcmChunkBase64(frame) {
 	return Buffer.from(frame.pcm, 'base64')
 }
 
+async function unlinkQuietly(filePath) {
+	try {
+		await unlink(filePath)
+	} catch { /* ignore ENOENT / cleanup failure */ }
+}
+
+function runAfconvert(pcmBuffer, { sampleRate, channels, timeoutMs, signal }) {
+	const id = randomUUID()
+	const wavPath = join(tmpdir(), `narwal-tts-${id}.wav`)
+	const m4aPath = join(tmpdir(), `narwal-tts-${id}.m4a`)
+	return (async () => {
+		try {
+			if (signal?.aborted) throw makeError('narwal/read-aloud-cancelled', 'Transcode aborted')
+			await writeFile(wavPath, encodePcm16LeToWav(pcmBuffer, sampleRate, channels))
+			if (signal?.aborted) throw makeError('narwal/read-aloud-cancelled', 'Transcode aborted')
+			await new Promise((resolve, reject) => {
+				let settled = false
+				const finish = (fn, value) => {
+					if (settled) return
+					settled = true
+					clearTimeout(timer)
+					signal?.removeEventListener?.('abort', onAbort)
+					fn(value)
+				}
+				const child = spawn(
+					'/usr/bin/afconvert',
+					['-f', 'm4af', '-d', 'aac', '-b', String(M4A_BITRATE), wavPath, m4aPath],
+					{ stdio: ['ignore', 'ignore', 'pipe'] },
+				)
+				let stderr = ''
+				child.stderr?.on('data', chunk => {
+					if (stderr.length < 1024) stderr += chunk.toString('utf8')
+				})
+				const onAbort = () => {
+					try { child.kill('SIGKILL') } catch { /* ignore */ }
+					finish(reject, makeError('narwal/read-aloud-cancelled', 'Transcode aborted'))
+				}
+				const timer = setTimeout(() => {
+					try { child.kill('SIGKILL') } catch { /* ignore */ }
+					finish(reject, makeError('narwal/read-aloud-timeout', 'afconvert timed out'))
+				}, timeoutMs)
+				if (typeof timer.unref === 'function') timer.unref()
+				signal?.addEventListener?.('abort', onAbort, { once: true })
+				child.on('error', err => finish(reject, err))
+				child.on('close', code => {
+					if (code === 0) finish(resolve, undefined)
+					else finish(reject, new Error(stderr.trim() || `afconvert exited with code ${code}`))
+				})
+			})
+			const m4a = await readFile(m4aPath)
+			if (!m4a.length) throw new Error('afconvert produced empty output')
+			if (m4a.length > MAX_TRANSCODED_BYTES) throw new Error('afconvert output exceeded maximum size')
+			return m4a
+		} finally {
+			await Promise.all([unlinkQuietly(wavPath), unlinkQuietly(m4aPath)])
+		}
+	})()
+}
+
+function runFfmpeg(pcmBuffer, { sampleRate, channels, timeoutMs, signal }) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(makeError('narwal/read-aloud-cancelled', 'Transcode aborted'))
+			return
+		}
+		let settled = false
+		const finish = (fn, value) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			signal?.removeEventListener?.('abort', onAbort)
+			fn(value)
+		}
+		const child = spawn(
+			'ffmpeg',
+			[
+				'-hide_banner',
+				'-loglevel', 'error',
+				'-f', 's16le',
+				'-ar', String(sampleRate),
+				'-ac', String(channels),
+				'-i', 'pipe:0',
+				'-c:a', 'aac',
+				'-b:a', '48k',
+				'-movflags', '+frag_keyframe+empty_moov',
+				'-f', 'mp4',
+				'pipe:1',
+			],
+			{ stdio: ['pipe', 'pipe', 'pipe'] },
+		)
+		const chunks = []
+		let totalBytes = 0
+		let stderr = ''
+		child.stdout?.on('data', chunk => {
+			totalBytes += chunk.length
+			if (totalBytes > MAX_TRANSCODED_BYTES) {
+				try { child.kill('SIGKILL') } catch { /* ignore */ }
+				finish(reject, new Error('ffmpeg output exceeded maximum size'))
+				return
+			}
+			chunks.push(chunk)
+		})
+		child.stderr?.on('data', chunk => {
+			if (stderr.length < 1024) stderr += chunk.toString('utf8')
+		})
+		child.stdin?.on('error', () => { /* ignore EPIPE if encoder exits early */ })
+		const onAbort = () => {
+			try { child.kill('SIGKILL') } catch { /* ignore */ }
+			finish(reject, makeError('narwal/read-aloud-cancelled', 'Transcode aborted'))
+		}
+		const timer = setTimeout(() => {
+			try { child.kill('SIGKILL') } catch { /* ignore */ }
+			finish(reject, makeError('narwal/read-aloud-timeout', 'ffmpeg timed out'))
+		}, timeoutMs)
+		if (typeof timer.unref === 'function') timer.unref()
+		signal?.addEventListener?.('abort', onAbort, { once: true })
+		child.on('error', err => finish(reject, err))
+		child.on('close', code => {
+			if (code !== 0) {
+				finish(reject, new Error(stderr.trim() || `ffmpeg exited with code ${code}`))
+				return
+			}
+			const out = Buffer.concat(chunks)
+			if (!out.length) {
+				finish(reject, new Error('ffmpeg produced empty output'))
+				return
+			}
+			finish(resolve, out)
+		})
+		child.stdin?.end(pcmBuffer)
+	})
+}
+
+/**
+ * 将完整单段 PCM-S16LE 转码为紧凑 AAC/M4A（48 kbps）。
+ * - macOS 优先使用系统自带 `/usr/bin/afconvert`（通过临时文件并在 finally 清理）；
+ * - 其他平台或 `afconvert` 不可用/失败时尝试 `ffmpeg` 管道转码（10s 超时）。
+ * 转码失败时抛出错误，由上层自动回退到 WAV。
+ */
+export async function transcodePcmToM4a(pcmBuffer, options = {}) {
+	const raw = Buffer.isBuffer(pcmBuffer) ? pcmBuffer : Buffer.from(pcmBuffer ?? [])
+	if (!raw.length) throw new Error('Cannot transcode empty PCM buffer')
+	const sampleRate = sanitizeSampleRate(options.sampleRate)
+	const channels = Number.isInteger(options.channels) && options.channels >= 1 && options.channels <= 2
+		? options.channels
+		: DEFAULT_CHANNELS
+	const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+		? options.timeoutMs
+		: DEFAULT_TRANSCODE_TIMEOUT_MS
+	const signal = options.signal
+	const transcodeOpts = { sampleRate, channels, timeoutMs, signal }
+
+	if (signal?.aborted) throw makeError('narwal/read-aloud-cancelled', 'Transcode aborted')
+	if (process.platform === 'darwin') {
+		try {
+			return await runAfconvert(raw, transcodeOpts)
+		} catch (error) {
+			if (signal?.aborted) throw error
+			return await runFfmpeg(raw, transcodeOpts)
+		}
+	}
+	return await runFfmpeg(raw, transcodeOpts)
+}
+
 /**
  * 打开单段按需语音合成流：
  * - 代理 DSH `readAloud/synthesize` (`request: { sessionId, messageId, seq, voice, start, end }`)
- * - 首帧下发 44 字节 RIFF/WAVE 头模板（`wav-start`）
- * - 后续帧按 <= MAX_STREAM_CHUNK_BYTES（192 KB，base64 ~256 KB，远低于 2 MB 帧上限）下发 2 字节对齐的 PCM-S16LE 数据块
- * - 末帧下发 `done`（含总字节数与毫秒时长）
- * - 一旦手机取消订阅或调用 `dispose()`，立即终止上游 DSH 合成流，避免浪费配额与流量
+ * - 默认收集整段 PCM（上限 MAX_SEGMENT_PCM_BYTES）后尝试 AAC/M4A 压缩转码：
+ *   - 成功：下发 `audio-start`（format: 'm4a', mimeType: 'audio/mp4'）+ 有界 `audio` 块（`dataBase64`）+ `done`（format: 'm4a', totalBytes）
+ *   - 失败/编码器不可用：自动回退 WAV（`wav-start` + `pcmBase64` + `done`）
+ * - 调用方显式指定 `format: 'wav'` 时直接流式下发 WAV（不触发转码）
+ * - 一旦手机取消订阅或调用 `dispose()`，立即终止上游 DSH 合成流与转码进程，避免浪费配额与流量
  */
 export async function openReadAloudStream(bridge, device, args = {}, opts = {}) {
 	const validated = validateSynthesizeArgs(args)
 	const { sessionId, messageId, seq, voice, start, end, sampleRate } = validated
+	const requestedFormat = opts?.format ?? validated.format ?? 'm4a'
+	const transcode = typeof opts?.transcodePcmToM4a === 'function' ? opts.transcodePcmToM4a : transcodePcmToM4a
 	const isCancelled = () => Boolean(opts?.isCancelled?.())
 	const maxPcmBytes = typeof opts?.maxPcmBytes === 'number' && opts.maxPcmBytes > 0
 		? opts.maxPcmBytes
@@ -396,27 +579,126 @@ export async function openReadAloudStream(bridge, device, args = {}, opts = {}) 
 		throw makeError('narwal/read-aloud-invalid-response', 'readAloud/synthesize returned no async iterator')
 	}
 
+	const abortController = new AbortController()
+	let upstreamDisposed = false
+	const disposeUpstream = () => {
+		if (upstreamDisposed) return
+		upstreamDisposed = true
+		disposeHandle(upstreamHandle, upstreamIterator)
+	}
 	let disposed = false
 	const dispose = () => {
 		if (disposed) return
 		disposed = true
-		disposeHandle(upstreamHandle, upstreamIterator)
+		abortController.abort()
+		disposeUpstream()
+	}
+
+	async function* emitWavFrames(pcmBuffer, durationMs) {
+		let chunkSeq = 0
+		yield {
+			type: 'wav-start',
+			format: 'wav',
+			mimeType: 'audio/wav',
+			sampleRate,
+			channels: DEFAULT_CHANNELS,
+			bitDepth: DEFAULT_BIT_DEPTH,
+			headerBase64: encodeWavHeader(0, sampleRate, DEFAULT_CHANNELS, DEFAULT_BIT_DEPTH).toString('base64'),
+		}
+		for (let offset = 0; offset < pcmBuffer.length; offset += maxChunkBytes) {
+			if (disposed || isCancelled()) return
+			const slice = pcmBuffer.subarray(offset, Math.min(offset + maxChunkBytes, pcmBuffer.length))
+			if (typeof opts?.onBytes === 'function') {
+				await opts.onBytes(slice.length)
+			}
+			yield {
+				type: 'audio',
+				seq: chunkSeq++,
+				bytes: slice.length,
+				pcmBase64: slice.toString('base64'),
+			}
+		}
+		if (disposed || isCancelled()) return
+		yield {
+			type: 'done',
+			totalPcmBytes: pcmBuffer.length,
+			wavBytes: 44 + pcmBuffer.length,
+			durationMs,
+			sampleRate,
+			channels: DEFAULT_CHANNELS,
+			bitDepth: DEFAULT_BIT_DEPTH,
+		}
 	}
 
 	async function* generate() {
-		let chunkSeq = 0
-		let totalPcmBytes = 0
-		let pendingByte = null
 		try {
-			yield {
-				type: 'wav-start',
-				format: 'wav',
-				mimeType: 'audio/wav',
-				sampleRate,
-				channels: DEFAULT_CHANNELS,
-				bitDepth: DEFAULT_BIT_DEPTH,
-				headerBase64: encodeWavHeader(0, sampleRate, DEFAULT_CHANNELS, DEFAULT_BIT_DEPTH).toString('base64'),
+			if (requestedFormat === 'wav') {
+				let chunkSeq = 0
+				let totalPcmBytes = 0
+				let pendingByte = null
+				yield {
+					type: 'wav-start',
+					format: 'wav',
+					mimeType: 'audio/wav',
+					sampleRate,
+					channels: DEFAULT_CHANNELS,
+					bitDepth: DEFAULT_BIT_DEPTH,
+					headerBase64: encodeWavHeader(0, sampleRate, DEFAULT_CHANNELS, DEFAULT_BIT_DEPTH).toString('base64'),
+				}
+				while (!disposed && !isCancelled()) {
+					const step = await upstreamIterator.next()
+					if (disposed || isCancelled()) return
+					if (step?.done) break
+					let pcm = decodePcmChunkBase64(step?.value)
+					if (pcm.length === 0) continue
+					if (pendingByte !== null) {
+						pcm = Buffer.concat([Buffer.from([pendingByte]), pcm])
+						pendingByte = null
+					}
+					if (pcm.length % 2 !== 0) {
+						pendingByte = pcm[pcm.length - 1]
+						pcm = pcm.subarray(0, pcm.length - 1)
+					}
+					if (pcm.length === 0) continue
+					if (totalPcmBytes + pcm.length > maxPcmBytes) {
+						throw makeError('readAloud/synthesis-failed', 'Synthesized audio segment exceeded maximum allowed size', {
+							reason: 'segment-too-large',
+							code: 'segment-too-large',
+							maxPcmBytes,
+						})
+					}
+					for (let offset = 0; offset < pcm.length; offset += maxChunkBytes) {
+						if (disposed || isCancelled()) return
+						const slice = pcm.subarray(offset, Math.min(offset + maxChunkBytes, pcm.length))
+						totalPcmBytes += slice.length
+						if (typeof opts?.onBytes === 'function') {
+							await opts.onBytes(slice.length)
+						}
+						yield {
+							type: 'audio',
+							seq: chunkSeq++,
+							bytes: slice.length,
+							pcmBase64: slice.toString('base64'),
+						}
+					}
+				}
+				if (disposed || isCancelled()) return
+				yield {
+					type: 'done',
+					totalPcmBytes,
+					wavBytes: 44 + totalPcmBytes,
+					durationMs: pcmDurationMs(totalPcmBytes, sampleRate, DEFAULT_CHANNELS),
+					sampleRate,
+					channels: DEFAULT_CHANNELS,
+					bitDepth: DEFAULT_BIT_DEPTH,
+				}
+				return
 			}
+
+			// M4A mode: collect full segment PCM first, close upstream, then transcode (fallback to WAV on failure).
+			const parts = []
+			let totalPcmBytes = 0
+			let pendingByte = null
 			while (!disposed && !isCancelled()) {
 				const step = await upstreamIterator.next()
 				if (disposed || isCancelled()) return
@@ -439,27 +721,66 @@ export async function openReadAloudStream(bridge, device, args = {}, opts = {}) 
 						maxPcmBytes,
 					})
 				}
-				for (let offset = 0; offset < pcm.length; offset += maxChunkBytes) {
-					if (disposed || isCancelled()) return
-					const slice = pcm.subarray(offset, Math.min(offset + maxChunkBytes, pcm.length))
-					totalPcmBytes += slice.length
-					if (typeof opts?.onBytes === 'function') {
-						await opts.onBytes(slice.length)
+				totalPcmBytes += pcm.length
+				parts.push(pcm)
+			}
+			disposeUpstream()
+			if (disposed || isCancelled()) return
+
+			const pcmBuffer = parts.length === 1 ? parts[0] : Buffer.concat(parts)
+			const durationMs = pcmDurationMs(pcmBuffer.length, sampleRate, DEFAULT_CHANNELS)
+			let m4aBuffer = null
+			if (pcmBuffer.length > 0) {
+				try {
+					const candidate = await transcode(pcmBuffer, {
+						sampleRate,
+						channels: DEFAULT_CHANNELS,
+						bitDepth: DEFAULT_BIT_DEPTH,
+						timeoutMs: opts?.transcodeTimeoutMs ?? DEFAULT_TRANSCODE_TIMEOUT_MS,
+						signal: abortController.signal,
+					})
+					if (Buffer.isBuffer(candidate) && candidate.length > 0) {
+						m4aBuffer = candidate
 					}
-					yield {
-						type: 'audio',
-						seq: chunkSeq++,
-						bytes: slice.length,
-						pcmBase64: slice.toString('base64'),
-					}
+				} catch {
+					m4aBuffer = null
+				}
+			}
+			if (disposed || isCancelled()) return
+
+			if (!m4aBuffer) {
+				yield* emitWavFrames(pcmBuffer, durationMs)
+				return
+			}
+
+			let chunkSeq = 0
+			yield {
+				type: 'audio-start',
+				format: 'm4a',
+				mimeType: 'audio/mp4',
+				sampleRate,
+				channels: DEFAULT_CHANNELS,
+				bitDepth: DEFAULT_BIT_DEPTH,
+			}
+			for (let offset = 0; offset < m4aBuffer.length; offset += maxChunkBytes) {
+				if (disposed || isCancelled()) return
+				const slice = m4aBuffer.subarray(offset, Math.min(offset + maxChunkBytes, m4aBuffer.length))
+				if (typeof opts?.onBytes === 'function') {
+					await opts.onBytes(slice.length)
+				}
+				yield {
+					type: 'audio',
+					seq: chunkSeq++,
+					bytes: slice.length,
+					dataBase64: slice.toString('base64'),
 				}
 			}
 			if (disposed || isCancelled()) return
 			yield {
 				type: 'done',
-				totalPcmBytes,
-				wavBytes: 44 + totalPcmBytes,
-				durationMs: pcmDurationMs(totalPcmBytes, sampleRate, DEFAULT_CHANNELS),
+				format: 'm4a',
+				totalBytes: m4aBuffer.length,
+				durationMs,
 				sampleRate,
 				channels: DEFAULT_CHANNELS,
 				bitDepth: DEFAULT_BIT_DEPTH,
@@ -490,7 +811,7 @@ export async function synthesizeReadAloudSegmentWav(bridge, device, args = {}, o
 		? opts.maxWavBytes
 		: MAX_UNARY_WAV_BYTES
 	const maxPcmBytes = maxWavBytes - 44
-	const stream = await openReadAloudStream(bridge, device, args, { ...opts, maxPcmBytes })
+	const stream = await openReadAloudStream(bridge, device, { ...args, format: 'wav' }, { ...opts, maxPcmBytes, format: 'wav' })
 	const parts = []
 	let sampleRate = sanitizeSampleRate(args?.sampleRate)
 	try {

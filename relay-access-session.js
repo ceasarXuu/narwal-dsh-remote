@@ -8,6 +8,7 @@
 // - `paused` 最多带原路线指针，绝不含 token/resume/expiresAt；
 // - `revoked`/`unconfigured` 没有拨号材料；
 // - reachability 是独立观测，额度耗尽/限速/断网不推进授权 revision。
+import { quickReplyCapability } from './quick-reply.js'
 import { refreshCapability } from './refresh-read.js'
 import { routeForDevice } from './relay-access-operations.js'
 
@@ -15,12 +16,13 @@ export const RELAY_ACCESS_CAPABILITY = 'relayAccessV1'
 export const RELAY_BILLING_CAPABILITY = 'relayBillingV1'
 export const WIRE_COMPRESSION_CAPABILITY = 'wireCompressionV1'
 
-/** 已认证 session 的能力合并：relayAccessV1/relayBillingV1/wireCompressionV1 恒开，refreshRead 仍按原规则。 */
+/** 已认证 session 的能力合并：relayAccessV1/relayBillingV1/wireCompressionV1 恒开，refreshRead/quickReply 按各自规则。 */
 export function offerCapabilities(mode, transport) {
 	if (mode !== 'session') return undefined
 	return { [RELAY_ACCESS_CAPABILITY]: true, [RELAY_BILLING_CAPABILITY]: true,
 		[WIRE_COMPRESSION_CAPABILITY]: true,
-		...(refreshCapability(mode, transport) ? { refreshRead: true } : {}) }
+		...(refreshCapability(mode, transport) ? { refreshRead: true } : {}),
+		...(quickReplyCapability(mode, transport) ? { quickReply: true } : {}) }
 }
 
 /** 规范能力位优先；无 capabilities 时才兼容旧过渡字段 relayAccess。 */

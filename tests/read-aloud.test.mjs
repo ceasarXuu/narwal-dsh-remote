@@ -13,6 +13,7 @@ import {
 	pcmDurationMs,
 	supportsReadAloud,
 	synthesizeReadAloudSegmentWav,
+	transcodePcmToM4a,
 	validatePlanArgs,
 	validateSynthesizeArgs,
 } from '../read-aloud.js'
@@ -194,6 +195,7 @@ test('openReadAloudStream chunks PCM safely, preserves alignment across odd fram
 		start: 0,
 		end: 100,
 		sampleRate: 24000,
+		format: 'wav',
 	}, { maxChunkBytes: 4 })
 
 	const frames = []
@@ -237,6 +239,7 @@ test('openReadAloudStream disposes upstream stream immediately when cancelled ea
 		voice: 'stella',
 		start: 0,
 		end: 50,
+		format: 'wav',
 	})
 	const received = []
 	for await (const frame of stream) {
@@ -293,5 +296,156 @@ test('validation rejects invalid arguments and malformed plans', () => {
 		sessionId: 's', messageId: 'm', seq: 1, voice: 'stella', start: 10, end: 5,
 	}), /end/)
 	assert.throws(() => normalizeReadingPlan({ seq: 1, segments: [{ start: 5, end: 2 }] }), /segment/)
+	assert.throws(() => validateSynthesizeArgs({
+		sessionId: 's', messageId: 'm', seq: 1, voice: 'stella', start: 0, end: 10, format: 'ogg',
+	}), /format/)
 	assert.deepEqual(normalizeReadAloudStatus({ state: 'sign-in-required' }), { state: 'sign-in-required' })
+})
+
+test('openReadAloudStream transcodes collected PCM to chunked M4A and disposes upstream before transcode', async () => {
+	const events = []
+	const fakeM4a = Buffer.from('ftypM4A ' + 'x'.repeat(20))
+	const bridge = {
+		deps: {
+			stream: async () => makeAsyncStream([
+				{ pcm: Buffer.alloc(100, 0x01).toString('base64') },
+				{ pcm: Buffer.alloc(100, 0x02).toString('base64') },
+			], { onDispose: () => events.push('upstream-disposed') }),
+		},
+	}
+	const stream = await openReadAloudStream(bridge, { peer: 'p' }, {
+		sessionId: 's1',
+		messageId: 'm1',
+		seq: 2,
+		voice: 'stella',
+		start: 0,
+		end: 100,
+		sampleRate: 24000,
+	}, {
+		maxChunkBytes: 10,
+		transcodePcmToM4a: async (pcm, opts) => {
+			events.push('transcode-start')
+			assert.equal(pcm.length, 200)
+			assert.equal(opts.sampleRate, 24000)
+			assert.equal(opts.channels, 1)
+			return fakeM4a
+		},
+	})
+	const frames = []
+	for await (const frame of stream) frames.push(frame)
+
+	assert.deepEqual(events, ['upstream-disposed', 'transcode-start'])
+	assert.deepEqual(frames[0], {
+		type: 'audio-start',
+		format: 'm4a',
+		mimeType: 'audio/mp4',
+		sampleRate: 24000,
+		channels: 1,
+		bitDepth: 16,
+	})
+	const audioFrames = frames.filter(f => f.type === 'audio')
+	assert.ok(audioFrames.length >= 2)
+	for (const frame of audioFrames) {
+		assert.ok(frame.bytes <= 10)
+		assert.equal(typeof frame.dataBase64, 'string')
+		assert.equal(frame.pcmBase64, undefined)
+	}
+	const reassembled = Buffer.concat(audioFrames.map(f => Buffer.from(f.dataBase64, 'base64')))
+	assert.deepEqual(reassembled, fakeM4a)
+	assert.deepEqual(frames.at(-1), {
+		type: 'done',
+		format: 'm4a',
+		totalBytes: fakeM4a.length,
+		durationMs: pcmDurationMs(200, 24000, 1),
+		sampleRate: 24000,
+		channels: 1,
+		bitDepth: 16,
+	})
+})
+
+test('openReadAloudStream automatically falls back to WAV when M4A transcoding fails', async () => {
+	const pcm = Buffer.alloc(4800, 0x22)
+	const bridge = {
+		deps: {
+			stream: async () => makeAsyncStream([{ pcm: pcm.toString('base64') }]),
+		},
+	}
+	const stream = await openReadAloudStream(bridge, { peer: 'p' }, {
+		sessionId: 's1',
+		messageId: 'm1',
+		seq: 3,
+		voice: 'tide',
+		start: 0,
+		end: 100,
+		sampleRate: 24000,
+	}, {
+		maxChunkBytes: 2048,
+		transcodePcmToM4a: async () => { throw new Error('encoder unavailable') },
+	})
+	const frames = []
+	for await (const frame of stream) frames.push(frame)
+
+	assert.equal(frames[0].type, 'wav-start')
+	assert.equal(frames[0].mimeType, 'audio/wav')
+	const audioBytes = Buffer.concat(frames.filter(f => f.type === 'audio').map(f => Buffer.from(f.pcmBase64, 'base64')))
+	assert.deepEqual(audioBytes, pcm)
+	assert.equal(frames.at(-1).type, 'done')
+	assert.equal(frames.at(-1).totalPcmBytes, pcm.length)
+	assert.equal(frames.at(-1).wavBytes, 44 + pcm.length)
+})
+
+test('openReadAloudStream cancels upstream before transcoding when cancelled early in M4A mode', async () => {
+	let cancelled = false
+	let disposed = 0
+	let transcoded = 0
+	let emitted = 0
+	const handle = {
+		[Symbol.asyncIterator]() {
+			return {
+				async next() {
+					emitted += 1
+					if (emitted === 1) return { done: false, value: { pcm: Buffer.alloc(100).toString('base64') } }
+					cancelled = true
+					return { done: false, value: { pcm: Buffer.alloc(100).toString('base64') } }
+				},
+				async return() {
+					return { done: true, value: undefined }
+				},
+			}
+		},
+		dispose() {
+			disposed += 1
+		},
+	}
+	const stream = await openReadAloudStream(
+		{ deps: { stream: async () => handle } },
+		{ peer: 'p' },
+		{ sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 50 },
+		{
+			isCancelled: () => cancelled,
+			transcodePcmToM4a: async () => {
+				transcoded += 1
+				return Buffer.from('should-not-run')
+			},
+		},
+	)
+	const frames = []
+	for await (const frame of stream) frames.push(frame)
+	assert.equal(frames.length, 0)
+	assert.equal(disposed, 1)
+	assert.equal(transcoded, 0)
+})
+
+test('transcodePcmToM4a smoke test with real afconvert produces compact M4A on macOS', { skip: process.platform !== 'darwin' }, async () => {
+	const sampleRate = 24_000
+	const samples = sampleRate // 1 second sine wave
+	const pcm = Buffer.alloc(samples * 2)
+	for (let i = 0; i < samples; i += 1) {
+		const value = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12_000)
+		pcm.writeInt16LE(value, i * 2)
+	}
+	const m4a = await transcodePcmToM4a(pcm, { sampleRate, channels: 1 })
+	assert.ok(Buffer.isBuffer(m4a) && m4a.length > 0, 'm4a buffer should be non-empty')
+	assert.ok(m4a.length < pcm.length / 4, `expected compact M4A (<${pcm.length / 4}), got ${m4a.length}`)
+	assert.equal(m4a.subarray(4, 8).toString('ascii'), 'ftyp')
 })

@@ -27,6 +27,10 @@ import { echoedRelayAccess, echoedRelayBilling, echoedWireCompression, offerCapa
 import { createRelayBilling, pushBillingActivation } from './relay-billing-sync.js'
 import { preflightAccess, readPairingFormat, safeAccessPhase } from './relay-access-upgrade.js'
 import { handshakeStep, readControl, RelaySecureSocket, sendControl } from './relay-secure-socket.js'
+import {
+	QUICK_REPLY_MAX_FRAME_BYTES, QUICK_REPLY_TIMEOUT_MS, QUICK_REPLY_TYPE,
+	QuickReplyHandler, quickReplyCapability, quickReplyError, quickReplyTimeout,
+} from './quick-reply.js'
 import { REFRESH_READ_TYPE, RefreshReader, refreshCapability, refreshError, refreshTimeout } from './refresh-read.js'
 
 const HANDSHAKE_TIMEOUT_MS = 8_000
@@ -113,6 +117,7 @@ export class RelayV2 {
 		this.highest = new Map()
 		this.candidates = new Set()
 		this.refreshReader = new RefreshReader(bridge)
+		this.quickReplyHandler = new QuickReplyHandler(bridge, options.quickReplyOptions)
 		this.dialer = new RelayDialer({
 			// 用取值函数而不是快照：测试与迁移会替换 store 实例，拨号必须看到最新那份。
 			bridge, pairings: () => this.pairings, readAccess: () => this.access.verify(),
@@ -276,9 +281,11 @@ export class RelayV2 {
 		let offered = 0
 		let timer
 		let handshakeFinished = false
-		// 只读候选：reading 期间禁止转 activate；refreshed 之后永久失去 activate 资格。
+		// 只读/单发候选：处理中禁止转 activate；处理完永久失去 activate 资格。
 		let refreshing = false
 		let refreshed = false
+		let quickReplying = false
+		let quickReplied = false
 		let waiting = transport === 'relay'
 		const offersCompactReplies = waiting
 		const arm = (ms, expire = () => socket.terminate()) => {
@@ -341,11 +348,65 @@ export class RelayV2 {
 				}
 				const current = this.pairings.paired(id)
 				if (!current || current.phoneKey !== record.phoneKey || !offered || offered <= (this.highest.get(id) ?? 0) ||
-					data.length > 4112) throw new Error('Invalid activation')
-				const control = readControl(noise, session, data)
+					data.length > QUICK_REPLY_MAX_FRAME_BYTES) throw new Error('Invalid activation')
+				const control = readControl(noise, session, data, QUICK_REPLY_MAX_FRAME_BYTES)
+				if (control?.type !== QUICK_REPLY_TYPE && data.length > 4112) throw new Error('Invalid activation')
+				if (control?.type === QUICK_REPLY_TYPE) {
+					if (refreshing || refreshed || quickReplying || quickReplied || !quickReplyCapability(mode, transport)) {
+						throw new Error('Invalid quick reply')
+					}
+					if (this.revoking.has(id)) throw new Error('Invalid quick reply')
+					try {
+						const accessState = this.access?.verify?.()
+						if (accessState?.devices?.[id]?.authorityState === 'revoked'
+							|| (accessState?.revocations ?? []).some(entry => entry.pairId === id)) {
+							throw new Error('Invalid quick reply')
+						}
+					} catch (error) {
+						if (error?.message === 'Invalid quick reply') throw error
+					}
+					quickReplying = true
+					const replyId = typeof control.replyId === 'string' ? control.replyId : undefined
+					const stillPaired = () => {
+						if (this.revoking.has(id)) return false
+						const latest = this.pairings.paired(id)
+						if (!latest || latest.phoneKey !== record.phoneKey) return false
+						try {
+							const accessState = this.access?.verify?.()
+							if (accessState?.devices?.[id]?.authorityState === 'revoked'
+								|| (accessState?.revocations ?? []).some(entry => entry.pairId === id)) {
+								return false
+							}
+						} catch { /* unreadable access falls back to pairing record */ }
+						return true
+					}
+					let replied = false
+					const reply = value => {
+						if (replied) return
+						replied = true
+						try {
+							clearTimeout(timer)
+							if (socket.readyState !== 1) return
+							sendControl(noise, session, socket, value, () => {
+								try { socket.close(1000) } catch { socket.terminate() }
+							})
+						} catch { try { socket.terminate() } catch { /* already gone */ } }
+					}
+					arm(QUICK_REPLY_TIMEOUT_MS, () => reply(quickReplyError(quickReplyTimeout(), replyId)))
+					void this.quickReplyHandler.handle({
+						payload: control,
+						pairId: id,
+						stillPaired,
+						isOpen: () => socket.readyState === 1,
+					})
+						.then(reply, error => reply(quickReplyError(error, replyId)))
+						.catch(() => {})
+						.finally(() => { quickReplying = false; quickReplied = true })
+					return
+				}
 				if (control?.type === REFRESH_READ_TYPE) {
 					// 单请求原子占位：读取中或已读过都拒绝再读，也拒绝转 activate。
-					if (refreshing || refreshed || !refreshCapability(mode, transport)) {
+					if (refreshing || refreshed || quickReplying || quickReplied || !refreshCapability(mode, transport)) {
 						throw new Error('Invalid refresh read')
 					}
 					refreshing = true
@@ -376,9 +437,9 @@ export class RelayV2 {
 						.finally(() => { refreshing = false; refreshed = true })
 					return
 				}
-				// 只读候选一旦受理就永久失去 activate 资格：读取中或已读过的 activate 直接踢线，
+				// 只读/单发候选一旦受理就永久失去 activate 资格：处理中或已处理的 activate 直接踢线，
 				// 既不 attach 也不 setActive，避免半开连接与歧义。
-				if (refreshing || refreshed) throw new Error('Invalid activation')
+				if (refreshing || refreshed || quickReplying || quickReplied) throw new Error('Invalid activation')
 				if (control?.type !== 'activate') throw new Error('Invalid activation')
 				const activation = control
 				const compactReplies = offersCompactReplies && activation.compactReplies === true
