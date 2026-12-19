@@ -212,6 +212,94 @@ test('getCodeReviewDiff caps oversized hunks and marks truncated', async () => {
 	assert.equal(res.fileUrls['src/bad.ts'], undefined)
 })
 
+test('getCodeReviewDetail and getCodeReviewDiff wait for snapshot frame before proceeding', async () => {
+	let diffSawSnapshot = false
+	let streamClosedBeforeSnapshot = false
+	const frames = [
+		{ url: 'https://github.com/acme/web/pull/15', update: null, snapshot: null },
+		{
+			url: 'https://github.com/acme/web/pull/15',
+			ref: { repository: { forge: 'github', host: 'github.com', owner: 'acme', name: 'web' }, number: 15 },
+			update: { snapshot: { headSha: 'cafebabe' } },
+			snapshot: { headSha: 'cafebabe', state: 'open' },
+			reviewRevision: 1,
+		},
+	]
+	let latestSnapshot = null
+	const deps = {
+		stream: async ({ method }) => {
+			assert.equal(method, 'reviewChangeRequest')
+			const raw = asyncStream(frames)
+			let count = 0
+			const it = raw[Symbol.asyncIterator]()
+			return {
+				[Symbol.asyncIterator]() {
+					return {
+						async next() {
+							const res = await it.next()
+							count += 1
+							if (!res.done && res.value?.snapshot) latestSnapshot = res.value.snapshot
+							return res
+						},
+						async return() {
+							if (count < 2) streamClosedBeforeSnapshot = true
+							return it.return()
+						},
+					}
+				},
+				dispose() {
+					raw.dispose()
+				},
+			}
+		},
+		invoke: async ({ method }) => {
+			if (method === 'reviewDescription') return { body: 'desc', labels: [] }
+			if (method === 'reviewActivity') return { items: [], truncated: false, viewerCanComment: false }
+			if (method === 'reviewChecks') return { checks: [] }
+			if (method === 'reviewDiff') {
+				diffSawSnapshot = latestSnapshot !== null
+				return {
+					headSha: 'cafebabe',
+					localAhead: null,
+					fileUrls: {},
+					files: [{
+						path: 'src/fix.ts',
+						status: 'modified',
+						binary: false,
+						oversized: false,
+						additions: 1,
+						deletions: 1,
+						hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' ctx', '-old', '+new'] }],
+					}],
+				}
+			}
+			throw new Error(`unexpected ${method}`)
+		},
+	}
+
+	const detail = await handleCodeReviewRpc({
+		ctx: { get: () => undefined },
+		deps,
+		peer: { id: 'p1' },
+		method: 'getCodeReviewDetail',
+		args: { url: 'https://github.com/acme/web/pull/15' },
+	})
+	assert.equal(detail.snapshot.headSha, 'cafebabe')
+	assert.equal(streamClosedBeforeSnapshot, false)
+
+	latestSnapshot = null
+	const diff = await handleCodeReviewRpc({
+		ctx: { get: () => undefined },
+		deps,
+		peer: { id: 'p1' },
+		method: 'getCodeReviewDiff',
+		args: { url: 'https://github.com/acme/web/pull/15' },
+	})
+	assert.equal(diffSawSnapshot, true)
+	assert.equal(diff.files[0].hunks[0].oldStart, 1)
+	assert.deepEqual(diff.files[0].hunks[0].lines, [' ctx', '-old', '+new'])
+})
+
 test('stageCodeReviewSession, trackCodeReview, postCodeReviewComment validate inputs', async () => {
 	const seen = []
 	const deps = {

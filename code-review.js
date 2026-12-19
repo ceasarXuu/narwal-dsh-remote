@@ -283,6 +283,45 @@ function normalizeReviewFrame(frame) {
 	}
 }
 
+function hasSnapshotOrError(frame) {
+	return Boolean(frame?.snapshot) || Boolean(frame?.update && typeof frame.update === 'object' && 'error' in frame.update)
+}
+
+async function ensureChangeRequestSnapshot(deps, peer, url, timeoutMs) {
+	const frames = await readStreamFrames(
+		deps,
+		peer,
+		'reviewChangeRequest',
+		{ url },
+		{
+			maxFrames: 8,
+			timeoutMs,
+			stopWhen: hasSnapshotOrError,
+		},
+	)
+	let changeRequest = frames.at(-1) ?? null
+	if (changeRequest?.snapshot) return changeRequest
+
+	const pollPromise = Promise.resolve()
+		.then(() => invokeForge(deps, peer, 'reviewPoll', { url }, timeoutMs))
+		.catch(() => undefined)
+	const polledFrames = await readStreamFrames(
+		deps,
+		peer,
+		'reviewChangeRequest',
+		{ url },
+		{
+			maxFrames: 8,
+			timeoutMs,
+			stopWhen: hasSnapshotOrError,
+		},
+	).catch(() => [])
+	await pollPromise
+	const latestPolled = polledFrames.at(-1)
+	if (latestPolled) changeRequest = latestPolled
+	return changeRequest
+}
+
 function capDiffFiles(rawDiff) {
 	const files = Array.isArray(rawDiff?.files) ? rawDiff.files : []
 	const truncatedFiles = files.length > MAX_DIFF_FILES
@@ -299,10 +338,27 @@ function capDiffFiles(rawDiff) {
 			const lines = Array.isArray(hunk?.lines) ? hunk.lines : []
 			if (lines.length > remaining) {
 				anyHunkTruncated = true
-				keptHunks.push({ ...hunk, lines: lines.slice(0, remaining), truncated: true })
+				keptHunks.push({
+					...hunk,
+					...(typeof hunk?.oldStart === 'number' ? { oldStart: hunk.oldStart } : {}),
+					...(typeof hunk?.oldLines === 'number' ? { oldLines: hunk.oldLines } : {}),
+					...(typeof hunk?.newStart === 'number' ? { newStart: hunk.newStart } : {}),
+					...(typeof hunk?.newLines === 'number' ? { newLines: hunk.newLines } : {}),
+					...(typeof hunk?.header === 'string' ? { header: hunk.header } : {}),
+					lines: lines.slice(0, remaining),
+					truncated: true,
+				})
 				remaining = 0
 			} else {
-				keptHunks.push(hunk)
+				keptHunks.push({
+					...hunk,
+					...(typeof hunk?.oldStart === 'number' ? { oldStart: hunk.oldStart } : {}),
+					...(typeof hunk?.oldLines === 'number' ? { oldLines: hunk.oldLines } : {}),
+					...(typeof hunk?.newStart === 'number' ? { newStart: hunk.newStart } : {}),
+					...(typeof hunk?.newLines === 'number' ? { newLines: hunk.newLines } : {}),
+					...(typeof hunk?.header === 'string' ? { header: hunk.header } : {}),
+					lines,
+				})
 				remaining -= lines.length
 			}
 		}
@@ -387,15 +443,7 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 			}
 			case 'getCodeReviewDetail': {
 				const url = requireForgeUrl(args?.url)
-				const frames = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
-				let changeRequest = frames[0] ?? null
-				if (!changeRequest?.snapshot) {
-					try {
-						await invokeForge(deps, peer, 'reviewPoll', { url }, timeoutMs)
-						const polled = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
-						if (polled[0]) changeRequest = polled[0]
-					} catch { /* keep initial frame */ }
-				}
+				const changeRequest = await ensureChangeRequestSnapshot(deps, peer, url, timeoutMs)
 				const headSha = typeof changeRequest?.snapshot?.headSha === 'string' ? changeRequest.snapshot.headSha : null
 				const [descriptionResult, activityResult, checksResult] = await Promise.allSettled([
 					invokeForge(deps, peer, 'reviewDescription', { url }, timeoutMs),
@@ -420,12 +468,7 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 			}
 			case 'getCodeReviewDiff': {
 				const url = requireForgeUrl(args?.url)
-				const frames = await readStreamFrames(deps, peer, 'reviewChangeRequest', { url }, { maxFrames: 1, timeoutMs })
-				if (!frames[0]?.snapshot) {
-					try {
-						await invokeForge(deps, peer, 'reviewPoll', { url }, timeoutMs)
-					} catch { /* let reviewDiff return exact error */ }
-				}
+				await ensureChangeRequestSnapshot(deps, peer, url, timeoutMs)
 				const diff = await invokeForge(deps, peer, 'reviewDiff', { url, commits: null }, timeoutMs)
 				return capDiffFiles(diff)
 			}
