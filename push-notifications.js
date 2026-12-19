@@ -65,8 +65,11 @@ function previewContent(payload) {
 		workspaceTitle: payload.workspaceTitle,
 		sessionTitle: payload.sessionTitle,
 		summary: payload.kind === 'task-complete' || payload.kind === 'agent-question' ? payload.preview : undefined,
+		isMaid: payload.isMaid,
+		senderName: payload.senderName,
+		kind: payload.kind,
 	})
-	const fields = Object.entries(content).filter(([, value]) => typeof value === 'string' && value.length)
+	const fields = Object.entries(content).filter(([, value]) => (typeof value === 'string' && value.length > 0) || value === true)
 	return fields.length ? Object.fromEntries(fields) : undefined
 }
 

@@ -16,6 +16,17 @@ function noticeTitle(value) {
 }
 
 export function notificationTitles(ctx, sessionId, liveSession) {
+	try {
+		const maid = ctx.get?.('maidConversation')
+		if (maid && typeof maid.sessionId === 'string' && maid.sessionId === sessionId) {
+			let senderName
+			try {
+				senderName = noticeTitle(maid.readProfile?.()?.name)
+			} catch { /* Fall back to default persona label when profile read fails. */ }
+			const personaName = senderName ?? 'Maid'
+			return { workspaceTitle: undefined, sessionTitle: personaName, isMaid: true, senderName: personaName }
+		}
+	} catch { /* Older compositions can lack maidConversation. */ }
 	let workspaceTitle
 	let sessionTitle
 	try {
@@ -91,13 +102,17 @@ export function lockScreenSummary(value) {
 }
 
 /** Plain fields for the opt-in encrypted notification preview. */
-export function notificationPreview({ workspaceTitle, sessionTitle, summary }) {
+export function notificationPreview({ workspaceTitle, sessionTitle, summary, isMaid, senderName, kind }) {
 	const title = value => typeof value === 'string'
 		? lockScreenText(value.slice(0, MAX_SOURCE_LENGTH), MAX_TITLE_LENGTH) : undefined
+	const maid = isMaid === true
+	const resolvedSessionTitle = title(maid ? (senderName ?? sessionTitle) : sessionTitle)
 	return {
-		workspaceTitle: title(workspaceTitle),
-		sessionTitle: title(sessionTitle),
+		workspaceTitle: maid ? undefined : title(workspaceTitle),
+		sessionTitle: resolvedSessionTitle,
 		summary: lockScreenSummary(summary),
+		...(maid ? { isMaid: true, ...(resolvedSessionTitle ? { senderName: resolvedSessionTitle } : {}) } : {}),
+		...(typeof kind === 'string' && kind ? { kind } : {}),
 	}
 }
 
