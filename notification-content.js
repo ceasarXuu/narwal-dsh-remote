@@ -68,7 +68,11 @@ function lockScreenText(value, limit) {
 }
 
 export function lockScreenTitles(ctx, sessionId, session, projectedTitle) {
-	const { workspaceTitle, sessionTitle } = notificationTitles(ctx, sessionId, session)
+	const { workspaceTitle, sessionTitle, isMaid, senderName } = notificationTitles(ctx, sessionId, session)
+	if (isMaid) {
+		const title = lockScreenText(senderName ?? sessionTitle, LOCK_SCREEN_TITLE)
+		return { ...(title ? { title } : {}) }
+	}
 	const workspace = lockScreenText(workspaceTitle, LOCK_SCREEN_TITLE)
 	const title = lockScreenText(projectedTitle ?? sessionTitle, LOCK_SCREEN_TITLE)
 	return { ...(workspace ? { workspace } : {}), ...(title ? { title } : {}) }

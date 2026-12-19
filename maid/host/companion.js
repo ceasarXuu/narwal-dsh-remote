@@ -10,7 +10,11 @@ export function createCompanion(runtime) {
     get sessionId() { return runtime.main },
     prepare: runtime.prepareConversation,
     readProfile: () => profile.read(),
-    saveName: name => profile.saveName(name),
+    async saveName(name) {
+      const saved = await profile.saveName(name)
+      await runtime.syncMainTitle?.().catch(() => {})
+      return saved
+    },
     readAvatar: () => avatar.read(),
     async saveAvatar(dataUrl) {
       const image = parseCompanionAvatar(dataUrl)

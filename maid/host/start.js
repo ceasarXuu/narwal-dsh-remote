@@ -29,7 +29,7 @@ export async function startMaid(ctx, dependencies, activeVersion, readUpdate) {
     idle: () => ctx.agents.get(mainSessionId)?.status !== 'running',
     canSummarize: () => canSummarizeProjects(ctx), log: warn,
   }).catch(error => { warn('项目进度暂不可用：' + error.message) })
-  const runtime = Object.assign(createRuntime(ctx, { store, persona, memory }),
+  const runtime = Object.assign(createRuntime(ctx, { store, persona, memory, profile }),
     { avatar, profile, projectProgress })
   const schedules = createSchedules(ctx, runtime)
   runtime.setSchedules(schedules)

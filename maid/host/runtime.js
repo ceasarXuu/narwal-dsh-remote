@@ -16,7 +16,7 @@ const addNotice = (task, kind, text) => {
   task.notices.push({ id: randomUUID(), at: now(), text, taskId: task.id, kind })
 }
 
-export function createRuntime(ctx, { store, persona, memory }) {
+export function createRuntime(ctx, { store, persona, memory, profile }) {
   const main = store.read().sessionId
   const closing = new AbortController()
   const active = new Map()
@@ -75,6 +75,27 @@ export function createRuntime(ctx, { store, persona, memory }) {
     return operation
   }
 
+  function desiredMainTitle() {
+    const raw = profile?.read?.()?.name
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : 'Narwal'
+  }
+
+  async function syncMainSessionTitle(sessionArg) {
+    const session = sessionArg ?? ctx.sessions.get(main)
+    if (!session) return false
+    const botName = desiredMainTitle()
+    const rename = ctx.get?.('sessionTitle')?.rename
+    if (typeof rename !== 'function') return false
+    let currentTitle
+    try {
+      currentTitle = ctx.get?.('sessionProjections')?.snapshot?.(session, ['title'])?.values?.title
+    } catch { /* Proceed to rename if projection snapshot is unavailable. */ }
+    if (currentTitle === botName) return false
+    rename(session, botName)
+    await ctx.sessions.flush(session).catch(() => {})
+    return true
+  }
+
   async function openSession(id) {
     closing.signal.throwIfAborted()
     if (ctx.sessions.get(id) || await ctx.sessionPersistence.stat(id)) return
@@ -89,7 +110,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
     })
     if (result.sessionId !== id) throw new Error('DSH 返回了不同的会话 ID。')
     const session = ctx.sessions.get(id)
-    if (session && id === main) ctx.get?.('sessionTitle')?.rename(session, 'Narwal')
+    if (session && id === main) await syncMainSessionTitle(session)
     if (session && !await ctx.sessions.flush(session)) throw new Error('DSH 会话尚未写入磁盘。')
   }
 
@@ -104,10 +125,12 @@ export function createRuntime(ctx, { store, persona, memory }) {
       } catch (error) {
         // DSH locks the preset after the first turn. Keep the existing session and its history.
         if (error?.code !== 'agent-preset/locked') throw error
+        await syncMainSessionTitle(result.agent.session).catch(() => {})
         return { sessionId: main }
       }
       if (!await ctx.sessions.flush(result.agent.session)) throw new Error('Narwal 模式尚未写入磁盘。')
     }
+    await syncMainSessionTitle(result.agent.session).catch(() => {})
     return { sessionId: main }
   }
 
@@ -435,6 +458,17 @@ export function createRuntime(ctx, { store, persona, memory }) {
       try { await confirmWatch(id, await events(id)) }
       catch (error) { ctx.logger?.warn('Narwal 关注事项待恢复：' + error.message) }
     }
+    try {
+      const liveMain = ctx.sessions.get(main)
+      if (liveMain) await syncMainSessionTitle(liveMain)
+      else if (typeof ctx.sessionPersistence?.stat === 'function' && await ctx.sessionPersistence.stat(main)
+        && typeof ctx.sessionController?.resolveAgent === 'function') {
+        const resolved = await ctx.sessionController.resolveAgent(main)
+        if (!resolved?.error && resolved?.agent?.session) await syncMainSessionTitle(resolved.agent.session)
+      }
+    } catch (error) {
+      ctx.logger?.warn('Narwal 同步助手会话名：' + error.message)
+    }
   }
 
   return {
@@ -442,6 +476,7 @@ export function createRuntime(ctx, { store, persona, memory }) {
     settings: preferences.settings, saveSettings: preferences.saveSettings,
     messageSession: sendSessionMessage,
     readTask, taskCreate, taskReply, taskCancel, taskReport, ensureSession,
+    syncMainTitle: () => syncMainSessionTitle(),
     setSchedules: service => { schedules = service },
     get schedules() { return schedules },
     runEvent(session, event) {
@@ -450,6 +485,9 @@ export function createRuntime(ctx, { store, persona, memory }) {
         background(async () => {
           if (!await ctx.sessions.flush(session)) throw new Error('原生收件箱尚未落盘。')
         }, '保存收件箱')
+      }
+      if (session.id === main && (event.type === 'turn/end' || event.type === 'session/title' || event.type === 'assistant/message')) {
+        background(() => syncMainSessionTitle(session), '同步助手会话名')
       }
       if (event.type === 'turn/end' || (event.type === 'user/message' && event.data.source.kind === 'schedule')) {
         background(() => onEvent(session, event), '会话事件')
