@@ -68,6 +68,7 @@ function previewContent(payload) {
 		isMaid: payload.isMaid,
 		senderName: payload.senderName,
 		kind: payload.kind,
+		sessionId: payload.sessionId,
 	})
 	const fields = Object.entries(content).filter(([, value]) => (typeof value === 'string' && value.length > 0) || value === true)
 	return fields.length ? Object.fromEntries(fields) : undefined

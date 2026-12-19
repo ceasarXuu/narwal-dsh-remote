@@ -106,17 +106,19 @@ export function lockScreenSummary(value) {
 }
 
 /** Plain fields for the opt-in encrypted notification preview. */
-export function notificationPreview({ workspaceTitle, sessionTitle, summary, isMaid, senderName, kind }) {
+export function notificationPreview({ workspaceTitle, sessionTitle, summary, isMaid, senderName, kind, sessionId }) {
 	const title = value => typeof value === 'string'
 		? lockScreenText(value.slice(0, MAX_SOURCE_LENGTH), MAX_TITLE_LENGTH) : undefined
 	const maid = isMaid === true
 	const resolvedSessionTitle = title(maid ? (senderName ?? sessionTitle) : sessionTitle)
+	const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim().slice(0, 256) : ''
 	return {
 		workspaceTitle: maid ? undefined : title(workspaceTitle),
 		sessionTitle: resolvedSessionTitle,
 		summary: lockScreenSummary(summary),
 		...(maid ? { isMaid: true, ...(resolvedSessionTitle ? { senderName: resolvedSessionTitle } : {}) } : {}),
 		...(typeof kind === 'string' && kind ? { kind } : {}),
+		...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
 	}
 }
 
