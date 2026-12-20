@@ -132,8 +132,8 @@ function attachStderrLogger(child, logger) {
 	child.stderr.setEncoding?.('utf8')
 	child.stderr.on('data', chunk => {
 		stderrBuf += String(chunk ?? '')
-		if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192)
 		flushStderr(false)
+		if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192)
 	})
 	child.stderr.on('end', () => flushStderr(true))
 	return () => flushStderr(true)

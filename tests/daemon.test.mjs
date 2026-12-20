@@ -540,6 +540,8 @@ test('tray: macOS prefers bundled universal binary and falls back to swiftc when
 			}
 			queueMicrotask(() => {
 				stderrListeners.get('data')?.('narwal-tray: action toggle-autostart failed: denied\n')
+				const burst = Array.from({ length: 200 }, (_, i) => `burst-line-${i}: ${'x'.repeat(60)}`).join('\n') + '\n'
+				stderrListeners.get('data')?.(burst)
 				stderrListeners.get('end')?.()
 			})
 			return { pid: 12345, stderr, on() {}, kill() {} }
@@ -551,6 +553,11 @@ test('tray: macOS prefers bundled universal binary and falls back to swiftc when
 	assert.deepEqual(spawnStdio, ['ignore', 'ignore', 'pipe'])
 	assert.equal(swiftcCalled, false, 'bundled universal binary must avoid invoking swiftc')
 	assert.ok(bundledWarnings.some(w => /action toggle-autostart failed: denied/.test(w)))
+	assert.equal(
+		bundledWarnings.filter(w => /burst-line-\d+:/.test(w)).length,
+		200,
+		'all 200 complete stderr lines in a burst must be logged before capping partial tail',
+	)
 	await bundledHandle.stop()
 
 	const warnings = []
