@@ -788,21 +788,35 @@ test('dsh-launcher: detects installs, builds commands, probes /stats, and writes
 test('tray-model and bundled icon assets match contract', () => {
 	const running = buildTrayModel({
 		dshRunning: true,
-		plugin: { healthy: true, version: '0.6.11', deviceCount: 2, deviceName: 'Studio' },
+		plugin: {
+			healthy: true,
+			version: '0.6.11',
+			deviceCount: 2,
+			deviceName: 'Studio',
+			pairedDevices: [
+				{ id: 'p1', label: 'iPhone 16 Pro', connected: true, connectionMode: 'lan', connectedAt: 1000 },
+				{ id: 'p2', label: 'iPad Air', connected: true, connectionMode: 'relay', connectedAt: 2000 },
+				{ id: 'p3', label: 'Old Phone', connected: false, connectionMode: 'offline', connectedAt: null },
+			],
+		},
 		lifecycle: { state: DAEMON_STATES.RUNNING, crashesInWindow: 0, maxRestartsInWindow: 5 },
 	}, { locale: 'zh' })
 	assert.equal(running.tone, 'online')
-	assert.match(running.pluginText, /0\.6\.11/)
-	assert.match(running.pluginText, /2/)
-	assert.equal(running.items.find(i => i.id === 'start-dsh').enabled, false)
-	assert.equal(running.items.find(i => i.id === 'stop-dsh').enabled, true)
+	assert.equal(running.items.find(i => i.id === 'device-p1').connectionMode, 'lan')
+	assert.equal(running.items.find(i => i.id === 'device-p2').connectionMode, 'relay')
+	assert.equal(running.items.find(i => i.id === 'device-p3').connectionMode, 'offline')
+	for (const removed of ['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon']) {
+		assert.equal(running.items.find(i => i.id === removed), undefined, `${removed} must not appear in tray menu`)
+	}
+	assert.equal(running.items.filter(i => i.kind === 'switch').length, 1)
 	const toggleZhOff = running.items.find(i => i.id === 'toggle-autostart')
 	assert.ok(toggleZhOff)
+	assert.equal(toggleZhOff.kind, 'switch')
 	assert.equal(toggleZhOff.label, '开机自启')
 	assert.equal(toggleZhOff.action, 'toggle-autostart')
 	assert.equal(toggleZhOff.checked, false)
 	assert.equal(toggleZhOff.enabled, true)
-	assert.match(renderTrayStatusText(running), /Studio/)
+	assert.match(renderTrayStatusText(running), /iPhone 16 Pro/)
 
 	const circuit = buildTrayModel({
 		dshRunning: false,
@@ -811,10 +825,12 @@ test('tray-model and bundled icon assets match contract', () => {
 		lifecycle: { state: DAEMON_STATES.CIRCUIT_OPEN, crashesInWindow: 5, maxRestartsInWindow: 5 },
 	}, { locale: 'en' })
 	assert.equal(circuit.tone, 'error')
-	assert.ok(circuit.items.find(i => i.id === 'reset-breaker'))
-	assert.equal(circuit.items.find(i => i.id === 'restart-dsh').enabled, true)
+	assert.ok(circuit.items.find(i => i.id === 'no-devices'))
+	assert.equal(circuit.items.find(i => i.id === 'reset-breaker'), undefined)
+	assert.equal(circuit.items.find(i => i.id === 'restart-dsh'), undefined)
 	const toggleEnOn = circuit.items.find(i => i.id === 'toggle-autostart')
 	assert.ok(toggleEnOn)
+	assert.equal(toggleEnOn.kind, 'switch')
 	assert.equal(toggleEnOn.label, 'Launch at Login')
 	assert.equal(toggleEnOn.checked, true)
 	assert.equal(toggleEnOn.enabled, true)
@@ -828,9 +844,12 @@ test('tray-model and bundled icon assets match contract', () => {
 	assert.equal(stopping.items.find(i => i.id === 'toggle-autostart').enabled, false)
 
 	const assets = resolveTrayAssets()
-	for (const key of ['png16', 'png32', 'png48', 'png64', 'png128', 'icns', 'ico', 'macBundledBinary', 'macHelperSource', 'winHelperScript']) {
+	for (const key of ['png16', 'png32', 'png48', 'png64', 'png128', 'icns', 'ico', 'svgTemplate', 'macBundledBinary', 'macHelperSource', 'winHelperScript']) {
 		assert.ok(existsSync(assets[key]), `missing tray asset: ${key}`)
 	}
+	const svg = readFileSync(assets.svgTemplate, 'utf8')
+	assert.match(svg, /viewBox="0 0 32 32"/)
+	assert.match(svg, /fill-rule="evenodd"/)
 	assert.deepEqual([...readFileSync(assets.png32).subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47])
 	assert.equal(readFileSync(assets.icns).subarray(0, 4).toString('ascii'), 'icns')
 	const ico = readFileSync(assets.ico)
@@ -904,6 +923,7 @@ test('NarwalDaemon: toggle-autostart IPC uses load:false/unload:false on macOS, 
 		platform: 'darwin',
 		pollIntervalMs: 60_000,
 		enableTray: false,
+		enableStandby: false,
 		launchOnBoot: false,
 		autostart: {
 			getStatus: async () => ({ platform: 'darwin', installed, loaded: false }),
@@ -1158,6 +1178,7 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 		bridgePort: 48317,
 		pollIntervalMs: 60_000, // driven manually via tick()
 		enableTray: false,
+		enableStandby: false,
 		clock: () => clockMs,
 		lifecycleOptions: {
 			baseDelayMs: 2000,
@@ -1279,6 +1300,7 @@ test('NarwalDaemon: expired plugin-dispose marker does not mask crash occurring 
 		platform: 'darwin',
 		pollIntervalMs: 60_000,
 		enableTray: false,
+		enableStandby: false,
 		clock: () => clockMs,
 		lifecycleOptions: { baseDelayMs: 2000, maxRestartsInWindow: 3 },
 		launcher: {
@@ -1340,6 +1362,7 @@ test('NarwalDaemon: stop-dsh and restart-dsh stay honest when stop times out', a
 		platform: 'darwin',
 		pollIntervalMs: 60_000,
 		enableTray: false,
+		enableStandby: false,
 		launcher: {
 			probeProcess: async () => ({ running: true, pid: 777, source: 'mock' }),
 			probeHealth: async () => ({ healthy: true, version: '0.6.11', deviceCount: 0, devices: [] }),

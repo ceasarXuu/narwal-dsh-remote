@@ -14,10 +14,13 @@ import {
 	openDsh,
 	probeDshProcess,
 	probePluginHealth,
+	readPersistedPairedDevices,
+	stopDsh,
 } from './dsh-launcher.js'
 import { createIpcClient } from './ipc.js'
 import { DAEMON_STATES } from './lifecycle.js'
 import { readJsonSafe, resolveDaemonPaths, writeShutdownMarker } from './paths.js'
+import { createPluginUpdater, resolveInstalledPluginDir } from './plugin-updater.js'
 import { buildTrayModel, renderTrayStatusText } from './tray-model.js'
 import { detectDefaultLocale, startTrayAdapter } from './tray.js'
 
@@ -68,6 +71,8 @@ Commands:
   launch-dsh [--wait] [--port 48317] [--json]
   open-dsh
   restart-dsh
+  check-update [--json]
+  update-plugin [--json]
   tray [--print] [--json] [--locale zh|en]
   help
 `)
@@ -146,7 +151,10 @@ async function collectFallbackStatus(paths, port, locale) {
 	const proc = await probeDshProcess({ statusFile: paths.pluginStatusFile })
 	const plugin = proc.running
 		? await probePluginHealth({ port, statusFile: paths.pluginStatusFile })
-		: { healthy: false, reachable: false, port, deviceCount: 0, devices: [] }
+		: { healthy: false, reachable: false, port, deviceCount: 0, devices: [], pairedDevices: [] }
+	const pairedDevices = (proc.running && plugin.healthy)
+		? (Array.isArray(plugin.pairedDevices) ? plugin.pairedDevices : [])
+		: readPersistedPairedDevices(paths.profileHome)
 	const autostart = await getAutostartStatus()
 	const installation = detectDshInstallation()
 	const snapshot = {
@@ -155,6 +163,7 @@ async function collectFallbackStatus(paths, port, locale) {
 		dshRunning: proc.running,
 		dshPid: proc.pid,
 		plugin,
+		pairedDevices,
 		lifecycle: {
 			state: proc.running ? DAEMON_STATES.RUNNING : DAEMON_STATES.DSH_STOPPED_CLEAN,
 			crashesInWindow: 0,
@@ -262,6 +271,74 @@ async function cmdSimpleIpcOrFallback(action, paths) {
 	return 1
 }
 
+async function cmdCheckUpdate(flags, paths) {
+	const client = createIpcClient({ stateFile: paths.stateFile, timeoutMs: 20_000 })
+	const ipcResp = await client.sendAction('check-plugin-update')
+	if (ipcResp.ok || ipcResp.error !== 'daemon-not-running') {
+		const status = ipcResp.result?.pluginUpdate ?? null
+		if (flags.get('json')) printJson(status ?? ipcResp)
+		else if (status?.state === 'available') {
+			process.stdout.write(`Update available: v${status.currentVersion} -> v${status.latestVersion}\n`)
+		} else if (status?.state === 'up-to-date') {
+			process.stdout.write(`Already up to date (v${status.currentVersion}).\n`)
+		} else {
+			process.stderr.write(`Update check failed (${status?.errorCode ?? ipcResp.error ?? 'unknown'}): ${status?.error ?? ipcResp.error ?? ''}\n`)
+		}
+		return ipcResp.ok ? 0 : 1
+	}
+
+	const updater = createPluginUpdater({
+		pluginDir: resolveInstalledPluginDir(),
+	})
+	const status = await updater.checkForUpdate({ force: true })
+	if (flags.get('json')) printJson(status)
+	else if (status.state === 'available') {
+		process.stdout.write(`Update available: v${status.currentVersion} -> v${status.latestVersion}\n`)
+	} else if (status.state === 'up-to-date') {
+		process.stdout.write(`Already up to date (v${status.currentVersion}).\n`)
+	} else {
+		process.stderr.write(`Update check failed (${status.errorCode ?? 'unknown'}): ${status.error ?? ''}\n`)
+	}
+	return status.state === 'error' ? 1 : 0
+}
+
+async function cmdUpdatePlugin(flags, paths) {
+	const client = createIpcClient({ stateFile: paths.stateFile, timeoutMs: 90_000 })
+	const ipcResp = await client.sendAction('apply-plugin-update')
+	if (ipcResp.ok || ipcResp.error !== 'daemon-not-running') {
+		const result = ipcResp.result ?? ipcResp
+		if (flags.get('json')) printJson(result)
+		else if (ipcResp.ok && result.alreadyLatest) {
+			process.stdout.write(`Already up to date (v${result.version}).\n`)
+		} else if (ipcResp.ok) {
+			process.stdout.write(`Updated plugin from v${result.from} to v${result.to}.\n`)
+		} else {
+			process.stderr.write(`Plugin update failed (${result.errorCode ?? ipcResp.error ?? 'unknown'}): ${result.error ?? ipcResp.error ?? ''}\n`)
+		}
+		return ipcResp.ok ? 0 : 1
+	}
+
+	const updater = createPluginUpdater({
+		pluginDir: resolveInstalledPluginDir(),
+		isDshRunning: async () => (await probeDshProcess({ statusFile: paths.pluginStatusFile })).running,
+		stopDsh: async () => {
+			const proc = await probeDshProcess({ statusFile: paths.pluginStatusFile })
+			return stopDsh({ pid: proc.pid, markerFile: paths.shutdownMarkerFile, reason: 'cli-plugin-update' })
+		},
+		restartDsh: async () => launchDsh({ background: true }),
+	})
+	const result = await updater.applyUpdate()
+	if (flags.get('json')) printJson(result)
+	else if (result.ok && result.alreadyLatest) {
+		process.stdout.write(`Already up to date (v${result.version}).\n`)
+	} else if (result.ok) {
+		process.stdout.write(`Updated plugin from v${result.from} to v${result.to}.\n`)
+	} else {
+		process.stderr.write(`Plugin update failed (${result.errorCode ?? 'unknown'}): ${result.error ?? ''}\n`)
+	}
+	return result.ok ? 0 : 1
+}
+
 async function cmdTray(flags, paths) {
 	const port = Number(flags.get('port')) || DEFAULT_BRIDGE_PORT
 	const locale = typeof flags.get('locale') === 'string' ? flags.get('locale') : detectDefaultLocale()
@@ -306,6 +383,8 @@ async function main() {
 		case 'launch-dsh': return cmdLaunchDsh(flags, paths)
 		case 'open-dsh': return cmdSimpleIpcOrFallback('open-dsh', paths)
 		case 'restart-dsh': return cmdSimpleIpcOrFallback('restart-dsh', paths)
+		case 'check-update': return cmdCheckUpdate(flags, paths)
+		case 'update-plugin': return cmdUpdatePlugin(flags, paths)
 		case 'tray': return cmdTray(flags, paths)
 		case 'help':
 		case '--help':

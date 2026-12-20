@@ -19,6 +19,7 @@ export function resolveTrayAssets(baseDir = DAEMON_DIR) {
 		png128: join(assetsDir, 'narwal-tray-128.png'),
 		icns: join(assetsDir, 'narwal-tray.icns'),
 		ico: join(assetsDir, 'narwal-tray.ico'),
+		svgTemplate: join(assetsDir, 'narwal-tray-template.svg'),
 		macBundledBinary: join(baseDir, 'bin', 'narwal-tray-darwin-universal'),
 		macHelperSource: join(baseDir, 'tray-macos.swift'),
 		winHelperScript: join(baseDir, 'tray-windows.ps1'),

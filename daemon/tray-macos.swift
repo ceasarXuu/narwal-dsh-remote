@@ -7,14 +7,19 @@ import Foundation
 
 struct TrayMenuItemModel: Decodable, Equatable {
     let id: String
+    let kind: String?
     let label: String?
     let action: String?
     let enabled: Bool?
     let checked: Bool?
     let separator: Bool?
+    let connected: Bool?
+    let connectionMode: String?
+    let statusText: String?
 }
 
 struct TrayModel: Decodable, Equatable {
+    let locale: String?
     let title: String?
     let tone: String?
     let badge: String?
@@ -38,23 +43,136 @@ struct ActionEnvelope: Decodable {
     let error: String?
 }
 
+private func addQuadCurve(to path: NSBezierPath, from p0: NSPoint, control c: NSPoint, to p1: NSPoint) {
+    let cp1 = NSPoint(x: p0.x + (2.0 / 3.0) * (c.x - p0.x), y: p0.y + (2.0 / 3.0) * (c.y - p0.y))
+    let cp2 = NSPoint(x: p1.x + (2.0 / 3.0) * (c.x - p1.x), y: p1.y + (2.0 / 3.0) * (c.y - p1.y))
+    path.curve(to: p1, controlPoint1: cp1, controlPoint2: cp2)
+}
+
+/// Renders the exact NarwalMark silhouette natively as a monochrome template NSImage.
+/// Uses flipped=true so top-left 32x32 coordinates match SwiftUI/SVG 1:1.
+private func makeNarwalTemplateImage(size: CGFloat = 18.0) -> NSImage {
+    let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+        let path = NSBezierPath()
+        path.windingRule = .evenOdd
+
+        var cur = NSPoint(x: 16, y: 5)
+        path.move(to: cur)
+        func q(_ ax: CGFloat, _ ay: CGFloat, _ x: CGFloat, _ y: CGFloat) {
+            let next = NSPoint(x: x, y: y)
+            addQuadCurve(to: path, from: cur, control: NSPoint(x: ax, y: ay), to: next)
+            cur = next
+        }
+        // Hair and outer silhouette
+        q(14, 2, 9, 5)
+        q(14, -3, 19, 5)
+        q(26, 6, 27, 15)
+        q(31, 16, 32, 23)
+        q(29, 24, 27, 22)
+        q(27, 30, 16, 30)
+        q(5, 30, 5, 22)
+        q(3, 24, 0, 23)
+        q(1, 16, 5, 15)
+        q(6, 5, 16, 5)
+        path.close()
+
+        // Headband
+        cur = NSPoint(x: 7, y: 15)
+        path.move(to: cur)
+        q(16, -1, 25, 15)
+        q(16, 5, 7, 15)
+        path.close()
+
+        // Face and fringe
+        cur = NSPoint(x: 7, y: 19)
+        path.move(to: cur)
+        q(7, 15, 12, 13)
+        q(13, 15, 17, 16)
+        q(16, 14, 17, 12)
+        q(25, 14, 25, 19)
+        q(25, 27, 16, 27)
+        q(7, 27, 7, 19)
+        path.close()
+
+        // Eyes and mouth
+        path.appendOval(in: NSRect(x: 9, y: 17, width: 4, height: 6))
+        path.appendOval(in: NSRect(x: 19, y: 17, width: 4, height: 6))
+        path.appendOval(in: NSRect(x: 14, y: 23, width: 4, height: 2))
+
+        let scale = min(rect.width, rect.height) / 32.0
+        var transform = AffineTransform.identity
+        transform.translate(x: rect.midX - 16.0 * scale, y: rect.midY - 16.0 * scale)
+        transform.scale(x: scale, y: scale)
+        path.transform(using: transform)
+
+        NSColor.black.setFill()
+        path.fill()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+private func statusDotColor(for mode: String?) -> NSColor {
+    switch mode {
+    case "lan":
+        return NSColor(srgbRed: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0, alpha: 1.0)
+    case "relay":
+        return NSColor(srgbRed: 0x0A / 255.0, green: 0x84 / 255.0, blue: 0xFF / 255.0, alpha: 1.0)
+    default:
+        return NSColor(srgbRed: 0x8E / 255.0, green: 0x8E / 255.0, blue: 0x93 / 255.0, alpha: 1.0)
+    }
+}
+
+private final class StatusDotView: NSView {
+    private let color: NSColor
+
+    init(color: NSColor, size: CGFloat = 7.0) {
+        self.color = color
+        super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: size),
+            heightAnchor.constraint(equalToConstant: size),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(ovalIn: bounds)
+        color.setFill()
+        path.fill()
+    }
+}
+
 final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ipcURL: URL
     private let ipcToken: String
-    private let iconPath: String?
     private let locale: String
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var lastAppliedModel: TrayModel?
     private var lastTooltip: String?
-    private var lastAppearsDisabled: Bool?
     private var pollTimer: Timer?
     private var consecutiveFailures = 0
+    private var pollInFlight = false
+    private var stateEpoch = 0
+    private var menuIsOpen = false
+    private var switchInFlight = false
+    private var actionInFlight = false
+    private weak var activeSwitchControl: NSSwitch?
+    private var activeSwitchAction: String?
+    private var activeSwitchState: NSControl.StateValue = .off
 
-    init(ipcURL: URL, ipcToken: String, iconPath: String?, locale: String) {
+    private let menuWidth: CGFloat = 248.0
+
+    init(ipcURL: URL, ipcToken: String, locale: String) {
         self.ipcURL = ipcURL
         self.ipcToken = ipcToken
-        self.iconPath = iconPath
         self.locale = locale
         super.init()
     }
@@ -62,18 +180,14 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            if let iconPath = iconPath, let image = NSImage(contentsOfFile: iconPath) {
-                image.size = NSSize(width: 18, height: 18)
-                image.isTemplate = false
-                button.image = image
-            } else {
-                button.title = "N"
-            }
-            button.toolTip = "Narwal Daemon"
+            button.image = makeNarwalTemplateImage(size: 18.0)
+            button.imagePosition = .imageOnly
+            button.toolTip = "Narwal"
         }
 
         menu = NSMenu()
         menu.autoenablesItems = false
+        menu.minimumWidth = menuWidth
         menu.delegate = self
         statusItem.menu = menu
 
@@ -86,40 +200,228 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
         pollStatus()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
     }
 
     private func renderPlaceholderMenu() {
         menu.removeAllItems()
-        let connectingLabel = locale.hasPrefix("zh") ? "正在连接守护进程…" : "Connecting to Narwal Daemon…"
-        let statusEntry = NSMenuItem(title: connectingLabel, action: nil, keyEquivalent: "")
-        statusEntry.isEnabled = false
-        menu.addItem(statusEntry)
-        menu.addItem(NSMenuItem.separator())
-        let quitLabel = locale.hasPrefix("zh") ? "退出图标" : "Close Menu Icon"
-        let quitItem = NSMenuItem(title: quitLabel, action: #selector(closeHelper), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        let connectingItem = NSMenuItem(title: "Narwal", action: nil, keyEquivalent: "")
+        connectingItem.isEnabled = false
+        connectingItem.attributedTitle = NSAttributedString(
+            string: "Narwal",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        menu.addItem(connectingItem)
+    }
+
+    private func makeHintItem(label: String) -> NSMenuItem {
+        let horizontalInset: CGFloat = 14.0
+        let verticalInset: CGFloat = 6.0
+        let labelWidth = menuWidth - horizontalInset * 2.0
+
+        let field = NSTextField(wrappingLabelWithString: label)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        field.textColor = .secondaryLabelColor
+        field.preferredMaxLayoutWidth = labelWidth
+        field.isSelectable = false
+
+        let fitted = field.fittingSize
+        let rowHeight = max(24.0, ceil(fitted.height) + verticalInset * 2.0)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: rowHeight))
+        container.autoresizingMask = [.width]
+        container.addSubview(field)
+
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: rowHeight),
+            field.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: horizontalInset),
+            field.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalInset),
+            field.topAnchor.constraint(equalTo: container.topAnchor, constant: verticalInset),
+            field.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -verticalInset),
+        ])
+
+        let item = NSMenuItem()
+        item.isEnabled = false
+        item.view = container
+        return item
+    }
+
+    private func makeHeaderItem(label: String) -> NSMenuItem {
+        let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.attributedTitle = NSAttributedString(
+            string: label,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        return item
+    }
+
+    private func makeEmptyItem(label: String) -> NSMenuItem {
+        let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.attributedTitle = NSAttributedString(
+            string: label,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+        return item
+    }
+
+    private func makeDeviceItem(_ model: TrayMenuItemModel) -> NSMenuItem {
+        let rowHeight: CGFloat = 26.0
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: rowHeight))
+        container.autoresizingMask = [.width]
+
+        let dotColor = statusDotColor(for: model.connectionMode)
+        let dot = StatusDotView(color: dotColor, size: 7.0)
+
+        let titleLabel = NSTextField(labelWithString: model.label ?? "")
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        titleLabel.textColor = (model.connected == true) ? .labelColor : .secondaryLabelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let badgeText = model.statusText ?? ""
+        let badgeLabel = NSTextField(labelWithString: badgeText)
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        badgeLabel.textColor = (model.connectionMode == "lan" || model.connectionMode == "relay")
+            ? dotColor
+            : .secondaryLabelColor
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        container.addSubview(dot)
+        container.addSubview(titleLabel)
+        container.addSubview(badgeLabel)
+
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: rowHeight),
+            dot.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            dot.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            badgeLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 10),
+            badgeLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            badgeLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+
+        let item = NSMenuItem()
+        item.isEnabled = false
+        item.view = container
+        return item
+    }
+
+    private func makeSwitchItem(_ model: TrayMenuItemModel) -> NSMenuItem {
+        let rowHeight: CGFloat = 30.0
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: rowHeight))
+        container.autoresizingMask = [.width]
+
+        let titleLabel = NSTextField(labelWithString: model.label ?? "")
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let toggle = NSSwitch()
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        toggle.controlSize = .small
+        let state: NSControl.StateValue = (model.checked == true) ? .on : .off
+        toggle.state = state
+        toggle.isEnabled = (model.enabled ?? true) && !switchInFlight
+        toggle.target = self
+        toggle.action = #selector(handleSwitchChanged(_:))
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
+
+        container.addSubview(titleLabel)
+        container.addSubview(toggle)
+
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: rowHeight),
+            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            titleLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            toggle.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 12),
+            toggle.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            toggle.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+        ])
+
+        activeSwitchControl = toggle
+        activeSwitchAction = model.action
+        activeSwitchState = state
+
+        let item = NSMenuItem()
+        item.isEnabled = model.enabled ?? true
+        item.view = container
+        return item
+    }
+
+    private func makeActionItem(_ model: TrayMenuItemModel) -> NSMenuItem {
+        let actionName = model.action ?? ""
+        let isClickable = !actionName.isEmpty && (model.enabled ?? true) && !actionInFlight
+        let item = NSMenuItem(
+            title: model.label ?? "",
+            action: isClickable ? #selector(handleActionItemClicked(_:)) : nil,
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = actionName
+        item.isEnabled = isClickable
+        return item
     }
 
     private func applyModel(_ model: TrayModel) {
         if let button = statusItem.button {
-            let nextTooltip = model.tooltip ?? model.title ?? "Narwal Daemon"
+            let nextTooltip = model.tooltip ?? model.title ?? "Narwal"
             if lastTooltip != nextTooltip {
                 button.toolTip = nextTooltip
                 lastTooltip = nextTooltip
-            }
-            let nextDisabled = (model.tone == "stopped")
-            if lastAppearsDisabled != nextDisabled {
-                button.appearsDisabled = nextDisabled
-                lastAppearsDisabled = nextDisabled
             }
         }
 
         if lastAppliedModel == model {
             return
         }
+
+        // Avoid tearing down an open menu while the user is interacting with NSSwitch or an action.
+        if menuIsOpen && (switchInFlight || actionInFlight) {
+            return
+        }
+        if menuIsOpen, let prev = lastAppliedModel, let prevItems = prev.items, let nextItems = model.items {
+            let prevIds = prevItems.map { $0.id }
+            let nextIds = nextItems.map { $0.id }
+            if prevIds == nextIds {
+                let nonSwitchChanged = zip(prevItems, nextItems).contains { a, b in
+                    a.kind != "switch" && a != b
+                }
+                if !nonSwitchChanged, let sw = nextItems.first(where: { $0.kind == "switch" }) {
+                    let nextState: NSControl.StateValue = (sw.checked == true) ? .on : .off
+                    activeSwitchState = nextState
+                    activeSwitchControl?.state = nextState
+                    activeSwitchControl?.isEnabled = (sw.enabled ?? true) && !switchInFlight
+                    lastAppliedModel = model
+                    return
+                }
+            }
+        }
+
         lastAppliedModel = model
+        activeSwitchControl = nil
+        activeSwitchAction = nil
 
         menu.removeAllItems()
         for item in model.items ?? [] {
@@ -127,29 +429,56 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(NSMenuItem.separator())
                 continue
             }
-            let menuItem = NSMenuItem(
-                title: item.label ?? "",
-                action: item.action != nil ? #selector(handleMenuAction(_:)) : nil,
-                keyEquivalent: ""
-            )
-            menuItem.isEnabled = item.enabled ?? false
-            menuItem.state = (item.checked == true) ? .on : .off
-            menuItem.representedObject = item.action
-            menuItem.target = self
-            menu.addItem(menuItem)
+            switch item.kind {
+            case "hint":
+                menu.addItem(makeHintItem(label: item.label ?? ""))
+            case "header":
+                menu.addItem(makeHeaderItem(label: item.label ?? ""))
+            case "device":
+                menu.addItem(makeDeviceItem(item))
+            case "empty":
+                menu.addItem(makeEmptyItem(label: item.label ?? ""))
+            case "action":
+                menu.addItem(makeActionItem(item))
+            case "switch":
+                menu.addItem(makeSwitchItem(item))
+            default:
+                let menuItem = NSMenuItem(title: item.label ?? "", action: nil, keyEquivalent: "")
+                menuItem.isEnabled = item.enabled ?? false
+                menu.addItem(menuItem)
+            }
         }
     }
 
-    private func pollStatus() {
-        var request = URLRequest(url: ipcURL.appendingPathComponent("v1/status"))
+    private func buildStatusRequest() -> URLRequest {
+        var components = URLComponents(url: ipcURL.appendingPathComponent("v1/status"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "locale", value: locale)]
+        let url = components?.url ?? ipcURL.appendingPathComponent("v1/status")
+        var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 1.8
         request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(locale, forHTTPHeaderField: "Accept-Language")
+        return request
+    }
 
+    private func pollStatus() {
+        if pollInFlight {
+            return
+        }
+        pollInFlight = true
+        let requestEpoch = stateEpoch
+        let request = buildStatusRequest()
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
+            defer {
+                DispatchQueue.main.async {
+                    self.pollInFlight = false
+                }
+            }
             if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
                 DispatchQueue.main.async {
+                    if requestEpoch != self.stateEpoch { return }
                     self.consecutiveFailures += 1
                     if self.consecutiveFailures >= 5 {
                         NSApp.terminate(nil)
@@ -163,20 +492,34 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
+                if requestEpoch != self.stateEpoch || self.switchInFlight || self.actionInFlight {
+                    return
+                }
                 self.consecutiveFailures = 0
                 self.applyModel(tray)
             }
         }.resume()
     }
 
-    @objc private func handleMenuAction(_ sender: NSMenuItem) {
-        guard let action = sender.representedObject as? String, !action.isEmpty else { return }
+    @objc private func handleSwitchChanged(_ sender: NSSwitch) {
+        guard !switchInFlight, let action = activeSwitchAction, !action.isEmpty else {
+            sender.state = activeSwitchState
+            return
+        }
+        let previousState = activeSwitchState
+        let targetEnabled = (sender.state == .on)
+        switchInFlight = true
+        sender.isEnabled = false
+
         var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
         request.httpMethod = "POST"
         request.timeoutInterval = 5.0
         request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["action": action], options: [])
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["action": action, "enabled": targetEnabled],
+            options: []
+        )
 
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
@@ -188,17 +531,56 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
             }
             DispatchQueue.main.async {
-                if action == "quit-daemon" && actionOK {
-                    NSApp.terminate(nil)
+                self.switchInFlight = false
+                self.stateEpoch += 1
+                if actionOK {
+                    self.activeSwitchState = targetEnabled ? .on : .off
+                    sender.state = self.activeSwitchState
                 } else {
-                    self.pollStatus()
+                    self.activeSwitchState = previousState
+                    sender.state = previousState
                 }
+                sender.isEnabled = true
+                self.pollStatus()
             }
         }.resume()
     }
 
-    @objc private func closeHelper() {
-        NSApp.terminate(nil)
+    @objc private func handleActionItemClicked(_ sender: NSMenuItem) {
+        guard !actionInFlight,
+              let action = sender.representedObject as? String,
+              !action.isEmpty else {
+            return
+        }
+        actionInFlight = true
+        sender.isEnabled = false
+
+        var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = (action == "apply-plugin-update") ? 90.0 : 25.0
+        request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["action": action],
+            options: []
+        )
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let decoded = data.flatMap { try? JSONDecoder().decode(ActionEnvelope.self, from: $0) }
+            let actionOK = (error == nil) && (statusCode == 200) && (decoded?.ok ?? false)
+            if !actionOK {
+                let detail = error?.localizedDescription ?? decoded?.error ?? "http-\(statusCode)"
+                fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
+            }
+            DispatchQueue.main.async {
+                self.actionInFlight = false
+                self.stateEpoch += 1
+                self.lastAppliedModel = nil
+                self.pollStatus()
+            }
+        }.resume()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -215,14 +597,13 @@ guard let rawURL = env["NARWAL_IPC_URL"],
     exit(2)
 }
 
-let iconPath = env["NARWAL_TRAY_ICON"]
-let locale = env["NARWAL_TRAY_LOCALE"] ?? Locale.preferredLanguages.first ?? "en"
+let locale = Locale.preferredLanguages.first ?? env["NARWAL_TRAY_LOCALE"] ?? "en"
 
 signal(SIGTERM) { _ in DispatchQueue.main.async { NSApp.terminate(nil) } }
 signal(SIGINT) { _ in DispatchQueue.main.async { NSApp.terminate(nil) } }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = NarwalTrayApp(ipcURL: ipcURL, ipcToken: ipcToken, iconPath: iconPath, locale: locale)
+let delegate = NarwalTrayApp(ipcURL: ipcURL, ipcToken: ipcToken, locale: locale)
 app.delegate = delegate
 app.run()

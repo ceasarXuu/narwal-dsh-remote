@@ -177,6 +177,55 @@ async function pluginUpdateRequest(bridge, req, res, corsHeaders) {
 	return res.writeHead(400, noStore).end()
 }
 
+function buildPairedDevices(bridge, v2) {
+	const activeById = new Map()
+	const relaySocket = bridge.relay?.socket ?? null
+	for (const d of bridge.devices?.values?.() ?? []) {
+		if (!d || typeof d.tokenId !== 'string' || !d.tokenId) continue
+		const mode = (d.transport === 'relay' || (!d.transport && relaySocket && d.socket === relaySocket)) ? 'relay' : 'lan'
+		const connectedAt = Number.isFinite(d.connectedAt) ? d.connectedAt : null
+		const prev = activeById.get(d.tokenId)
+		if (!prev) {
+			activeById.set(d.tokenId, { label: d.label, mode, connectedAt })
+			continue
+		}
+		const nextMode = (prev.mode === 'lan' || mode === 'lan') ? 'lan' : 'relay'
+		const nextConnectedAt = connectedAt !== null && (prev.connectedAt === null || connectedAt > prev.connectedAt)
+			? connectedAt
+			: prev.connectedAt
+		activeById.set(d.tokenId, { label: prev.label || d.label, mode: nextMode, connectedAt: nextConnectedAt })
+	}
+
+	const seen = new Set()
+	const out = []
+	const pushEntry = (id, label) => {
+		if (typeof id !== 'string' || !id || seen.has(id)) return
+		seen.add(id)
+		const active = activeById.get(id)
+		out.push({
+			id,
+			label: String(label || active?.label || id).trim().slice(0, 80) || id,
+			connected: Boolean(active),
+			connectionMode: active ? active.mode : 'offline',
+			connectedAt: active ? active.connectedAt : null,
+		})
+	}
+
+	for (const record of v2?.pairings?.list?.() ?? []) {
+		if (!record || typeof record.id !== 'string') continue
+		// Authoritative completed v2 pairing requires phoneKey (or currently connected).
+		if (!record.phoneKey && !activeById.has(record.id)) continue
+		pushEntry(record.id, record.label)
+	}
+	for (const token of bridge.store?.list?.() ?? []) {
+		if (!token || typeof token.id !== 'string') continue
+		// Authoritative completed v1 pairing requires deviceId (or currently connected).
+		if (!token.deviceId && !activeById.has(token.id)) continue
+		pushEntry(token.id, token.label)
+	}
+	return out
+}
+
 export async function handlePanelRequest(bridge, req, res) {
 	if (bridge.stopping) {
 		res.writeHead(503).end()
@@ -349,7 +398,11 @@ export async function handlePanelRequest(bridge, req, res) {
 				defaultDeviceName: nameSnap.defaultDeviceName,
 				customDeviceName: nameSnap.customDeviceName,
 				tokens: bridge.store.list().length + (v2?.pairings.list().length ?? 0),
-				...(localPanel ? { encryptedPairing: Boolean(v2), compat: buildCompatSnapshot(bridge) } : {}),
+				...(localPanel ? {
+					encryptedPairing: Boolean(v2),
+					compat: buildCompatSnapshot(bridge),
+					pairedDevices: buildPairedDevices(bridge, v2),
+				} : {}),
 				traffic: bridge.traffic.snapshot(),
 				devices: [...bridge.devices.values()].filter(d => !d.transport || localPanel).map((d) => ({
 					sessionId: d.sessionId,

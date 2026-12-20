@@ -17,11 +17,19 @@ if ([string]::IsNullOrWhiteSpace($ipcUrl) -or [string]::IsNullOrWhiteSpace($ipcT
 }
 
 $ipcUrl = $ipcUrl.TrimEnd('/')
-$headers = @{ Authorization = "Bearer $ipcToken" }
+$locale = [System.Globalization.CultureInfo]::CurrentUICulture.Name
+if ([string]::IsNullOrWhiteSpace($locale)) {
+    $locale = if ($env:NARWAL_TRAY_LOCALE) { $env:NARWAL_TRAY_LOCALE } else { 'en' }
+}
+$encodedLocale = [System.Uri]::EscapeDataString($locale)
+$headers = @{
+    Authorization = "Bearer $ipcToken"
+    'Accept-Language' = $locale
+}
 $failures = 0
 
 $notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-$notifyIcon.Text = 'Narwal Daemon'
+$notifyIcon.Text = 'Narwal'
 $notifyIcon.Visible = $true
 
 if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
@@ -40,34 +48,32 @@ $contextMenu.add_Opening({ Update-NarwalMenu })
 $notifyIcon.ContextMenuStrip = $contextMenu
 
 function Invoke-NarwalAction {
-    param([string]$Action)
-    $actionOk = $false
+    param(
+        [string]$Action,
+        [Nullable[bool]]$Enabled = $null
+    )
     try {
-        $body = (@{ action = $Action } | ConvertTo-Json -Compress)
-        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
-        if ($resp -and $resp.ok -eq $true) {
-            $actionOk = $true
-        } else {
+        $payload = @{ action = $Action }
+        if ($null -ne $Enabled) {
+            $payload.enabled = [bool]$Enabled
+        }
+        $timeout = if ($Action -eq 'apply-plugin-update') { 90 } else { 15 }
+        $body = ($payload | ConvertTo-Json -Compress)
+        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec $timeout
+        if (-not $resp -or $resp.ok -ne $true) {
             $errText = if ($resp -and $resp.error) { [string]$resp.error } else { 'action-failed' }
             [Console]::Error.WriteLine("narwal-tray: action $Action failed: $errText")
         }
     } catch {
         [Console]::Error.WriteLine("narwal-tray: action $Action failed: $($_.Exception.Message)")
     }
-    if ($Action -eq 'quit-daemon' -and $actionOk) {
-        $script:timer.Stop()
-        $notifyIcon.Visible = $false
-        $notifyIcon.Dispose()
-        [System.Windows.Forms.Application]::Exit()
-    } else {
-        $script:lastTrayJson = ''
-        Update-NarwalMenu
-    }
+    $script:lastTrayJson = ''
+    Update-NarwalMenu
 }
 
 function Update-NarwalMenu {
     try {
-        $resp = Invoke-RestMethod -Method Get -Uri "$ipcUrl/v1/status" -Headers $headers -TimeoutSec 2
+        $resp = Invoke-RestMethod -Method Get -Uri "$ipcUrl/v1/status?locale=$encodedLocale" -Headers $headers -TimeoutSec 2
         if (-not $resp -or -not $resp.ok -or -not $resp.status.tray) {
             return
         }
@@ -88,17 +94,56 @@ function Update-NarwalMenu {
                 $null = $contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
                 continue
             }
-            $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
-            $menuItem.Enabled = [bool]$item.enabled
-            $menuItem.Checked = [bool]$item.checked
-            if ($item.action) {
-                $actionName = [string]$item.action
-                $menuItem.Tag = $actionName
+            if ($item.kind -eq 'hint') {
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+                $menuItem.Enabled = $false
+                $menuItem.ForeColor = [System.Drawing.SystemColors]::GrayText
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
+            }
+            if ($item.kind -eq 'device') {
+                $dot = switch ([string]$item.connectionMode) {
+                    'lan' { [char]0x25CF }
+                    'relay' { [char]0x25D0 }
+                    default { [char]0x25CB }
+                }
+                $statusSuffix = if ($item.statusText) { "  ($($item.statusText))" } else { '' }
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem("$dot $($item.label)$statusSuffix")
+                $menuItem.Enabled = $false
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
+            }
+            if ($item.kind -eq 'action') {
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+                $actionName = if ($item.action) { [string]$item.action } else { '' }
+                $menuItem.Checked = $false
+                $menuItem.Enabled = ([bool]$item.enabled) -and (-not [string]::IsNullOrWhiteSpace($actionName))
+                if ($menuItem.Enabled) {
+                    $menuItem.Tag = $actionName
+                    $menuItem.Add_Click({
+                        param($sender, $e)
+                        $sender.Enabled = $false
+                        Invoke-NarwalAction -Action ([string]$sender.Tag)
+                    })
+                }
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
+            }
+            if ($item.kind -eq 'switch') {
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+                $menuItem.Enabled = [bool]$item.enabled
+                $menuItem.Checked = [bool]$item.checked
+                $menuItem.Tag = @{ action = [string]$item.action; checked = [bool]$item.checked }
                 $menuItem.Add_Click({
                     param($sender, $e)
-                    Invoke-NarwalAction -Action ([string]$sender.Tag)
+                    $meta = $sender.Tag
+                    Invoke-NarwalAction -Action ([string]$meta.action) -Enabled (-not [bool]$meta.checked)
                 })
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
             }
+            $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+            $menuItem.Enabled = $false
             $null = $contextMenu.Items.Add($menuItem)
         }
     } catch {

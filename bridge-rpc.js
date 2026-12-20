@@ -1,5 +1,6 @@
 import { READ_ALOUD_METHODS, READ_ALOUD_STREAM_METHOD, invokeReadAloud, openReadAloudStream } from './read-aloud.js'
 import { CODE_REVIEW_METHODS, handleCodeReviewRpc } from './code-review.js'
+import { TIMELINE_METHODS, handleTimelineRpc } from './timeline.js'
 import { SIDE_CHAT_METHODS, invokeSideChatRpc } from './side-chat.js'
 import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
@@ -23,7 +24,8 @@ import { createSummaryGapMerger } from './session-summary-gap.js'
 import { pendingQuestionCallIds, projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
 import { readWorkspaceExpansion } from './workspace-expansion.js'
 import { workspaceFollowFilter } from './workspace-follow-revision.js'
-import { answerUserQuestion } from './user-questions.js?event-result-args'
+import { getPluginUiLists, guardPluginManagerCall, readPluginDetailFile } from './plugin-manager-bridge.js'
+import { answerToolApproval, answerUserQuestion } from './user-questions.js?event-result-args'
 
 function streamLog(event, details) {
 	try {
@@ -242,6 +244,38 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	if (ns === 'narwal' && method === 'getWorkspaceExpansion') {
 		sendResult({ id, ok: true, value: readWorkspaceExpansion(bridge) })
+		return
+	}
+	if (ns === 'narwal' && method === 'getPluginUiLists') {
+		void getPluginUiLists(bridge).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			sendResult({
+				id,
+				ok: false,
+				error: {
+					code: error?.code ?? 'narwal/plugin-ui-lists-failed',
+					message: error?.message ?? String(error),
+					details: error?.details ?? {},
+				},
+			})
+		})
+		return
+	}
+	if (ns === 'narwal' && method === 'readPluginDetailFile') {
+		void readPluginDetailFile(bridge, args, device).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			sendResult({
+				id,
+				ok: false,
+				error: {
+					code: typeof error?.code === 'string' ? error.code : 'narwal/detail-file-unavailable',
+					message: error?.message ?? String(error),
+					details: error?.details ?? {},
+				},
+			})
+		})
 		return
 	}
 	if (ns === 'narwal' && method === 'watchCompanion') {
@@ -646,6 +680,12 @@ export function handleDeviceFrame(bridge, device, text) {
 			.catch(error => sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/code-review', message: error?.message ?? 'Code review request failed.', details: error?.details ?? {} } }))
 		return
 	}
+	if (ns === 'narwal' && TIMELINE_METHODS.includes(method)) {
+		void handleTimelineRpc({ ctx: bridge.ctx, device, method, args })
+			.then(value => sendResult({ id, ok: true, value }))
+			.catch(error => sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/timeline', message: error?.message ?? 'Timeline request failed.', details: error?.details ?? {} } }))
+		return
+	}
 	if (ns === 'readAloud' && isRelayTransport(device)) {
 		const err = { code: 'narwal/read-aloud-unavailable', message: 'Relay 通道下请使用可计量的语音朗读入口。' }
 		sendResult({ id, ok: false, error: err })
@@ -682,6 +722,8 @@ export function handleDeviceFrame(bridge, device, text) {
 		result = bridge.todayTokenUsage.read(args)
 	} else if (ns === 'narwal' && method === 'answerUserQuestion') {
 		result = Promise.resolve().then(() => answerUserQuestion(device, args))
+	} else if (ns === 'narwal' && method === 'answerToolApproval') {
+		result = Promise.resolve().then(() => answerToolApproval(device, args))
 	} else if (ns === 'narwal' && method === 'getSessionSummaries') {
 		const readList = () => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer: device.peer })
 		result = readSessionSummaries(readList, args.knownRevision, Boolean(device.transport && args.encoding === 'gzip-shape'))
@@ -704,6 +746,10 @@ export function handleDeviceFrame(bridge, device, text) {
 	} else if (ns === 'narwal' && method === 'getSessionCursor') {
 		result = bridge.deps.invoke({ namespace: 'session', method: 'projections', args, peer: device.peer })
 			.then(baseline => ({ kind: baseline?.kind, asOfSeq: baseline?.asOfSeq }))
+	} else if (ns === 'pluginManager') {
+		result = Promise.resolve()
+			.then(() => guardPluginManagerCall(bridge, device, method, args))
+			.then(() => bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer }))
 	} else {
 		result = bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer })
 	}
@@ -761,6 +807,18 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		bridge.send(device, { id, ok: false, error: { code: 'narwal/read-aloud-unavailable', message: '当前连接不支持语音朗读。' } })
 		return
 	}
+	if (ns === 'narwal' && method === 'followForgePanel') {
+		if (!device.peer || device.tokenId === 'relay') {
+			bridge.send(device, { id, ok: false, error: { code: 'narwal/code-review-unavailable', message: '当前连接不支持代码审查实时状态。' } })
+			return
+		}
+		const sessionId = typeof streamArgs?.sessionId === 'string' ? streamArgs.sessionId.trim() : ''
+		if (!sessionId || sessionId.length > 256) {
+			bridge.send(device, { id, ok: false, error: { code: 'narwal/bad-request', message: '缺少有效的会话标识。', details: { field: 'sessionId' } } })
+			return
+		}
+		streamArgs = { sessionId }
+	}
 	const isReadAloudStream = ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD
 	let readAloudUnsubscribed = false
 	if (isReadAloudStream) {
@@ -807,7 +865,9 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 					isCancelled: readAloudCancelled,
 					onBytes: bytes => chargeReadAloudRelay(bridge, device, bytes, { isCancelled: readAloudCancelled }),
 				})
-				: await bridge.deps.stream({ namespace: ns, method, args: streamArgs, peer: device.peer })
+				: ns === 'narwal' && method === 'followForgePanel'
+					? await bridge.deps.stream({ namespace: 'forgePanel', method: 'follow', args: streamArgs, peer: device.peer })
+					: await bridge.deps.stream({ namespace: ns, method, args: streamArgs, peer: device.peer })
 	} catch (error) {
 		if (isReadAloudStream) {
 			device.pendingReadAloud?.delete(id)
@@ -817,14 +877,21 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 			}
 		}
 		if (device.activityRevision !== revision) return
+		const forgeUnavailable = ns === 'narwal' && method === 'followForgePanel' && (
+			isMethodNotFoundError(error)
+			|| error?.code === 'gateway/unknown-namespace'
+			|| error?.code === 'gateway/unknown-method'
+		)
 		bridge.send(device, {
 			id,
 			ok: false,
-			error: {
-				code: error?.code ?? 'narwal/bridge',
-				message: error?.message ?? String(error),
-				details: error?.details ?? {},
-			},
+			error: forgeUnavailable
+				? { code: 'narwal/code-review-unavailable', message: '当前桌面端未启用代码审查插件。', details: {} }
+				: {
+					code: error?.code ?? 'narwal/bridge',
+					message: error?.message ?? String(error),
+					details: error?.details ?? {},
+				},
 		})
 		return
 	}

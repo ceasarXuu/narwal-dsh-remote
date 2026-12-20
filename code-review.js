@@ -9,10 +9,22 @@ export const CODE_REVIEW_METHODS = [
 	'stageCodeReviewSession',
 	'trackCodeReview',
 	'postCodeReviewComment',
+	'submitCodeReview',
+	'mergeCodeReview',
+	'markCodeReviewReady',
+	'rerunCodeReviewChecks',
+	'setCodeReviewAutoMerge',
+	'getLocalDiff',
+	'getWorktreeBases',
+	'requestWorktree',
 ]
 
 const VALID_STATES = new Set(['open', 'closed', 'merged'])
 const VALID_ORDERS = new Set(['updated', 'newest', 'oldest'])
+const VALID_MERGE_METHODS = new Set(['merge', 'squash', 'rebase'])
+const VALID_REVIEW_EVENTS = new Set(['comment', 'approve', 'request-changes'])
+const VALID_DIFF_SIDES = new Set(['L', 'R'])
+const VALID_LOCAL_DIFF_SCOPES = new Set(['uncommitted', 'unstaged', 'staged'])
 const VALID_LIST_KINDS = ['review-requested', 'authored', 'involved']
 const MAX_URL_LENGTH = 2048
 const MAX_SESSION_ID_LENGTH = 256
@@ -39,6 +51,18 @@ const KNOWN_FORGE_ERRORS = new Set([
 	'forgePanel/review-failed',
 	'forgePanel/worktrees-unavailable',
 	'forgePanel/session-busy',
+	'forgePanel/invalid-branch',
+	'forgePanel/invalid-name',
+	'forgePanel/branch-exists',
+	'forgePanel/session-started',
+	'forgePanel/no-worktree',
+	'forgePanel/not-a-checkout',
+	'forgePanel/base-missing',
+	'forgePanel/head-missing',
+	'forgePanel/commits-missing',
+	'forgePanel/commits-not-linear',
+	'forgePanel/filter-config-failed',
+	'forgePanel/no-fork-point',
 ])
 
 function safeService(ctx, key) {
@@ -89,6 +113,139 @@ function requireSessionId(value) {
 		throw codeReviewError('narwal/bad-request', '缺少有效的会话标识。', { field: 'sessionId' })
 	}
 	return trimmed
+}
+
+function optionalSessionId(value) {
+	if (value === undefined || value === null) return null
+	return requireSessionId(value)
+}
+
+function requireNonEmptyString(value, field, maxLen = 512) {
+	const trimmed = typeof value === 'string' ? value.trim() : ''
+	if (!trimmed || trimmed.length > maxLen) {
+		throw codeReviewError('narwal/bad-request', `缺少有效的 ${field}。`, { field })
+	}
+	return trimmed
+}
+
+function requireMergeMethod(value, field = 'method') {
+	if (typeof value !== 'string' || !VALID_MERGE_METHODS.has(value)) {
+		throw codeReviewError('narwal/bad-request', '无效的合并方式。', { field })
+	}
+	return value
+}
+
+function normalizeInlineComment(raw, fieldPrefix = 'request') {
+	if (!raw || typeof raw !== 'object') {
+		throw codeReviewError('narwal/bad-request', '无效的行内评论。', { field: fieldPrefix })
+	}
+	const path = requireNonEmptyString(raw.path, `${fieldPrefix}.path`, 1024)
+	if (typeof raw.side !== 'string' || !VALID_DIFF_SIDES.has(raw.side)) {
+		throw codeReviewError('narwal/bad-request', '无效的差异侧标记。', { field: `${fieldPrefix}.side` })
+	}
+	const startLine = raw.startLine
+	const endLine = raw.endLine
+	if (!Number.isSafeInteger(startLine) || startLine < 1) {
+		throw codeReviewError('narwal/bad-request', '无效的起始行号。', { field: `${fieldPrefix}.startLine` })
+	}
+	if (!Number.isSafeInteger(endLine) || endLine < startLine) {
+		throw codeReviewError('narwal/bad-request', '无效的结束行号。', { field: `${fieldPrefix}.endLine` })
+	}
+	const body = requireNonEmptyString(raw.body, `${fieldPrefix}.body`, MAX_COMMENT_LENGTH)
+	return { path, side: raw.side, startLine, endLine, body }
+}
+
+function normalizeSubmitReviewRequest(raw) {
+	if (!raw || typeof raw !== 'object') {
+		throw codeReviewError('narwal/bad-request', '缺少有效的审查提交内容。', { field: 'request' })
+	}
+	const headSha = requireNonEmptyString(raw.headSha, 'request.headSha', 128)
+	if (raw.kind === 'comment') {
+		return {
+			kind: 'comment',
+			headSha,
+			...normalizeInlineComment(raw, 'request'),
+		}
+	}
+	if (raw.kind === 'review') {
+		if (typeof raw.event !== 'string' || !VALID_REVIEW_EVENTS.has(raw.event)) {
+			throw codeReviewError('narwal/bad-request', '无效的审查结论。', { field: 'request.event' })
+		}
+		if (typeof raw.body !== 'string' || raw.body.length > MAX_COMMENT_LENGTH) {
+			throw codeReviewError('narwal/bad-request', '无效的审查说明。', { field: 'request.body' })
+		}
+		const rawComments = raw.comments === undefined ? [] : raw.comments
+		if (!Array.isArray(rawComments)) {
+			throw codeReviewError('narwal/bad-request', '无效的审查行内评论列表。', { field: 'request.comments' })
+		}
+		return {
+			kind: 'review',
+			headSha,
+			event: raw.event,
+			body: raw.body,
+			comments: rawComments.map((item, idx) => normalizeInlineComment(item, `request.comments[${idx}]`)),
+		}
+	}
+	throw codeReviewError('narwal/bad-request', '无效的审查提交类型。', { field: 'request.kind' })
+}
+
+function normalizeAutoMergeRequest(raw) {
+	if (!raw || typeof raw !== 'object' || typeof raw.enabled !== 'boolean') {
+		throw codeReviewError('narwal/bad-request', '无效的自动合并配置。', { field: 'request' })
+	}
+	if (!raw.enabled) return { enabled: false }
+	return {
+		enabled: true,
+		method: requireMergeMethod(raw.method, 'request.method'),
+		headSha: requireNonEmptyString(raw.headSha, 'request.headSha', 128),
+	}
+}
+
+function normalizeLocalDiffCommits(commits) {
+	if (commits === null || commits === undefined) return null
+	if (Array.isArray(commits)) {
+		if (!commits.every(c => typeof c === 'string' && c.trim().length > 0 && c.length <= 128)) {
+			throw codeReviewError('narwal/bad-request', '无效的提交列表。', { field: 'scope.commits' })
+		}
+		return commits.map(c => c.trim())
+	}
+	if (typeof commits === 'object') {
+		const out = {}
+		for (const [key, value] of Object.entries(commits)) {
+			if (value === null || value === undefined) out[key] = value
+			else if (typeof value === 'string' && value.trim().length > 0 && value.length <= 128) out[key] = value.trim()
+			else throw codeReviewError('narwal/bad-request', '无效的提交范围。', { field: 'scope.commits' })
+		}
+		return out
+	}
+	throw codeReviewError('narwal/bad-request', '无效的提交范围。', { field: 'scope.commits' })
+}
+
+function normalizeLocalDiffScope(scope) {
+	if (!scope || typeof scope !== 'object' || typeof scope.kind !== 'string') {
+		throw codeReviewError('narwal/bad-request', '无效的本地差异范围。', { field: 'scope' })
+	}
+	const hasHead = scope.head !== undefined
+	const head = hasHead ? requireNonEmptyString(scope.head, 'scope.head', 128) : undefined
+	if (scope.kind === 'branch') {
+		const base = scope.base === null || scope.base === undefined
+			? null
+			: requireNonEmptyString(scope.base, 'scope.base', 256)
+		const commits = normalizeLocalDiffCommits(scope.commits)
+		return {
+			kind: 'branch',
+			...(hasHead ? { head } : {}),
+			base,
+			commits,
+		}
+	}
+	if (VALID_LOCAL_DIFF_SCOPES.has(scope.kind)) {
+		return {
+			kind: scope.kind,
+			...(hasHead ? { head } : {}),
+		}
+	}
+	throw codeReviewError('narwal/bad-request', '无效的本地差异范围类型。', { field: 'scope.kind' })
 }
 
 function normalizeQuery(args) {
@@ -481,7 +638,7 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 			case 'trackCodeReview': {
 				const session = requireSessionId(args?.session ?? args?.sessionId)
 				const url = requireForgeUrl(args?.url)
-				await invokeForge(deps, peer, 'track', { session, url }, timeoutMs)
+				await invokeForge(deps, peer, 'track', { sessionId: session, url }, timeoutMs)
 				return { kind: 'ok', sessionId: session, url }
 			}
 			case 'postCodeReviewComment': {
@@ -491,6 +648,78 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 					throw codeReviewError('narwal/bad-request', '评论内容不能为空且不可超过长度限制。', { field: 'body' })
 				}
 				const result = await invokeForge(deps, peer, 'reviewComment', { url, body }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'submitCodeReview': {
+				const url = requireForgeUrl(args?.url)
+				const sessionId = optionalSessionId(args?.sessionId)
+				const request = normalizeSubmitReviewRequest(args?.request)
+				const result = sessionId
+					? await invokeForge(deps, peer, 'submitReview', { sessionId, url, request }, timeoutMs)
+					: await invokeForge(deps, peer, 'reviewSubmit', { url, request }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'mergeCodeReview': {
+				const url = requireForgeUrl(args?.url)
+				const sessionId = optionalSessionId(args?.sessionId)
+				const mergeMethod = requireMergeMethod(args?.method)
+				const headSha = requireNonEmptyString(args?.headSha, 'headSha', 128)
+				const result = sessionId
+					? await invokeForge(deps, peer, 'merge', { sessionId, url, method: mergeMethod, headSha }, timeoutMs)
+					: await invokeForge(deps, peer, 'reviewMerge', { url, method: mergeMethod, headSha }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'markCodeReviewReady': {
+				const url = requireForgeUrl(args?.url)
+				const sessionId = optionalSessionId(args?.sessionId)
+				const result = sessionId
+					? await invokeForge(deps, peer, 'markReady', { sessionId, url }, timeoutMs)
+					: await invokeForge(deps, peer, 'reviewMarkReady', { url }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'rerunCodeReviewChecks': {
+				const url = requireForgeUrl(args?.url)
+				const sessionId = optionalSessionId(args?.sessionId)
+				const headSha = requireNonEmptyString(args?.headSha, 'headSha', 128)
+				const request = { headSha }
+				const result = sessionId
+					? await invokeForge(deps, peer, 'rerunChecks', { sessionId, url, request }, timeoutMs)
+					: await invokeForge(deps, peer, 'reviewRerunChecks', { url, request }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'setCodeReviewAutoMerge': {
+				const url = requireForgeUrl(args?.url)
+				const sessionId = optionalSessionId(args?.sessionId)
+				const request = normalizeAutoMergeRequest(args?.request)
+				const result = sessionId
+					? await invokeForge(deps, peer, 'setAutoMerge', { sessionId, url, request }, timeoutMs)
+					: await invokeForge(deps, peer, 'reviewSetAutoMerge', { url, request }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'getLocalDiff': {
+				const sessionId = requireSessionId(args?.sessionId)
+				const scope = normalizeLocalDiffScope(args?.scope)
+				const diff = await invokeForge(deps, peer, 'localDiff', { sessionId, scope }, timeoutMs)
+				return capDiffFiles(diff)
+			}
+			case 'getWorktreeBases': {
+				const sessionId = requireSessionId(args?.sessionId)
+				if (args?.query !== undefined && args?.query !== null && (typeof args.query !== 'string' || args.query.length > 256)) {
+					throw codeReviewError('narwal/bad-request', '无效的分支搜索关键字。', { field: 'query' })
+				}
+				const query = typeof args?.query === 'string' ? args.query : ''
+				const result = await invokeForge(deps, peer, 'worktreeBases', { sessionId, query }, timeoutMs)
+				return { kind: 'ok', result: result ?? null }
+			}
+			case 'requestWorktree': {
+				const sessionId = requireSessionId(args?.sessionId)
+				const from = args?.from === null || args?.from === undefined
+					? null
+					: requireNonEmptyString(args.from, 'from', 256)
+				const name = args?.name === null || args?.name === undefined
+					? null
+					: requireNonEmptyString(args.name, 'name', 256)
+				const result = await invokeForge(deps, peer, 'requestWorktree', { sessionId, from, name }, timeoutMs)
 				return { kind: 'ok', result: result ?? null }
 			}
 			default:
