@@ -217,7 +217,14 @@ async function cmdLaunchDsh(flags, paths) {
 	const port = Number(flags.get('port')) || DEFAULT_BRIDGE_PORT
 	const client = createIpcClient({ stateFile: paths.stateFile })
 	const ipcResp = await client.sendAction('start-dsh')
-	const launchResult = ipcResp.ok ? ipcResp : launchDsh()
+	const launchResult = ipcResp.ok || ipcResp.error !== 'daemon-not-running'
+		? ipcResp
+		: launchDsh()
+	if (launchResult?.ok === false) {
+		if (flags.get('json')) printJson({ ok: false, error: launchResult.error ?? 'launch-failed', launched: launchResult })
+		else process.stderr.write(`Failed to launch DeepSeek Harness: ${launchResult.error ?? 'launch-failed'}\n`)
+		return 1
+	}
 	if (flags.get('wait')) {
 		const deadline = Date.now() + 45_000
 		while (Date.now() < deadline) {

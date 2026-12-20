@@ -278,17 +278,22 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.equal(status.startupInstalled, false)
 	assert.equal(status.taskInstalled, true)
 
-	// When schtasks fails, falls back to Startup folder VBS cleanly (still single active mechanism).
-	const failExec = mockExecFile([], () => new Error('schtasks denied'))
+	// When schtasks fails, cleans up any broken task and falls back to Startup folder VBS.
+	const failCalls = []
+	const failExec = mockExecFile(failCalls, () => new Error('schtasks denied'))
 	const fallback = await installWindowsAutostart({
 		appData,
 		daemonHome,
 		cliPath,
+		extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
 		runExecFile: failExec,
 	})
 	assert.equal(fallback.ok, true)
 	assert.equal(fallback.mode, 'startup-fallback')
 	assert.ok(existsSync(fallback.vbsPath))
+	assert.ok(failCalls.some(c => c.args[0] === '/Delete'), 'fallback must attempt schtasks /Delete cleanup')
+	assert.match(readFileSync(fallback.vbsPath, 'utf8'), /ELECTRON_RUN_AS_NODE/)
+	assert.match(readFileSync(fallback.ps1Path, 'utf8'), /ELECTRON_RUN_AS_NODE/)
 
 	// Re-installing with working schtasks removes the stale Startup VBS.
 	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
@@ -297,6 +302,34 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: execStub })
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
+})
+
+test('autostart macOS: preserves ELECTRON_RUN_AS_NODE=1 when provided', () => {
+	const plist = generateMacLaunchAgentPlist({
+		nodePath: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+		cliPath: '/tmp/daemon/cli.js',
+		daemonHome: '/tmp/daemon',
+		extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
+	})
+	assert.match(plist, /<key>ELECTRON_RUN_AS_NODE<\/key>\s*<string>1<\/string>/)
+})
+
+test('dsh-launcher: stopDsh without PID returns ok:false when quit command fails', async () => {
+	const failedMac = await stopDsh({
+		platform: 'darwin',
+		pid: null,
+		runExecFile: mockExecFile([], () => new Error('osascript failed')),
+	})
+	assert.equal(failedMac.ok, false)
+	assert.match(failedMac.error, /osascript failed/)
+
+	const failedWin = await stopDsh({
+		platform: 'win32',
+		pid: null,
+		runExecFile: mockExecFile([], () => new Error('taskkill failed')),
+	})
+	assert.equal(failedWin.ok, false)
+	assert.match(failedWin.error, /taskkill failed/)
 })
 
 test('dsh-launcher: missing executable and async spawn error return structured failure safely', () => {
@@ -369,6 +402,17 @@ test('paths: singleton lock blocks live duplicate daemon and reclaims stale lock
 
 	releaseSingletonLock(lockFile, { pid: 1002 })
 	assert.equal(existsSync(lockFile), false)
+
+	// Fresh empty/unwritten lock file must NOT be treated as stale during race window.
+	writeFileSync(lockFile, '', 'utf8')
+	const raceBlocked = acquireSingletonLock(lockFile, { pid: 2001, corruptGraceMs: 5_000 })
+	assert.equal(raceBlocked.ok, false)
+	assert.equal(raceBlocked.pending, true)
+
+	// Once past corruptGraceMs, empty lock file is reclaimed cleanly.
+	const raceReclaimed = acquireSingletonLock(lockFile, { pid: 2001, now: Date.now() + 10_000, corruptGraceMs: 5_000 })
+	assert.equal(raceReclaimed.ok, true)
+	releaseSingletonLock(lockFile, { pid: 2001 })
 })
 
 /* ---------------- DSH Launcher & Health Probe ---------------- */
@@ -552,20 +596,27 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 	assert.equal(bootStatus.status.lifecycle.state, DAEMON_STATES.STARTING_DSH)
 	assert.equal((await client.sendAction('bogus-action')).ok, false)
 
-	// Plugin dispose while PID is STILL alive must be ignored AND consumed from disk
-	// so a subsequent real crash within marker TTL is never masked!
+	// Fresh plugin-dispose marker (< 10s) while PID is still alive MUST be preserved
+	// on disk during teardown grace window, while still returning null for now.
 	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
 	assert.equal(daemon.readEffectiveCleanMarker(dshPid), null)
-	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'stale hot-reload marker must be deleted')
+	assert.equal(existsSync(paths.shutdownMarkerFile), true, 'fresh teardown marker must be preserved during grace window')
 
-	// Confirm running state on next monitor tick. Also write another plugin-dispose
+	// Once past the 10s grace window with PID STILL alive, it is a hot-reload:
+	// readEffectiveCleanMarker() and tick() must delete the stale marker so a
+	// subsequent real crash within marker TTL is never masked!
+	clockMs += 11_000
+	assert.equal(daemon.readEffectiveCleanMarker(dshPid), null)
+	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'aged hot-reload marker must be deleted')
+
+	// Confirm running state on next monitor tick. Also write another aged plugin-dispose
 	// marker while DSH stays alive to verify tick() itself consumes it.
-	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs - 11_000 })
 	await daemon.tick()
 	const status1 = await client.getStatus()
 	assert.equal(status1.status.dshRunning, true)
 	assert.equal(status1.status.lifecycle.state, DAEMON_STATES.RUNNING)
-	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'tick() must consume live hot-reload marker')
+	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'tick() must consume aged live hot-reload marker')
 
 	// Simulate unexpected crash WITHOUT manually deleting marker -> backoff -> auto-restart.
 	dshRunning = false
@@ -672,5 +723,22 @@ test('CLI smoke: help, dry-run install, and tray --print work cleanly', t => {
 	const tray = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'tray', '--json', '--locale', 'en'], { env, encoding: 'utf8' }))
 	assert.equal(tray.locale, 'en')
 	assert.ok(Array.isArray(tray.items))
+
+	// launch-dsh with missing executable must print ok:false and exit non-zero.
+	let launchOut = ''
+	let exitStatus = 0
+	try {
+		execFileSync(process.execPath, [CLI_PATH, 'launch-dsh', '--json'], {
+			env: { ...env, DSH_APP_PATH: join(dir, 'nonexistent-dsh.app') },
+			encoding: 'utf8',
+		})
+	} catch (error) {
+		exitStatus = error?.status ?? 1
+		launchOut = String(error?.stdout ?? '')
+	}
+	assert.equal(exitStatus, 1)
+	const launchJson = JSON.parse(launchOut)
+	assert.equal(launchJson.ok, false)
+	assert.equal(launchJson.error, 'executable-not-found')
 	writeFileSync(join(dir, 'ok'), '1') // verify temp dir writable
 })

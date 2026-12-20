@@ -105,6 +105,9 @@ function ensureDaemonAutostartInstalled(config, development, log) {
 	const cliPath = fileURLToPath(new URL('./daemon/cli.js', import.meta.url))
 	if (!existsSync(cliPath)) return
 
+	const extraEnv = (process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE === '1')
+		? { ELECTRON_RUN_AS_NODE: '1' }
+		: {}
 	const daemonHome = process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon')
 	void import('./daemon/autostart.js').then(async ({ getAutostartStatus, installAutostart }) => {
 		const current = await getAutostartStatus({ daemonHome })
@@ -113,6 +116,7 @@ function ensureDaemonAutostartInstalled(config, development, log) {
 			nodePath: process.execPath,
 			cliPath,
 			daemonHome,
+			extraEnv,
 			load: true,
 		})
 		if (!result?.ok && result?.error !== 'unsupported-platform') {

@@ -47,6 +47,8 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 	}
 }
 
+export const PLUGIN_DISPOSE_GRACE_MS = 10_000
+
 export class NarwalDaemon {
 	constructor(options = {}) {
 		this.paths = options.paths ?? resolveDaemonPaths()
@@ -80,12 +82,17 @@ export class NarwalDaemon {
 	readEffectiveCleanMarker(expectedPid = null) {
 		const marker = readShutdownMarker(this.paths.shutdownMarkerFile)
 		if (!marker) return null
-		// If a plugin-dispose marker was written while DSH PID is still alive,
-		// it was a plugin reload rather than an intentional app quit. Consume it
-		// immediately so a subsequent crash within the marker TTL is never masked.
+		// If a plugin-dispose marker exists while DSH PID is still alive:
+		// - During teardown grace window (< PLUGIN_DISPOSE_GRACE_MS), preserve it on disk
+		//   in case DSH finishes exiting right after plugin dispose.
+		// - Once past the grace window with PID still alive, treat it as a hot-reload
+		//   and delete it so a subsequent real crash within the marker TTL is never masked.
 		if (marker.kind === 'plugin-dispose' && marker.pid && this.launcher.isPidAlive(marker.pid)) {
-			clearShutdownMarker(this.paths.shutdownMarkerFile)
-			this.logger.info(`cleared stale plugin-dispose marker for live DSH pid=${marker.pid} (hot-reload)`)
+			const ageMs = this.clock() - Number(marker.atMs ?? 0)
+			if (ageMs >= PLUGIN_DISPOSE_GRACE_MS) {
+				clearShutdownMarker(this.paths.shutdownMarkerFile)
+				this.logger.info(`cleared stale plugin-dispose marker for live DSH pid=${marker.pid} (hot-reload, age=${ageMs}ms)`)
+			}
 			return null
 		}
 		if (expectedPid && marker.pid && marker.pid !== expectedPid) {

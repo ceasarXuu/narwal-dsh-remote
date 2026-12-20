@@ -36,6 +36,13 @@ export function getMacLaunchAgentPath({ home = homedir(), label = MAC_LAUNCH_AGE
 	return join(home, 'Library', 'LaunchAgents', `${label}.plist`)
 }
 
+export function detectHostRuntimeEnv({ versions = process.versions, env = process.env } = {}) {
+	if (versions?.electron || env?.ELECTRON_RUN_AS_NODE === '1') {
+		return { ELECTRON_RUN_AS_NODE: '1' }
+	}
+	return {}
+}
+
 /**
  * Generate macOS LaunchAgent plist XML.
  * Uses `KeepAlive.SuccessfulExit = false` so launchd respawns the daemon after
@@ -56,6 +63,7 @@ export function generateMacLaunchAgentPlist({
 	if (!cliPath) throw new Error('cliPath is required to generate LaunchAgent plist')
 	const envEntries = {
 		PATH: pathEnv,
+		...detectHostRuntimeEnv(),
 		...(daemonHome ? { NARWAL_DAEMON_HOME: daemonHome } : {}),
 		...extraEnv,
 	}
@@ -198,6 +206,7 @@ export function generateWindowsVbsLauncher({
 	nodePath = 'node.exe',
 	cliPath,
 	daemonHome = '',
+	extraEnv = {},
 } = {}) {
 	if (!cliPath) throw new Error('cliPath is required to generate Windows VBS launcher')
 	const cmd = `"${nodePath}" "${cliPath}" start --foreground`
@@ -207,8 +216,13 @@ export function generateWindowsVbsLauncher({
 		'Set WshShell = CreateObject("WScript.Shell")',
 		'Set Env = WshShell.Environment("PROCESS")',
 	]
-	if (daemonHome) {
-		lines.push(`Env("NARWAL_DAEMON_HOME") = "${escapeVbsString(daemonHome)}"`)
+	const mergedEnv = {
+		...detectHostRuntimeEnv(),
+		...(daemonHome ? { NARWAL_DAEMON_HOME: daemonHome } : {}),
+		...extraEnv,
+	}
+	for (const [k, v] of Object.entries(mergedEnv)) {
+		lines.push(`Env("${escapeVbsString(k)}") = "${escapeVbsString(v)}"`)
 	}
 	lines.push(`WshShell.Run "${escapeVbsString(cmd)}", 0, False`)
 	return `${lines.join('\r\n')}\r\n`
@@ -219,13 +233,19 @@ export function generateWindowsPowerShellScript({
 	cliPath,
 	daemonHome = '',
 	logPath = '',
+	extraEnv = {},
 } = {}) {
 	if (!cliPath) throw new Error('cliPath is required to generate Windows PowerShell launcher')
 	const lines = [
 		"$ErrorActionPreference = 'Stop'",
 	]
-	if (daemonHome) {
-		lines.push(`$env:NARWAL_DAEMON_HOME = '${escapePowerShellSingleQuoted(daemonHome)}'`)
+	const mergedEnv = {
+		...detectHostRuntimeEnv(),
+		...(daemonHome ? { NARWAL_DAEMON_HOME: daemonHome } : {}),
+		...extraEnv,
+	}
+	for (const [k, v] of Object.entries(mergedEnv)) {
+		lines.push(`$env:${k} = '${escapePowerShellSingleQuoted(v)}'`)
 	}
 	const argList = `'${escapePowerShellSingleQuoted(cliPath)}','start','--foreground'`
 	const redirect = logPath
@@ -265,16 +285,18 @@ export async function installWindowsAutostart({
 	cliPath,
 	mode = 'auto',
 	taskName = WIN_TASK_NAME,
+	extraEnv = {},
 	dryRun = false,
 	runExecFile = execFile,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
-	const vbsContent = generateWindowsVbsLauncher({ nodePath, cliPath, daemonHome })
+	const vbsContent = generateWindowsVbsLauncher({ nodePath, cliPath, daemonHome, extraEnv })
 	const ps1Content = generateWindowsPowerShellScript({
 		nodePath,
 		cliPath,
 		daemonHome,
 		logPath: daemonHome ? join(daemonHome, 'daemon-stderr.log') : '',
+		extraEnv,
 	})
 	// Primary mechanism: Scheduled Task pointing at PowerShell launcher (single active entry).
 	// Fallback mechanism: Startup folder VBS launcher only when schtasks fails/is unavailable.
@@ -334,6 +356,10 @@ export async function installWindowsAutostart({
 			}
 		} catch (error) {
 			if (mode === 'task') throw error
+			// Best-effort cleanup of any broken/stale scheduled task before enabling Startup fallback.
+			try {
+				await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'delete', taskName }))
+			} catch { /* ignore if task does not exist or cannot be deleted */ }
 			// Fall back to Startup folder VBS when Task Scheduler is blocked/unavailable.
 			mkdirSync(dirname(paths.vbsPath), { recursive: true })
 			writeFileSync(paths.vbsPath, vbsContent, 'utf8')

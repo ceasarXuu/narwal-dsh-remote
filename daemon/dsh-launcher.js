@@ -308,23 +308,44 @@ export async function stopDsh({
 		writeShutdownMarker(markerFile, { kind: 'dsh-quit', pid, reason })
 	}
 
+	let quitError = null
 	if (platform === 'darwin') {
 		try {
 			await execFileAsync(runExecFile, 'osascript', ['-e', `tell application "${MAC_DSH_APP_NAME}" to quit`])
-		} catch {
+		} catch (error) {
+			quitError = error
 			if (pid) {
-				try { killImpl(pid, 'SIGTERM') } catch { /* already gone */ }
+				try {
+					killImpl(pid, 'SIGTERM')
+					quitError = null
+				} catch (killErr) {
+					quitError = killErr
+				}
 			}
 		}
 	} else if (pid) {
-		try { killImpl(pid, 'SIGTERM') } catch { /* already gone */ }
+		try { killImpl(pid, 'SIGTERM') } catch (error) { quitError = error }
 	} else if (platform === 'win32') {
 		try {
 			await execFileAsync(runExecFile, 'taskkill', ['/IM', 'DeepSeek Harness.exe'])
-		} catch { /* already gone */ }
+		} catch (error) {
+			quitError = error
+		}
+	} else {
+		quitError = new Error('no-pid-to-stop')
 	}
 
-	if (!pid) return { ok: true, waited: false }
+	if (!pid) {
+		if (quitError) {
+			return {
+				ok: false,
+				waited: false,
+				clean: false,
+				error: String(quitError?.code || quitError?.message || quitError || 'stop-failed'),
+			}
+		}
+		return { ok: true, waited: false }
+	}
 	const deadline = Date.now() + timeoutMs
 	while (Date.now() < deadline) {
 		if (!isPidAlive(pid)) return { ok: true, waited: true, clean: true }

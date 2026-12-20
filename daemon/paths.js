@@ -117,6 +117,7 @@ export function acquireSingletonLock(lockFile, {
 	pid = process.pid,
 	now = Date.now(),
 	isPidAlive = defaultPidAlive,
+	corruptGraceMs = 5_000,
 } = {}) {
 	ensureDir(dirname(lockFile))
 	for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -138,10 +139,24 @@ export function acquireSingletonLock(lockFile, {
 			}
 			const existing = readJsonSafe(lockFile)
 			const existingPid = Number(existing?.pid)
-			if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
-				return { ok: false, error: 'daemon-already-running', existingPid }
+			if (Number.isInteger(existingPid) && existingPid > 0) {
+				if (isPidAlive(existingPid)) {
+					return { ok: false, error: 'daemon-already-running', existingPid }
+				}
+				// Existing lock belongs to a dead process: reclaim once.
+				removeFileSafe(lockFile)
+				continue
 			}
-			// Existing lock belongs to a dead process (or corrupted file): reclaim once.
+			// Empty or unreadable lock file: do not reclaim if freshly created (race window).
+			try {
+				const st = statSync(lockFile)
+				if (now - st.mtimeMs < corruptGraceMs) {
+					return { ok: false, error: 'daemon-already-running', pending: true }
+				}
+			} catch {
+				// File vanished between open and stat; retry once.
+				continue
+			}
 			removeFileSafe(lockFile)
 		}
 	}
