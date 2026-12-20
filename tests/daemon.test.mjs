@@ -59,7 +59,7 @@ import {
 } from '../daemon/paths.js'
 import { buildTrayModel, renderTrayStatusText } from '../daemon/tray-model.js'
 import { buildTrayLaunchSpec, resolveTrayAssets, startTrayAdapter } from '../daemon/tray.js'
-import { Config as PluginConfig, resolveDaemonStartupPlan } from '../index.js'
+import { clearPluginDisposeMarker, Config as PluginConfig, resolveDaemonStartupPlan } from '../index.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const CLI_PATH = join(REPO_ROOT, 'daemon', 'cli.js')
@@ -320,9 +320,11 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
 
-	// Non-"not found" schtasks /Delete failure must return ok:false and leave launcher intact.
+	// Non-"not found" schtasks /Delete failure must return ok:false while still removing independent VBS/PS1 launchers.
 	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	writeFileSync(installed.vbsPath, "' fallback\r\n", 'utf8')
 	assert.equal(existsSync(installed.ps1Path), true)
+	assert.equal(existsSync(installed.vbsPath), true)
 	const denyUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
@@ -330,9 +332,13 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	})
 	assert.equal(denyUninstall.ok, false)
 	assert.match(denyUninstall.error, /Access is denied/i)
-	assert.equal(existsSync(installed.ps1Path), true)
+	assert.equal(denyUninstall.removedVbs, true)
+	assert.equal(denyUninstall.removedPs1, true)
+	assert.equal(existsSync(installed.vbsPath), false)
+	assert.equal(existsSync(installed.ps1Path), false)
 
 	// "Task not found" on /Delete is still treated as a clean idempotent uninstall.
+	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
 	const missingUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
@@ -514,21 +520,37 @@ test('tray: macOS prefers bundled universal binary and falls back to swiftc when
 	}
 
 	let spawnCmd = null
+	let spawnStdio = null
 	let swiftcCalled = false
+	const bundledWarnings = []
 	const bundledHandle = await startTrayAdapter({
 		platform: 'darwin',
 		binDir: dir,
 		ipcUrl: 'http://127.0.0.1:49999',
 		ipcToken: 'tok',
 		runExecFile: mockExecFile([], () => { swiftcCalled = true; return { stdout: '', stderr: '' } }),
-		spawnImpl: (cmd) => {
+		logger: { info() {}, warn: m => bundledWarnings.push(m), error() {} },
+		spawnImpl: (cmd, _args, opts) => {
 			spawnCmd = cmd
-			return { pid: 12345, on() {}, kill() {} }
+			spawnStdio = opts?.stdio
+			const stderrListeners = new Map()
+			const stderr = {
+				setEncoding() {},
+				on(ev, fn) { stderrListeners.set(ev, fn) },
+			}
+			queueMicrotask(() => {
+				stderrListeners.get('data')?.('narwal-tray: action toggle-autostart failed: denied\n')
+				stderrListeners.get('end')?.()
+			})
+			return { pid: 12345, stderr, on() {}, kill() {} }
 		},
 	})
+	await new Promise(resolve => setImmediate(resolve))
 	assert.equal(bundledHandle.active, true)
 	assert.equal(spawnCmd, assets.macBundledBinary)
+	assert.deepEqual(spawnStdio, ['ignore', 'ignore', 'pipe'])
 	assert.equal(swiftcCalled, false, 'bundled universal binary must avoid invoking swiftc')
+	assert.ok(bundledWarnings.some(w => /action toggle-autostart failed: denied/.test(w)))
 	await bundledHandle.stop()
 
 	const warnings = []
@@ -1272,7 +1294,26 @@ test('NarwalDaemon: expired plugin-dispose marker does not mask crash occurring 
 	const cleanQuitDecision = await daemon.tick()
 	assert.equal(cleanQuitDecision.action, 'stay-stopped', 'Cmd+Q observed on the next 15s poll must stay stopped')
 
-	// Now DSH is running again, disposes at t=0, and crashes past PLUGIN_DISPOSE_DEAD_TTL_MS with NO intermediate poll.
+	// clearPluginDisposeMarker() must preserve user-quit / daemon-stop and only remove plugin-dispose.
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'user-quit', pid: dshPid, now: clockMs })
+	assert.equal(clearPluginDisposeMarker(paths.daemonHome), false)
+	assert.equal(existsSync(paths.shutdownMarkerFile), true)
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'daemon-stop', pid: dshPid, now: clockMs })
+	assert.equal(clearPluginDisposeMarker(paths.daemonHome), false)
+	assert.equal(existsSync(paths.shutdownMarkerFile), true)
+
+	// Hot-reload completes cleanly -> index.js clears its own plugin-dispose marker -> crash at t=11s recovers!
+	dshRunning = true
+	await daemon.tick()
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
+	assert.equal(clearPluginDisposeMarker(paths.daemonHome), true)
+	assert.equal(existsSync(paths.shutdownMarkerFile), false)
+	clockMs += 11_000
+	dshRunning = false
+	const postReloadCrash = await daemon.tick()
+	assert.equal(postReloadCrash.action, 'schedule-restart', 'post-reload crash at t=11s must recover immediately')
+
+	// Even without clearPluginDisposeMarker(), expiring past PLUGIN_DISPOSE_DEAD_TTL_MS still recovers.
 	dshRunning = true
 	await daemon.tick()
 	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })

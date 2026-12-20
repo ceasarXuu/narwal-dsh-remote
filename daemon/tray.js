@@ -117,19 +117,42 @@ function defaultIsExecutable(filePath) {
 	}
 }
 
-async function spawnAndAwaitStart(spawnImpl, spec, { spawnTimeoutMs = 5_000 } = {}) {
+function attachStderrLogger(child, logger) {
+	if (!child?.stderr?.on) return () => {}
+	let stderrBuf = ''
+	const flushStderr = (final = false) => {
+		if (!stderrBuf) return
+		const parts = stderrBuf.split(/\r?\n/)
+		stderrBuf = final ? '' : (parts.pop() ?? '')
+		for (const rawLine of parts) {
+			const line = rawLine.trim()
+			if (line) logger?.warn(`tray helper stderr: ${line}`)
+		}
+	}
+	child.stderr.setEncoding?.('utf8')
+	child.stderr.on('data', chunk => {
+		stderrBuf += String(chunk ?? '')
+		if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192)
+		flushStderr(false)
+	})
+	child.stderr.on('end', () => flushStderr(true))
+	return () => flushStderr(true)
+}
+
+async function spawnAndAwaitStart(spawnImpl, spec, { spawnTimeoutMs = 5_000, logger = null } = {}) {
 	let child
 	try {
 		child = spawnImpl(spec.command, spec.args, {
 			env: { ...process.env, ...spec.env },
-			stdio: 'ignore',
+			stdio: ['ignore', 'ignore', 'pipe'],
 			windowsHide: true,
 		})
 	} catch (error) {
-		return { ok: false, error, child: null }
+		return { ok: false, error, child: null, flushStderr: () => {} }
 	}
+	const flushStderr = attachStderrLogger(child, logger)
 	if (!child || typeof child.once !== 'function') {
-		return { ok: true, child }
+		return { ok: true, child, flushStderr }
 	}
 	return new Promise(resolve => {
 		let settled = false
@@ -142,8 +165,11 @@ async function spawnAndAwaitStart(spawnImpl, spec, { spawnTimeoutMs = 5_000 } = 
 			child.removeListener?.('error', onError)
 			resolve(result)
 		}
-		const onSpawn = () => finish({ ok: true, child })
-		const onError = (error) => finish({ ok: false, error, child: null })
+		const onSpawn = () => finish({ ok: true, child, flushStderr })
+		const onError = (error) => {
+			flushStderr()
+			finish({ ok: false, error, child: null, flushStderr: () => {} })
+		}
 		child.once('spawn', onSpawn)
 		child.once('error', onError)
 		timer = setTimeout(() => {
@@ -183,16 +209,17 @@ export async function startTrayAdapter({
 
 	const assets = resolveTrayAssets()
 	const tryLaunchSpec = async (spec) => {
-		const started = await spawnAndAwaitStart(spawnImpl, spec)
+		const started = await spawnAndAwaitStart(spawnImpl, spec, { logger })
 		if (!started.ok) {
 			return { ok: false, error: started.error }
 		}
-		const child = started.child
+		const { child, flushStderr } = started
 		let stopped = false
 		child?.on?.('error', err => {
 			logger?.warn(`tray helper error: ${err?.message ?? err}`)
 		})
 		child?.on?.('exit', (code, signal) => {
+			flushStderr()
 			if (!stopped) logger?.info(`tray helper exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
 		})
 		return {

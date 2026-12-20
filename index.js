@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -85,6 +85,19 @@ function writePluginDisposeMarker(reason = 'cordis-dispose') {
 			{ encoding: 'utf8', mode: 0o600 },
 		)
 	} catch { /* shutdown marker must not block plugin teardown */ }
+}
+
+export function clearPluginDisposeMarker(daemonDir = process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon')) {
+	try {
+		const markerFile = join(daemonDir, 'shutdown-marker.json')
+		if (!existsSync(markerFile)) return false
+		const parsed = JSON.parse(readFileSync(markerFile, 'utf8'))
+		if (parsed?.kind !== 'plugin-dispose') return false
+		rmSync(markerFile, { force: true })
+		return true
+	} catch {
+		return false
+	}
 }
 
 export function resolveDaemonStartupPlan(config, development = false, env = process.env) {
@@ -426,6 +439,7 @@ export async function apply(ctx, config) {
 		writeStatus({ ok: false, version: current?.version, impl: current?.entry ?? IMPL, update: updateStatus, failedVersion: rejectedVersion })
 		throw error
 	})
+	clearPluginDisposeMarker()
 	if (!hostManagedUpdates) scheduler.arm()
 	ensureDaemonStartup(config, development, configuredPort(), log)
 	ctx.on('loader/volatile-update', () => {
