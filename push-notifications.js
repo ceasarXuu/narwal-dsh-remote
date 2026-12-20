@@ -38,6 +38,7 @@ function parseSink(raw) {
 		token: raw.token,
 		seal: raw.seal,
 		...(raw.previewKey ? { previewKey: raw.previewKey } : {}),
+		...(raw.watchEnabled === true ? { watchEnabled: true } : {}),
 	}
 }
 
@@ -72,6 +73,70 @@ function previewContent(payload) {
 	})
 	const fields = Object.entries(content).filter(([, value]) => (typeof value === 'string' && value.length > 0) || value === true)
 	return fields.length ? Object.fromEntries(fields) : undefined
+}
+
+const WATCH_ALERT_LIMITS = { title: 160, subtitle: 128, body: 512, maxUtf8Bytes: 2_048 }
+
+function cleanWatchAlertField(value, maxChars, maxBytes) {
+	if (typeof value !== 'string') return undefined
+	const cleaned = value
+		.replace(/[\p{Cc}\p{Cs}\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]/gu, ' ')
+		.replace(/\s+/gu, ' ')
+		.trim()
+	if (!cleaned) return undefined
+	let chars = Array.from(cleaned)
+	if (chars.length > maxChars) chars = [...chars.slice(0, maxChars - 1), '…']
+	let out = chars.join('').trim()
+	if (typeof maxBytes === 'number' && Buffer.byteLength(out, 'utf8') > maxBytes) {
+		if (maxBytes <= 3) return undefined
+		const budget = maxBytes - 3
+		let kept = ''
+		let used = 0
+		for (const ch of chars) {
+			const size = Buffer.byteLength(ch, 'utf8')
+			if (used + size > budget) break
+			kept += ch
+			used += size
+		}
+		out = kept.trim() ? `${kept.trimEnd()}…` : undefined
+	}
+	return out || undefined
+}
+
+function buildWatchAlert(content) {
+	if (!content) return undefined
+	let title = cleanWatchAlertField(
+		content.isMaid ? (content.senderName || content.sessionTitle || 'Maid') : content.sessionTitle,
+		WATCH_ALERT_LIMITS.title,
+		WATCH_ALERT_LIMITS.maxUtf8Bytes,
+	)
+	let subtitle = content.isMaid
+		? undefined
+		: cleanWatchAlertField(content.workspaceTitle, WATCH_ALERT_LIMITS.subtitle)
+	let body = cleanWatchAlertField(content.summary, WATCH_ALERT_LIMITS.body)
+
+	const totalBytes = () => (title ? Buffer.byteLength(title, 'utf8') : 0)
+		+ (subtitle ? Buffer.byteLength(subtitle, 'utf8') : 0)
+		+ (body ? Buffer.byteLength(body, 'utf8') : 0)
+
+	if (totalBytes() > WATCH_ALERT_LIMITS.maxUtf8Bytes && subtitle) {
+		subtitle = undefined
+	}
+	if (totalBytes() > WATCH_ALERT_LIMITS.maxUtf8Bytes && body) {
+		const remaining = WATCH_ALERT_LIMITS.maxUtf8Bytes - (title ? Buffer.byteLength(title, 'utf8') : 0)
+		body = cleanWatchAlertField(body, WATCH_ALERT_LIMITS.body, remaining)
+	}
+	if (totalBytes() > WATCH_ALERT_LIMITS.maxUtf8Bytes && title) {
+		title = cleanWatchAlertField(title, WATCH_ALERT_LIMITS.title, WATCH_ALERT_LIMITS.maxUtf8Bytes)
+		body = undefined
+	}
+
+	const alert = {
+		...(title ? { title } : {}),
+		...(subtitle ? { subtitle } : {}),
+		...(body ? { body } : {}),
+	}
+	return Object.keys(alert).length ? alert : undefined
 }
 
 function load(file) {
@@ -146,7 +211,7 @@ export class PushNotifications {
 			method, redirect: 'error', signal: timeout,
 			headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
 			body: data === undefined ? undefined : JSON.stringify(data),
-		}).then(r => r.status)
+		}).then(r => ({ status: r.status, watchPush: r.headers?.get?.('x-narwal-watch-push') ?? null }))
 	}
 
 	handle(device, method, args) {
@@ -192,9 +257,13 @@ export class PushNotifications {
 		const envelope = sealLink(sink.seal, payload)
 		const expiresAt = Math.floor(time / 1_000) + expiry
 		let preview
+		let watchAlert
 		if (sink.previewKey) {
 			const content = previewContent(payload)
 			if (content) {
+				if (sink.watchEnabled === true) {
+					watchAlert = buildWatchAlert(content)
+				}
 				preview = sealPreview(sink.previewKey, sink.binding, eventKey, content)
 				if (preview.length > PREVIEW_MAX_LENGTH
 					|| preview.length + envelope.length > PREVIEW_ENVELOPE_MAX_LENGTH) {
@@ -202,17 +271,30 @@ export class PushNotifications {
 				}
 			}
 		}
-		const data = { eventKey, envelope, expiresAt, ...(preview ? { preview } : {}) }
-		let status = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, data)
-		if (status === 422 && preview) {
-			// Older gateways reject the preview field before admitting the delivery.
-			status = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, { eventKey, envelope, expiresAt })
+		const baseData = { eventKey, envelope, expiresAt, ...(preview ? { preview } : {}) }
+		const data = watchAlert ? { ...baseData, watchAlert } : baseData
+		let response = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, data)
+		if ((response.status === 422 || response.status === 413 || response.status === 400) && watchAlert) {
+			// Older gateways reject watchAlert or have a smaller 4 KiB body limit.
+			response = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, baseData)
 		}
+		if ((response.status === 422 || response.status === 413) && preview) {
+			// Older gateways reject the preview field before admitting the delivery.
+			response = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, { eventKey, envelope, expiresAt })
+		}
+		const { status, watchPush } = response
 		if (status === 410 && this.sinks.get(id)?.binding === sink.binding) {
 			const next = new Map(this.sinks)
 			next.delete(id)
 			this.save(next)
 			return
+		}
+		if (sink.watchEnabled === true && watchPush === 'unregistered' && this.sinks.get(id)?.binding === sink.binding) {
+			const current = this.sinks.get(id)
+			if (current?.watchEnabled === true) {
+				const { watchEnabled: _ignored, ...withoutWatch } = current
+				this.save(new Map(this.sinks).set(id, withoutWatch))
+			}
 		}
 		if (status !== 202 && status !== 409 && status !== 410) this.log.warn('Push service did not accept a delivery (%d)', status)
 	}

@@ -111,3 +111,188 @@ test('listenForPushRequests forwards both ws notification and cloud sink publish
 	assert.equal(published.length, 1)
 	assert.equal(published[0].kind, 'tool-approval')
 })
+
+test('push.deliver sends watchAlert only when previewKey is enabled and falls back on 422/413', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-push-watch-alert-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+	let handler = () => ({ status: 202 })
+	const deliveries = []
+	const server = createServer(async (req, res) => {
+		let body = ''
+		for await (const chunk of req) body += chunk
+		const parsed = JSON.parse(body)
+		deliveries.push(parsed)
+		const result = handler(parsed, deliveries.length)
+		if (typeof result === 'number') {
+			res.statusCode = result
+		} else {
+			res.statusCode = result.status
+			if (result.watchPush) res.setHeader('x-narwal-watch-push', result.watchPush)
+		}
+		res.end()
+	})
+	await once(server.listen(0, '127.0.0.1'), 'listening')
+	t.after(() => server.close())
+	const { port } = server.address()
+
+	const push = createPushNotifications({
+		ctx: { get: () => null },
+		store: { dir },
+		log: { warn() {} },
+		relayV2: { pairings: { paired: id => id === 'pair-1', list: () => [{ id: 'pair-1', phoneKey: 'k' }] } },
+	})
+	t.after(() => push.close())
+
+	const device = { tokenId: 'pair-1', transport: 'lan', peer: {}, active: true }
+	const sinkWithPreview = {
+		url: `http://127.0.0.1:${port}`,
+		binding: 'a'.repeat(32),
+		token: 'b'.repeat(64),
+		seal: 'c'.repeat(64),
+		previewKey: 'd'.repeat(64),
+		watchEnabled: true,
+	}
+	assert.equal(push.handle(device, 'setPushSink', { sink: sinkWithPreview }), true)
+
+	// Normal session: title + subtitle + body
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's1',
+		eventId: 'e1',
+		workspaceTitle: 'Narwal Repo',
+		sessionTitle: 'Fix Watch Push',
+		preview: 'All tests passed.',
+	})
+	assert.deepEqual(deliveries[0].watchAlert, {
+		title: 'Fix Watch Push',
+		subtitle: 'Narwal Repo',
+		body: 'All tests passed.',
+	})
+
+	// Maid session: senderName as title, no subtitle, summary as body
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's-maid',
+		eventId: 'e2',
+		isMaid: true,
+		senderName: 'Orica',
+		workspaceTitle: 'Should Not Appear',
+		preview: 'Task finished.',
+	})
+	assert.deepEqual(deliveries[1].watchAlert, {
+		title: 'Orica',
+		body: 'Task finished.',
+	})
+
+	// 422, 413, and 400 fallbacks strip watchAlert while keeping encrypted preview
+	for (const rejectCode of [422, 413, 400]) {
+		const before = deliveries.length
+		handler = parsed => (parsed.watchAlert ? rejectCode : 202)
+		await push.deliver('pair-1', {
+			kind: 'task-complete',
+			sessionId: 's1',
+			eventId: `fb-${rejectCode}`,
+			sessionTitle: 'Fallback',
+			preview: 'Body',
+		})
+		assert.equal(deliveries.length, before + 2)
+		assert.ok(deliveries[before].watchAlert)
+		assert.equal(deliveries[before + 1].watchAlert, undefined)
+		assert.ok(deliveries[before + 1].preview)
+	}
+
+	// Cascading 413 on both watchAlert and preview falls back to envelope-only delivery
+	{
+		const before = deliveries.length
+		handler = parsed => (parsed.watchAlert || parsed.preview ? 413 : 202)
+		await push.deliver('pair-1', {
+			kind: 'task-complete',
+			sessionId: 's1',
+			eventId: 'fb-cascade-413',
+			sessionTitle: 'Fallback',
+			preview: 'Body',
+		})
+		assert.equal(deliveries.length, before + 3)
+		assert.ok(deliveries[before].watchAlert)
+		assert.equal(deliveries[before + 1].watchAlert, undefined)
+		assert.ok(deliveries[before + 1].preview)
+		assert.equal(deliveries[before + 2].preview, undefined)
+	}
+
+	// Phone-only / Android binding (previewKey enabled, watchEnabled omitted): encrypted preview only, NO watchAlert
+	handler = () => 202
+	const sinkPhoneOnly = {
+		url: `http://127.0.0.1:${port}`,
+		binding: 'a'.repeat(32),
+		token: 'b'.repeat(64),
+		seal: 'c'.repeat(64),
+		previewKey: 'd'.repeat(64),
+	}
+	assert.equal(push.handle(device, 'setPushSink', { sink: sinkPhoneOnly }), true)
+	const beforePhoneOnly = deliveries.length
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's1',
+		eventId: 'phone-only',
+		workspaceTitle: 'Private WS',
+		sessionTitle: 'Private Title',
+		preview: 'Private Body',
+	})
+	assert.equal(deliveries.length, beforePhoneOnly + 1)
+	assert.ok(deliveries[beforePhoneOnly].preview)
+	assert.equal(deliveries[beforePhoneOnly].watchAlert, undefined)
+
+	// Without previewKey: omit both preview and watchAlert
+	handler = () => 202
+	const sinkNoPreview = {
+		url: `http://127.0.0.1:${port}`,
+		binding: 'a'.repeat(32),
+		token: 'b'.repeat(64),
+		seal: 'c'.repeat(64),
+		watchEnabled: true,
+	}
+	assert.equal(push.handle(device, 'setPushSink', { sink: sinkNoPreview }), true)
+	const beforeNoPreview = deliveries.length
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's1',
+		eventId: 'no-preview',
+		workspaceTitle: 'Secret WS',
+		sessionTitle: 'Secret Title',
+		preview: 'Secret Body',
+	})
+	assert.equal(deliveries.length, beforeNoPreview + 1)
+	assert.equal(deliveries[beforeNoPreview].preview, undefined)
+	assert.equal(deliveries[beforeNoPreview].watchAlert, undefined)
+
+	// Self-healing: when gateway reports x-narwal-watch-push: unregistered (on 202 or 409),
+	// desktop clears watchEnabled from persisted sink and omits watchAlert on subsequent deliveries.
+	for (const code of [202, 409]) {
+		assert.equal(push.handle(device, 'setPushSink', { sink: sinkWithPreview }), true)
+		assert.equal(push.sinks.get('pair-1').watchEnabled, true)
+		const before = deliveries.length
+		handler = () => ({ status: code, watchPush: 'unregistered' })
+		await push.deliver('pair-1', {
+			kind: 'task-complete',
+			sessionId: 's1',
+			eventId: `unreg-1-${code}`,
+			sessionTitle: 'First After Mute',
+			preview: 'Body 1',
+		})
+		assert.equal(push.sinks.get('pair-1').watchEnabled, undefined)
+		assert.ok(deliveries[before].watchAlert)
+
+		handler = () => ({ status: 202 })
+		await push.deliver('pair-1', {
+			kind: 'task-complete',
+			sessionId: 's1',
+			eventId: `unreg-2-${code}`,
+			sessionTitle: 'Second After Mute',
+			preview: 'Body 2',
+		})
+		assert.equal(deliveries.length, before + 2)
+		assert.ok(deliveries[before + 1].preview)
+		assert.equal(deliveries[before + 1].watchAlert, undefined)
+	}
+})
