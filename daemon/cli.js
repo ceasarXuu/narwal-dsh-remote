@@ -161,6 +161,7 @@ async function collectFallbackStatus(paths, port, locale) {
 			maxRestartsInWindow: 5,
 		},
 		autostart,
+		autostartEnabled: Boolean(autostart?.installed),
 		installation,
 	}
 	snapshot.tray = buildTrayModel(snapshot, { locale })

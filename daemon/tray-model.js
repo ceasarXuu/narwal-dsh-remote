@@ -26,6 +26,7 @@ const COPY = {
 		restartDsh: '重启 DSH',
 		stopDsh: '停止 DSH',
 		resetBreaker: '恢复自动重启',
+		toggleAutostart: '开机自启',
 		quitDaemon: '退出守护进程',
 	},
 	en: {
@@ -53,6 +54,7 @@ const COPY = {
 		restartDsh: 'Restart DSH',
 		stopDsh: 'Stop DSH',
 		resetBreaker: 'Resume Auto-Restart',
+		toggleAutostart: 'Launch at Login',
 		quitDaemon: 'Quit Daemon',
 	},
 }
@@ -155,6 +157,13 @@ export function buildTrayModel(snapshot = {}, { locale = 'zh', now = Date.now() 
 	}
 
 	items.push({ id: 'sep-2', separator: true })
+	items.push({
+		id: 'toggle-autostart',
+		label: t.toggleAutostart,
+		action: 'toggle-autostart',
+		checked: Boolean(snapshot.autostartEnabled),
+		enabled: state !== DAEMON_STATES.STOPPING,
+	})
 	items.push({
 		id: 'quit-daemon',
 		label: t.quitDaemon,

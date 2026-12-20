@@ -203,6 +203,7 @@
     "daemon/tray.js",
     "daemon/tray-macos.swift",
     "daemon/tray-windows.ps1",
+    "daemon/bin/narwal-tray-darwin-universal",
     "daemon/daemon.js",
     "daemon/cli.js",
     "daemon/assets/narwal-tray-16.png",

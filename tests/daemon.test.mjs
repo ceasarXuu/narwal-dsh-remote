@@ -31,7 +31,7 @@ import {
 	sanitizeGuiLaunchEnv,
 	stopDsh,
 } from '../daemon/dsh-launcher.js'
-import { createIpcClient } from '../daemon/ipc.js'
+import { createIpcClient, ALLOWED_IPC_ACTIONS } from '../daemon/ipc.js'
 import {
 	computeBackoffDelayMs,
 	createLifecycleMachine,
@@ -49,6 +49,7 @@ import {
 } from '../daemon/paths.js'
 import { buildTrayModel, renderTrayStatusText } from '../daemon/tray-model.js'
 import { buildTrayLaunchSpec, resolveTrayAssets, startTrayAdapter } from '../daemon/tray.js'
+import { Config as PluginConfig, resolveDaemonStartupPlan } from '../index.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const CLI_PATH = join(REPO_ROOT, 'daemon', 'cli.js')
@@ -465,12 +466,41 @@ test('dsh-launcher: missing executable, async spawn ENOENT, env sanitize, and se
 	assert.equal(ignoredReused.running, false)
 })
 
-test('tray: macOS missing swiftc logs actionable warning and degrades headless', async t => {
+test('tray: macOS prefers bundled universal binary and falls back to swiftc when missing', async t => {
 	const dir = makeTempDir(t, 'narwal-tray-noswift-')
+	const assets = resolveTrayAssets()
+	assert.ok(existsSync(assets.macBundledBinary), 'bundled macOS universal tray binary must exist')
+	assert.equal(statSync(assets.macBundledBinary).mode & 0o111, 0o111, 'bundled tray binary must be executable')
+
+	if (process.platform === 'darwin') {
+		const lipoInfo = execFileSync('lipo', ['-info', assets.macBundledBinary], { encoding: 'utf8' }).trim()
+		assert.match(lipoInfo, /\barm64\b/)
+		assert.match(lipoInfo, /\bx86_64\b/)
+	}
+
+	let spawnCmd = null
+	let swiftcCalled = false
+	const bundledHandle = await startTrayAdapter({
+		platform: 'darwin',
+		binDir: dir,
+		ipcUrl: 'http://127.0.0.1:49999',
+		ipcToken: 'tok',
+		runExecFile: mockExecFile([], () => { swiftcCalled = true; return { stdout: '', stderr: '' } }),
+		spawnImpl: (cmd) => {
+			spawnCmd = cmd
+			return { pid: 12345, on() {}, kill() {} }
+		},
+	})
+	assert.equal(bundledHandle.active, true)
+	assert.equal(spawnCmd, assets.macBundledBinary)
+	assert.equal(swiftcCalled, false, 'bundled universal binary must avoid invoking swiftc')
+	await bundledHandle.stop()
+
 	const warnings = []
 	const handle = await startTrayAdapter({
 		platform: 'darwin',
 		binDir: dir,
+		macBundledBinaryPath: join(dir, 'missing-bundled-binary'),
 		ipcUrl: 'http://127.0.0.1:49999',
 		ipcToken: 'tok',
 		runExecFile: mockExecFile([], () => new Error('swiftc: command not found')),
@@ -645,19 +675,39 @@ test('tray-model and bundled icon assets match contract', () => {
 	assert.match(running.pluginText, /2/)
 	assert.equal(running.items.find(i => i.id === 'start-dsh').enabled, false)
 	assert.equal(running.items.find(i => i.id === 'stop-dsh').enabled, true)
+	const toggleZhOff = running.items.find(i => i.id === 'toggle-autostart')
+	assert.ok(toggleZhOff)
+	assert.equal(toggleZhOff.label, '开机自启')
+	assert.equal(toggleZhOff.action, 'toggle-autostart')
+	assert.equal(toggleZhOff.checked, false)
+	assert.equal(toggleZhOff.enabled, true)
 	assert.match(renderTrayStatusText(running), /Studio/)
 
 	const circuit = buildTrayModel({
 		dshRunning: false,
+		autostartEnabled: true,
 		plugin: { healthy: false, deviceCount: 0 },
 		lifecycle: { state: DAEMON_STATES.CIRCUIT_OPEN, crashesInWindow: 5, maxRestartsInWindow: 5 },
 	}, { locale: 'en' })
 	assert.equal(circuit.tone, 'error')
 	assert.ok(circuit.items.find(i => i.id === 'reset-breaker'))
 	assert.equal(circuit.items.find(i => i.id === 'restart-dsh').enabled, true)
+	const toggleEnOn = circuit.items.find(i => i.id === 'toggle-autostart')
+	assert.ok(toggleEnOn)
+	assert.equal(toggleEnOn.label, 'Launch at Login')
+	assert.equal(toggleEnOn.checked, true)
+	assert.equal(toggleEnOn.enabled, true)
+
+	const stopping = buildTrayModel({
+		dshRunning: false,
+		autostartEnabled: true,
+		plugin: { healthy: false, deviceCount: 0 },
+		lifecycle: { state: DAEMON_STATES.STOPPING, crashesInWindow: 0, maxRestartsInWindow: 5 },
+	}, { locale: 'en' })
+	assert.equal(stopping.items.find(i => i.id === 'toggle-autostart').enabled, false)
 
 	const assets = resolveTrayAssets()
-	for (const key of ['png16', 'png32', 'png48', 'png64', 'png128', 'icns', 'ico', 'macHelperSource', 'winHelperScript']) {
+	for (const key of ['png16', 'png32', 'png48', 'png64', 'png128', 'icns', 'ico', 'macBundledBinary', 'macHelperSource', 'winHelperScript']) {
 		assert.ok(existsSync(assets[key]), `missing tray asset: ${key}`)
 	}
 	assert.deepEqual([...readFileSync(assets.png32).subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47])
@@ -674,6 +724,125 @@ test('tray-model and bundled icon assets match contract', () => {
 	})
 	assert.equal(winSpec.command, 'powershell.exe')
 	assert.equal(winSpec.env.NARWAL_TRAY_ICON, assets.ico)
+})
+
+test('index.js: daemonAutoStart defaults OFF and still starts daemon unless skipped', () => {
+	const schemaDefault = PluginConfig.dict.daemonAutoStart.meta.default
+	assert.equal(schemaDefault, false)
+	assert.equal(ALLOWED_IPC_ACTIONS.has('toggle-autostart'), true)
+
+	assert.deepEqual(resolveDaemonStartupPlan({}, false, {}), {
+		skipped: false,
+		registerAutostart: false,
+		startDaemon: true,
+	})
+	assert.deepEqual(resolveDaemonStartupPlan({ daemonAutoStart: false }, false, {}), {
+		skipped: false,
+		registerAutostart: false,
+		startDaemon: true,
+	})
+	assert.deepEqual(resolveDaemonStartupPlan({ daemonAutoStart: true }, false, {}), {
+		skipped: false,
+		registerAutostart: true,
+		startDaemon: true,
+	})
+	assert.deepEqual(resolveDaemonStartupPlan({ daemonAutoStart: { get: () => true } }, false, {}), {
+		skipped: false,
+		registerAutostart: true,
+		startDaemon: true,
+	})
+	for (const [label, dev, env] of [
+		['CI=true', false, { CI: 'true' }],
+		['NODE_ENV=test', false, { NODE_ENV: 'test' }],
+		['development=true', true, {}],
+		['NARWAL_DISABLE_DAEMON_AUTOSTART=1', false, { NARWAL_DISABLE_DAEMON_AUTOSTART: '1' }],
+	]) {
+		assert.deepEqual(resolveDaemonStartupPlan({ daemonAutoStart: true }, dev, env), {
+			skipped: true,
+			registerAutostart: false,
+			startDaemon: false,
+		}, `expected skip for ${label}`)
+	}
+})
+
+test('NarwalDaemon: toggle-autostart IPC uses load:false/unload:false on macOS, preserves Electron env, and updates checked state', async t => {
+	const dir = makeTempDir(t, 'narwal-toggle-autostart-')
+	const paths = makePaths(dir)
+	let installed = false
+	const calls = []
+	const prevElectronFlag = process.env.ELECTRON_RUN_AS_NODE
+	process.env.ELECTRON_RUN_AS_NODE = '1'
+	t.after(() => {
+		if (prevElectronFlag === undefined) delete process.env.ELECTRON_RUN_AS_NODE
+		else process.env.ELECTRON_RUN_AS_NODE = prevElectronFlag
+	})
+
+	let failNextInstall = false
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'darwin',
+		pollIntervalMs: 60_000,
+		enableTray: false,
+		launchOnBoot: false,
+		autostart: {
+			getStatus: async () => ({ platform: 'darwin', installed, loaded: false }),
+			install: async (opts) => {
+				calls.push({ op: 'install', opts })
+				if (failNextInstall) return { ok: false, error: 'permission-denied' }
+				installed = true
+				return { ok: true, platform: 'darwin', loaded: false }
+			},
+			uninstall: async (opts) => {
+				calls.push({ op: 'uninstall', opts })
+				installed = false
+				return { ok: true, platform: 'darwin', unloaded: false }
+			},
+		},
+		launcher: {
+			probeProcess: async () => ({ running: true, pid: 1234, source: 'mock' }),
+			probeHealth: async () => ({ healthy: true, version: '0.6.11', deviceCount: 0, devices: [] }),
+			launchDsh: async () => ({ ok: true, pid: 1234 }),
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: () => true,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+	await daemon.start()
+
+	const client = createIpcClient({ stateFile: paths.stateFile })
+	const initial = await client.getStatus()
+	assert.equal(initial.status.autostartEnabled, false)
+	assert.equal(initial.status.tray.items.find(i => i.id === 'toggle-autostart').checked, false)
+
+	// Install failure leaves state unchanged and returns ok:false.
+	failNextInstall = true
+	const failedResp = await client.sendAction('toggle-autostart')
+	assert.equal(failedResp.ok, false)
+	assert.equal(failedResp.error, 'permission-denied')
+	assert.equal((await client.getStatus()).status.autostartEnabled, false)
+
+	// Enable autostart: must pass load:false and preserve ELECTRON_RUN_AS_NODE=1.
+	failNextInstall = false
+	const enableResp = await client.sendAction('toggle-autostart')
+	assert.equal(enableResp.ok, true)
+	assert.equal(enableResp.result.autostartEnabled, true)
+	assert.equal(calls.at(-1).op, 'install')
+	assert.equal(calls.at(-1).opts.load, false)
+	assert.equal(calls.at(-1).opts.extraEnv?.ELECTRON_RUN_AS_NODE, '1')
+	const enabledStatus = await client.getStatus()
+	assert.equal(enabledStatus.status.autostartEnabled, true)
+	assert.equal(enabledStatus.status.tray.items.find(i => i.id === 'toggle-autostart').checked, true)
+
+	// Disable autostart: must pass unload:false so current daemon stays alive.
+	const disableResp = await client.sendAction('toggle-autostart')
+	assert.equal(disableResp.ok, true)
+	assert.equal(disableResp.result.autostartEnabled, false)
+	assert.equal(calls.at(-1).op, 'uninstall')
+	assert.equal(calls.at(-1).opts.unload, false)
+	const disabledStatus = await client.getStatus()
+	assert.equal(disabledStatus.status.autostartEnabled, false)
+	assert.equal(disabledStatus.status.tray.items.find(i => i.id === 'toggle-autostart').checked, false)
 })
 
 /* ---------------- Full Daemon + Loopback IPC Integration ---------------- */

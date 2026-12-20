@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
@@ -59,7 +60,7 @@ export const Config = z.object({
 	port: z.union([z.number(), z.string()]).default(48317).disabled().volatile(),
 	/* 显式布尔即锁定面板：undefined 表示交给面板持久值，默认开。只影响自动**检查**。 */
 	autoUpdate: z.boolean().volatile().description('Check for Narwal updates automatically. It never installs anything; a set value overrides the settings panel.'),
-	daemonAutoStart: z.boolean().volatile().description('Register Narwal desktop daemon for OS login auto-start. Set false to opt out.'),
+	daemonAutoStart: z.boolean().default(false).volatile().description('Register Narwal desktop daemon for OS login auto-start. Defaults to false; toggle from the tray menu or set true to opt in.'),
 	relayV2: z.object({
 		requireNative: z.boolean().description('Fail startup if encrypted transport is unavailable.'),
 		noiseDirectory: z.string().description('Path to the Narwal Noise Node runtime.'),
@@ -86,21 +87,29 @@ function writePluginDisposeMarker(reason = 'cordis-dispose') {
 	} catch { /* shutdown marker must not block plugin teardown */ }
 }
 
-/**
- * Idempotently register the Narwal desktop daemon for OS login auto-start.
- * Non-blocking and fail-open so missing OS tooling or opt-out flags never block plugin startup.
- */
-function ensureDaemonAutostartInstalled(config, development, log) {
+export function resolveDaemonStartupPlan(config, development = false, env = process.env) {
 	const explicitSetting = typeof config?.daemonAutoStart?.get === 'function'
 		? config.daemonAutoStart.get()
 		: config?.daemonAutoStart
-	const optedOut = explicitSetting === false
-		|| config?.daemon?.autoStart === false
-		|| process.env.NARWAL_DISABLE_DAEMON_AUTOSTART === '1'
-		|| process.env.CI === 'true'
-		|| process.env.NODE_ENV === 'test'
+	const legacySetting = config?.daemon?.autoStart
+	const skipped = env.NARWAL_DISABLE_DAEMON_AUTOSTART === '1'
+		|| env.CI === 'true'
+		|| env.NODE_ENV === 'test'
 		|| development
-	if (optedOut) return
+	const registerAutostart = !skipped && (explicitSetting === true || (explicitSetting === undefined && legacySetting === true))
+	const startDaemon = !skipped
+	return { skipped, registerAutostart, startDaemon }
+}
+
+/**
+ * Ensure the detached Narwal desktop daemon + tray icon is running while DSH runs.
+ * OS login auto-start (LaunchAgent / Task Scheduler) defaults to OFF and is only
+ * registered here when explicitly opted in via `daemonAutoStart: true` or the tray menu.
+ * Non-blocking and fail-open so missing OS tooling never blocks plugin startup.
+ */
+function ensureDaemonStartup(config, development, port, log) {
+	const plan = resolveDaemonStartupPlan(config, development, process.env)
+	if (plan.skipped) return
 
 	const cliPath = fileURLToPath(new URL('./daemon/cli.js', import.meta.url))
 	if (!existsSync(cliPath)) return
@@ -109,21 +118,57 @@ function ensureDaemonAutostartInstalled(config, development, log) {
 		? { ELECTRON_RUN_AS_NODE: '1' }
 		: {}
 	const daemonHome = process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon')
-	void import('./daemon/autostart.js').then(async ({ getAutostartStatus, installAutostart }) => {
-		const current = await getAutostartStatus({ daemonHome })
-		if (current?.installed || current?.unsupported) return
-		const result = await installAutostart({
-			nodePath: process.execPath,
-			cliPath,
-			daemonHome,
-			extraEnv,
-			load: true,
+	const stateFile = join(daemonHome, 'daemon.json')
+
+	const spawnDetachedDaemon = () => {
+		const args = [cliPath, 'start', '--foreground', '--no-launch-dsh']
+		if (Number.isInteger(port) && port > 0) args.push('--port', String(port))
+		const child = spawn(process.execPath, args, {
+			detached: true,
+			stdio: 'ignore',
+			windowsHide: true,
+			env: { ...process.env, NARWAL_DAEMON_HOME: daemonHome, ...extraEnv },
 		})
-		if (!result?.ok && result?.error !== 'unsupported-platform') {
-			log(`daemon auto-start registration skipped (${result?.error ?? 'unknown'})`)
+		child.on?.('error', error => {
+			log('daemon background start failed', error)
+		})
+		child.unref?.()
+	}
+
+	void (async () => {
+		if (plan.registerAutostart) {
+			try {
+				const { getAutostartStatus, installAutostart } = await import('./daemon/autostart.js')
+				const current = await getAutostartStatus({ daemonHome })
+				if (!current?.installed && !current?.unsupported) {
+					const result = await installAutostart({
+						nodePath: process.execPath,
+						cliPath,
+						daemonHome,
+						extraEnv,
+						load: true,
+					})
+					if (!result?.ok && result?.error !== 'unsupported-platform') {
+						log(`daemon auto-start registration skipped (${result?.error ?? 'unknown'})`)
+					} else if (result?.ok && result?.platform === 'darwin' && result?.loaded) {
+						return
+					}
+				}
+			} catch (error) {
+				log('daemon auto-start registration failed', error)
+			}
 		}
-	}).catch(error => {
-		log('daemon auto-start registration failed', error)
+
+		try {
+			const { createIpcClient } = await import('./daemon/ipc.js')
+			const client = createIpcClient({ stateFile, timeoutMs: 800 })
+			const status = await client.getStatus()
+			if (status?.ok) return
+		} catch { /* fall through to spawn */ }
+
+		spawnDetachedDaemon()
+	})().catch(error => {
+		log('daemon startup failed', error)
 	})
 }
 
@@ -382,7 +427,7 @@ export async function apply(ctx, config) {
 		throw error
 	})
 	if (!hostManagedUpdates) scheduler.arm()
-	ensureDaemonAutostartInstalled(config, development, log)
+	ensureDaemonStartup(config, development, configuredPort(), log)
 	ctx.on('loader/volatile-update', () => {
 		/*
 		 * volatile 变化意味着 Cordis 配置被重新读到：端口可能要换，自动检查的显式值

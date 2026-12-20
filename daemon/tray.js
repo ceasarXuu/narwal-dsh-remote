@@ -19,6 +19,7 @@ export function resolveTrayAssets(baseDir = DAEMON_DIR) {
 		png128: join(assetsDir, 'narwal-tray-128.png'),
 		icns: join(assetsDir, 'narwal-tray.icns'),
 		ico: join(assetsDir, 'narwal-tray.ico'),
+		macBundledBinary: join(baseDir, 'bin', 'narwal-tray-darwin-universal'),
 		macHelperSource: join(baseDir, 'tray-macos.swift'),
 		winHelperScript: join(baseDir, 'tray-windows.ps1'),
 	}
@@ -120,6 +121,8 @@ export async function startTrayAdapter({
 	enabled = true,
 	spawnImpl = spawn,
 	runExecFile = execFile,
+	exists = existsSync,
+	macBundledBinaryPath = null,
 	logger = null,
 } = {}) {
 	const noop = (reason) => ({
@@ -134,15 +137,20 @@ export async function startTrayAdapter({
 	const assets = resolveTrayAssets()
 	let macBinaryPath = null
 	if (platform === 'darwin') {
-		const compiled = await ensureMacTrayBinary({ binDir, sourcePath: assets.macHelperSource, runExecFile })
-		if (!compiled.ok) {
-			const hint = compiled.error === 'swiftc-failed'
-				? ' (install Xcode Command Line Tools via `xcode-select --install` to enable the macOS menu bar icon)'
-				: ''
-			logger?.warn(`tray helper unavailable (${compiled.error})${hint}; continuing headless`)
-			return noop(compiled.error)
+		const bundledBinary = macBundledBinaryPath ?? assets.macBundledBinary
+		if (bundledBinary && exists(bundledBinary)) {
+			macBinaryPath = bundledBinary
+		} else {
+			const compiled = await ensureMacTrayBinary({ binDir, sourcePath: assets.macHelperSource, runExecFile, exists })
+			if (!compiled.ok) {
+				const hint = compiled.error === 'swiftc-failed'
+					? ' (install Xcode Command Line Tools via `xcode-select --install` to enable the macOS menu bar icon)'
+					: ''
+				logger?.warn(`tray helper unavailable (${compiled.error})${hint}; continuing headless`)
+				return noop(compiled.error)
+			}
+			macBinaryPath = compiled.binaryPath
 		}
-		macBinaryPath = compiled.binaryPath
 	}
 
 	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, macBinaryPath })

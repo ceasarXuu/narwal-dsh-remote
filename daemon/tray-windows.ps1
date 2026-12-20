@@ -75,6 +75,7 @@ function Update-NarwalMenu {
             }
             $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
             $menuItem.Enabled = [bool]$item.enabled
+            $menuItem.Checked = [bool]$item.checked
             if ($item.action) {
                 $actionName = [string]$item.action
                 $menuItem.Tag = $actionName

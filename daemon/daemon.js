@@ -1,3 +1,10 @@
+import { fileURLToPath } from 'node:url'
+import {
+	detectHostRuntimeEnv,
+	getAutostartStatus,
+	installAutostart,
+	uninstallAutostart,
+} from './autostart.js'
 import {
 	DEFAULT_BRIDGE_PORT,
 	defaultIsPidAlive,
@@ -48,6 +55,7 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 }
 
 export const PLUGIN_DISPOSE_GRACE_MS = 10_000
+const DEFAULT_CLI_PATH = fileURLToPath(new URL('./cli.js', import.meta.url))
 
 export class NarwalDaemon {
 	constructor(options = {}) {
@@ -68,6 +76,13 @@ export class NarwalDaemon {
 		})
 		this.trayFactory = options.trayFactory ?? startTrayAdapter
 		this.onQuit = typeof options.onQuit === 'function' ? options.onQuit : null
+		this.cliPath = options.cliPath ?? DEFAULT_CLI_PATH
+		this.nodePath = options.nodePath ?? process.execPath
+		this.autostart = options.autostart ?? {
+			getStatus: (opts = {}) => getAutostartStatus({ platform: this.platform, daemonHome: this.paths.daemonHome, ...opts }),
+			install: (opts = {}) => installAutostart({ platform: this.platform, daemonHome: this.paths.daemonHome, ...opts }),
+			uninstall: (opts = {}) => uninstallAutostart({ platform: this.platform, daemonHome: this.paths.daemonHome, ...opts }),
+		}
 
 		this.ipc = null
 		this.tray = null
@@ -76,6 +91,7 @@ export class NarwalDaemon {
 		this.started = false
 		this.stopping = false
 		this.lockHeld = false
+		this.autostartEnabled = false
 		this.lastProbe = { dshRunning: false, dshPid: null, plugin: { healthy: false, deviceCount: 0, devices: [] } }
 	}
 
@@ -104,6 +120,16 @@ export class NarwalDaemon {
 		return marker
 	}
 
+	async refreshAutostartStatus() {
+		try {
+			const status = await this.autostart.getStatus({ daemonHome: this.paths.daemonHome })
+			this.autostartEnabled = Boolean(status?.installed)
+		} catch (error) {
+			this.logger.warn(`failed to query autostart status: ${error?.message ?? error}`)
+		}
+		return this.autostartEnabled
+	}
+
 	persistState() {
 		const snap = this.snapshot()
 		writeJsonAtomic(this.paths.stateFile, {
@@ -112,6 +138,7 @@ export class NarwalDaemon {
 			dshRunning: snap.dshRunning,
 			dshPid: snap.dshPid,
 			pluginHealthy: snap.plugin.healthy,
+			autostartEnabled: snap.autostartEnabled,
 			bridgePort: this.bridgePort,
 			ipcPort: this.ipc?.port ?? null,
 			ipcToken: this.ipc?.token ?? null,
@@ -130,6 +157,7 @@ export class NarwalDaemon {
 			dshRunning: this.lastProbe.dshRunning,
 			dshPid: this.lastProbe.dshPid ?? lifecycle.dshPid,
 			plugin: this.lastProbe.plugin,
+			autostartEnabled: Boolean(this.autostartEnabled),
 			lifecycle,
 			tray: null,
 			trayHelper: {
@@ -167,6 +195,7 @@ export class NarwalDaemon {
 				onAction: (action, body) => this.handleAction(action, body),
 			})
 			this.started = true
+			await this.refreshAutostartStatus()
 			this.persistState()
 			this.logger.info(`daemon started (pid=${process.pid}, ipc=${this.ipc.url}, port=${this.bridgePort})`)
 
@@ -278,6 +307,7 @@ export class NarwalDaemon {
 				await this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
 			}
 
+			await this.refreshAutostartStatus()
 			this.persistState()
 			return decision
 		} catch (error) {
@@ -288,7 +318,7 @@ export class NarwalDaemon {
 		}
 	}
 
-	async handleAction(action) {
+	async handleAction(action, body = {}) {
 		const now = this.clock()
 		this.logger.info(`IPC action received: ${action}`)
 
@@ -361,6 +391,49 @@ export class NarwalDaemon {
 			this.lifecycle.resetCircuitBreaker(now)
 			this.persistState()
 			return { ok: true, state: this.lifecycle.snapshot(now).state }
+		}
+
+		if (action === 'toggle-autostart') {
+			const currentlyEnabled = await this.refreshAutostartStatus()
+			const targetEnabled = typeof body?.enabled === 'boolean' ? body.enabled : !currentlyEnabled
+			try {
+				if (targetEnabled) {
+					const extraEnv = detectHostRuntimeEnv()
+					const res = await this.autostart.install({
+						nodePath: this.nodePath,
+						cliPath: this.cliPath,
+						daemonHome: this.paths.daemonHome,
+						extraEnv,
+						...(this.platform === 'darwin' ? { load: false } : {}),
+					})
+					if (res?.ok === false) {
+						const error = res.error ?? 'autostart-install-failed'
+						this.logger.warn(`toggle-autostart enable failed (${error})`)
+						this.persistState()
+						return { ok: false, autostartEnabled: this.autostartEnabled, error }
+					}
+					this.autostartEnabled = true
+				} else {
+					const res = await this.autostart.uninstall({
+						daemonHome: this.paths.daemonHome,
+						...(this.platform === 'darwin' ? { unload: false } : {}),
+					})
+					if (res?.ok === false) {
+						const error = res.error ?? 'autostart-uninstall-failed'
+						this.logger.warn(`toggle-autostart disable failed (${error})`)
+						this.persistState()
+						return { ok: false, autostartEnabled: this.autostartEnabled, error }
+					}
+					this.autostartEnabled = false
+				}
+				this.persistState()
+				return { ok: true, autostartEnabled: this.autostartEnabled }
+			} catch (error) {
+				const message = String(error?.code || error?.message || error)
+				this.logger.warn(`toggle-autostart failed (${message})`)
+				this.persistState()
+				return { ok: false, autostartEnabled: this.autostartEnabled, error: message }
+			}
 		}
 
 		if (action === 'quit-daemon') {

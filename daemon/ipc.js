@@ -9,6 +9,7 @@ export const ALLOWED_IPC_ACTIONS = new Set([
 	'restart-dsh',
 	'stop-dsh',
 	'reset-breaker',
+	'toggle-autostart',
 	'quit-daemon',
 ])
 

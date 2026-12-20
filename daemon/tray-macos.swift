@@ -10,6 +10,7 @@ struct TrayMenuItemModel: Decodable {
     let label: String?
     let action: String?
     let enabled: Bool?
+    let checked: Bool?
     let separator: Bool?
 }
 
@@ -102,6 +103,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate {
                 keyEquivalent: ""
             )
             menuItem.isEnabled = item.enabled ?? false
+            menuItem.state = (item.checked == true) ? .on : .off
             menuItem.representedObject = item.action
             menuItem.target = self
             menu.addItem(menuItem)
