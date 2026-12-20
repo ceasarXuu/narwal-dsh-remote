@@ -25,6 +25,7 @@ import {
 	AUTOSTART_REFRESH_INTERVAL_MS,
 	computeAdaptivePollIntervalMs,
 	NarwalDaemon,
+	PLUGIN_DISPOSE_DEAD_TTL_MS,
 	POLL_INTERVAL_ACTIVE_MS,
 	POLL_INTERVAL_IDLE_MS,
 	POLL_INTERVAL_RUNNING_MS,
@@ -318,6 +319,27 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: execStub })
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
+
+	// Non-"not found" schtasks /Delete failure must return ok:false and leave launcher intact.
+	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	assert.equal(existsSync(installed.ps1Path), true)
+	const denyUninstall = await uninstallWindowsAutostart({
+		appData,
+		daemonHome,
+		runExecFile: mockExecFile([], () => new Error('ERROR: Access is denied.')),
+	})
+	assert.equal(denyUninstall.ok, false)
+	assert.match(denyUninstall.error, /Access is denied/i)
+	assert.equal(existsSync(installed.ps1Path), true)
+
+	// "Task not found" on /Delete is still treated as a clean idempotent uninstall.
+	const missingUninstall = await uninstallWindowsAutostart({
+		appData,
+		daemonHome,
+		runExecFile: mockExecFile([], () => new Error('ERROR: The system cannot find the file specified.')),
+	})
+	assert.equal(missingUninstall.ok, true)
+	assert.equal(existsSync(installed.ps1Path), false)
 })
 
 test('autostart macOS: preserves ELECTRON_RUN_AS_NODE=1 when provided', () => {
@@ -481,7 +503,9 @@ test('tray: macOS prefers bundled universal binary and falls back to swiftc when
 	const dir = makeTempDir(t, 'narwal-tray-noswift-')
 	const assets = resolveTrayAssets()
 	assert.ok(existsSync(assets.macBundledBinary), 'bundled macOS universal tray binary must exist')
-	assert.equal(statSync(assets.macBundledBinary).mode & 0o111, 0o111, 'bundled tray binary must be executable')
+	if (process.platform !== 'win32') {
+		assert.equal(statSync(assets.macBundledBinary).mode & 0o111, 0o111, 'bundled tray binary must be executable')
+	}
 
 	if (process.platform === 'darwin') {
 		const lipoInfo = execFileSync('lipo', ['-info', assets.macBundledBinary], { encoding: 'utf8' }).trim()
@@ -520,6 +544,63 @@ test('tray: macOS prefers bundled universal binary and falls back to swiftc when
 	assert.equal(handle.active, false)
 	assert.equal(handle.reason, 'swiftc-failed')
 	assert.ok(warnings.some(w => /xcode-select --install/.test(w)))
+
+	// Async spawn failure on bundled binary must fall back to swiftc compilation.
+	let swiftcFallbackUsed = false
+	const asyncFallback = await startTrayAdapter({
+		platform: 'darwin',
+		binDir: dir,
+		ipcUrl: 'http://127.0.0.1:49999',
+		ipcToken: 'tok',
+		isExecutable: () => true,
+		runExecFile: mockExecFile([], (cmd) => {
+			if (cmd === 'swiftc') {
+				swiftcFallbackUsed = true
+				return { stdout: '', stderr: '' }
+			}
+			return { stdout: '', stderr: '' }
+		}),
+		spawnImpl: (cmd) => {
+			const listeners = new Map()
+			const isBundled = cmd === assets.macBundledBinary
+			queueMicrotask(() => {
+				if (isBundled) listeners.get('error')?.(Object.assign(new Error('bad cpu type'), { code: 'ENOEXEC' }))
+				else listeners.get('spawn')?.()
+			})
+			return {
+				pid: isBundled ? undefined : 23456,
+				once(ev, fn) { listeners.set(ev, fn) },
+				on(ev, fn) { listeners.set(ev, fn) },
+				removeListener(ev) { listeners.delete(ev) },
+				kill() {},
+			}
+		},
+	})
+	assert.equal(swiftcFallbackUsed, true, 'bundled async spawn error must trigger swiftc fallback')
+	assert.equal(asyncFallback.active, true)
+	assert.equal(asyncFallback.pid, 23456)
+	await asyncFallback.stop()
+
+	// Non-executable bundled binary must skip spawn and fall back directly to swiftc.
+	let nonExecBundledSpawned = false
+	let nonExecFallback = false
+	const nonExecHandle = await startTrayAdapter({
+		platform: 'darwin',
+		binDir: dir,
+		ipcUrl: 'http://127.0.0.1:49999',
+		ipcToken: 'tok',
+		isExecutable: () => false,
+		runExecFile: mockExecFile([], () => new Error('swiftc: command not found')),
+		spawnImpl: (cmd) => {
+			if (cmd === assets.macBundledBinary) nonExecBundledSpawned = true
+			return { pid: 1, on() {}, kill() {} }
+		},
+		logger: { info() {}, warn() { nonExecFallback = true }, error() {} },
+	})
+	assert.equal(nonExecBundledSpawned, false)
+	assert.equal(nonExecFallback, true)
+	assert.equal(nonExecHandle.active, false)
+	assert.equal(nonExecHandle.reason, 'swiftc-failed')
 })
 
 test('paths: singleton lock blocks live duplicate daemon and reclaims stale lock', t => {
@@ -1017,6 +1098,12 @@ test('resource-hygiene: adaptive poll intervals and throttled autostart status r
 	pluginHealthy = false
 	await daemon.tick()
 	assert.equal(daemon.nextPollDelayMs(), POLL_INTERVAL_IDLE_MS)
+	assert.equal(daemon.pollIntervalMs, POLL_INTERVAL_IDLE_MS)
+
+	// Manual start-dsh from 30s idle must immediately reschedule adaptive poll back to 3s.
+	const startResp = await client.sendAction('start-dsh')
+	assert.equal(startResp.ok, true)
+	assert.equal(daemon.pollIntervalMs, POLL_INTERVAL_ACTIVE_MS)
 
 	// Explicit pollIntervalMs overrides adaptive mode.
 	const fixedDaemon = new NarwalDaemon({ paths: makePaths(makeTempDir(t, 'narwal-fixed-poll-')), pollIntervalMs: 42_000 })
@@ -1177,9 +1264,19 @@ test('NarwalDaemon: expired plugin-dispose marker does not mask crash occurring 
 	t.after(() => daemon.stop({ writeMarker: false }))
 	await daemon.start()
 
-	// Plugin disposed at t=0, then DSH crashes at t=11s with NO intermediate poll.
+	// Cmd+Q right after a 15s steady poll: disposed at t=1s, observed dead at t=15s (age 14s) => clean quit!
+	clockMs += 1_000
 	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
-	clockMs += 11_000
+	clockMs += 14_000
+	dshRunning = false
+	const cleanQuitDecision = await daemon.tick()
+	assert.equal(cleanQuitDecision.action, 'stay-stopped', 'Cmd+Q observed on the next 15s poll must stay stopped')
+
+	// Now DSH is running again, disposes at t=0, and crashes past PLUGIN_DISPOSE_DEAD_TTL_MS with NO intermediate poll.
+	dshRunning = true
+	await daemon.tick()
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
+	clockMs += PLUGIN_DISPOSE_DEAD_TTL_MS + 1_000
 	dshRunning = false
 	const decision = await daemon.tick()
 	assert.equal(decision.action, 'schedule-restart', 'expired plugin-dispose marker must not suppress crash recovery')

@@ -33,6 +33,11 @@ struct StatusEnvelope: Decodable {
     let status: DaemonStatusPayload?
 }
 
+struct ActionEnvelope: Decodable {
+    let ok: Bool
+    let error: String?
+}
+
 final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ipcURL: URL
     private let ipcToken: String
@@ -173,10 +178,17 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["action": action], options: [])
 
-        URLSession.shared.dataTask(with: request) { [weak self] _, _, _ in
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let decoded = data.flatMap { try? JSONDecoder().decode(ActionEnvelope.self, from: $0) }
+            let actionOK = (error == nil) && (statusCode == 200) && (decoded?.ok ?? false)
+            if !actionOK {
+                let detail = error?.localizedDescription ?? decoded?.error ?? "http-\(statusCode)"
+                fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
+            }
             DispatchQueue.main.async {
-                if action == "quit-daemon" {
+                if action == "quit-daemon" && actionOK {
                     NSApp.terminate(nil)
                 } else {
                     self.pollStatus()

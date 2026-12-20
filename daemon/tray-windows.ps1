@@ -41,18 +41,26 @@ $notifyIcon.ContextMenuStrip = $contextMenu
 
 function Invoke-NarwalAction {
     param([string]$Action)
+    $actionOk = $false
     try {
         $body = (@{ action = $Action } | ConvertTo-Json -Compress)
-        $null = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+        if ($resp -and $resp.ok -eq $true) {
+            $actionOk = $true
+        } else {
+            $errText = if ($resp -and $resp.error) { [string]$resp.error } else { 'action-failed' }
+            [Console]::Error.WriteLine("narwal-tray: action $Action failed: $errText")
+        }
     } catch {
-        # Ignore transient failures
+        [Console]::Error.WriteLine("narwal-tray: action $Action failed: $($_.Exception.Message)")
     }
-    if ($Action -eq 'quit-daemon') {
+    if ($Action -eq 'quit-daemon' -and $actionOk) {
         $script:timer.Stop()
         $notifyIcon.Visible = $false
         $notifyIcon.Dispose()
         [System.Windows.Forms.Application]::Exit()
     } else {
+        $script:lastTrayJson = ''
         Update-NarwalMenu
     }
 }

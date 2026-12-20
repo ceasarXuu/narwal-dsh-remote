@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ensureDir } from './paths.js'
@@ -108,6 +108,52 @@ export function buildTrayLaunchSpec({
 	return null
 }
 
+function defaultIsExecutable(filePath) {
+	try {
+		accessSync(filePath, constants.X_OK)
+		return true
+	} catch {
+		return false
+	}
+}
+
+async function spawnAndAwaitStart(spawnImpl, spec, { spawnTimeoutMs = 5_000 } = {}) {
+	let child
+	try {
+		child = spawnImpl(spec.command, spec.args, {
+			env: { ...process.env, ...spec.env },
+			stdio: 'ignore',
+			windowsHide: true,
+		})
+	} catch (error) {
+		return { ok: false, error, child: null }
+	}
+	if (!child || typeof child.once !== 'function') {
+		return { ok: true, child }
+	}
+	return new Promise(resolve => {
+		let settled = false
+		let timer = null
+		const finish = (result) => {
+			if (settled) return
+			settled = true
+			if (timer) clearTimeout(timer)
+			child.removeListener?.('spawn', onSpawn)
+			child.removeListener?.('error', onError)
+			resolve(result)
+		}
+		const onSpawn = () => finish({ ok: true, child })
+		const onError = (error) => finish({ ok: false, error, child: null })
+		child.once('spawn', onSpawn)
+		child.once('error', onError)
+		timer = setTimeout(() => {
+			if (typeof child.pid === 'number' && child.pid > 0) onSpawn()
+			else onError(Object.assign(new Error('tray-spawn-timeout'), { code: 'ETIMEDOUT' }))
+		}, spawnTimeoutMs)
+		timer.unref?.()
+	})
+}
+
 /**
  * Start a cross-platform tray/menu bar helper attached to the daemon's loopback IPC.
  * Gracefully returns a headless handle if the platform/compiler is unavailable.
@@ -122,6 +168,7 @@ export async function startTrayAdapter({
 	spawnImpl = spawn,
 	runExecFile = execFile,
 	exists = existsSync,
+	isExecutable = defaultIsExecutable,
 	macBundledBinaryPath = null,
 	logger = null,
 } = {}) {
@@ -135,57 +182,72 @@ export async function startTrayAdapter({
 	if (!enabled) return noop('disabled')
 
 	const assets = resolveTrayAssets()
-	let macBinaryPath = null
-	if (platform === 'darwin') {
-		const bundledBinary = macBundledBinaryPath ?? assets.macBundledBinary
-		if (bundledBinary && exists(bundledBinary)) {
-			macBinaryPath = bundledBinary
-		} else {
-			const compiled = await ensureMacTrayBinary({ binDir, sourcePath: assets.macHelperSource, runExecFile, exists })
-			if (!compiled.ok) {
-				const hint = compiled.error === 'swiftc-failed'
-					? ' (install Xcode Command Line Tools via `xcode-select --install` to enable the macOS menu bar icon)'
-					: ''
-				logger?.warn(`tray helper unavailable (${compiled.error})${hint}; continuing headless`)
-				return noop(compiled.error)
-			}
-			macBinaryPath = compiled.binaryPath
+	const tryLaunchSpec = async (spec) => {
+		const started = await spawnAndAwaitStart(spawnImpl, spec)
+		if (!started.ok) {
+			return { ok: false, error: started.error }
+		}
+		const child = started.child
+		let stopped = false
+		child?.on?.('error', err => {
+			logger?.warn(`tray helper error: ${err?.message ?? err}`)
+		})
+		child?.on?.('exit', (code, signal) => {
+			if (!stopped) logger?.info(`tray helper exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
+		})
+		return {
+			ok: true,
+			handle: {
+				active: true,
+				reason: 'running',
+				pid: typeof child?.pid === 'number' ? child.pid : null,
+				stop: async () => {
+					if (stopped) return
+					stopped = true
+					try {
+						child?.kill?.('SIGTERM')
+					} catch { /* already gone */ }
+				},
+			},
 		}
 	}
 
-	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, macBinaryPath })
+	if (platform === 'darwin') {
+		const bundledBinary = macBundledBinaryPath ?? assets.macBundledBinary
+		if (bundledBinary && exists(bundledBinary) && isExecutable(bundledBinary)) {
+			const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, macBinaryPath: bundledBinary })
+			if (spec) {
+				const launched = await tryLaunchSpec(spec)
+				if (launched.ok) return launched.handle
+				logger?.warn(`bundled macOS tray binary failed to launch (${launched.error?.message ?? launched.error}); falling back to swiftc`)
+			}
+		}
+
+		const compiled = await ensureMacTrayBinary({ binDir, sourcePath: assets.macHelperSource, runExecFile, exists })
+		if (!compiled.ok) {
+			const hint = compiled.error === 'swiftc-failed'
+				? ' (install Xcode Command Line Tools via `xcode-select --install` to enable the macOS menu bar icon)'
+				: ''
+			logger?.warn(`tray helper unavailable (${compiled.error})${hint}; continuing headless`)
+			return noop(compiled.error)
+		}
+		const fallbackSpec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, macBinaryPath: compiled.binaryPath })
+		if (!fallbackSpec) return noop('unsupported-platform')
+		const fallbackLaunched = await tryLaunchSpec(fallbackSpec)
+		if (!fallbackLaunched.ok) {
+			logger?.warn(`failed to launch compiled tray helper: ${fallbackLaunched.error?.message ?? fallbackLaunched.error}`)
+			return noop('spawn-failed')
+		}
+		return fallbackLaunched.handle
+	}
+
+	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets })
 	if (!spec) return noop('unsupported-platform')
 
-	let child
-	try {
-		child = spawnImpl(spec.command, spec.args, {
-			env: { ...process.env, ...spec.env },
-			stdio: 'ignore',
-			windowsHide: true,
-		})
-	} catch (error) {
-		logger?.warn(`failed to launch tray helper: ${error?.message ?? error}`)
+	const launched = await tryLaunchSpec(spec)
+	if (!launched.ok) {
+		logger?.warn(`failed to launch tray helper: ${launched.error?.message ?? launched.error}`)
 		return noop('spawn-failed')
 	}
-
-	let stopped = false
-	child?.on?.('error', err => {
-		logger?.warn(`tray helper error: ${err?.message ?? err}`)
-	})
-	child?.on?.('exit', (code, signal) => {
-		if (!stopped) logger?.info(`tray helper exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
-	})
-
-	return {
-		active: true,
-		reason: 'running',
-		pid: typeof child?.pid === 'number' ? child.pid : null,
-		stop: async () => {
-			if (stopped) return
-			stopped = true
-			try {
-				child?.kill?.('SIGTERM')
-			} catch { /* already gone */ }
-		},
-	}
+	return launched.handle
 }

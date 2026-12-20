@@ -405,7 +405,20 @@ export async function uninstallWindowsAutostart({
 
 	try {
 		await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
-	} catch { /* task may not exist */ }
+	} catch (error) {
+		const detail = `${error?.stderr ?? ''} ${error?.stdout ?? ''} ${error?.message ?? ''}`.trim()
+		const notFound = /cannot find|not found|does not exist|找不到|指定的文件/i.test(detail)
+		if (!notFound) {
+			return {
+				ok: false,
+				platform: 'win32',
+				taskName,
+				error: detail || 'schtasks-delete-failed',
+				removedVbs: false,
+				removedPs1: false,
+			}
+		}
+	}
 	const removedVbs = existsSync(paths.vbsPath)
 	const removedPs1 = existsSync(paths.ps1Path)
 	if (removedVbs) rmSync(paths.vbsPath, { force: true })

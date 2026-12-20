@@ -54,7 +54,9 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 	}
 }
 
-export const PLUGIN_DISPOSE_GRACE_MS = 10_000
+export const PLUGIN_DISPOSE_HOT_RELOAD_MS = 10_000
+export const PLUGIN_DISPOSE_DEAD_TTL_MS = 25_000
+export const PLUGIN_DISPOSE_GRACE_MS = PLUGIN_DISPOSE_HOT_RELOAD_MS
 export const AUTOSTART_REFRESH_INTERVAL_MS = 5 * 60_000
 export const POLL_INTERVAL_ACTIVE_MS = 3_000
 export const POLL_INTERVAL_RUNNING_MS = 15_000
@@ -123,19 +125,23 @@ export class NarwalDaemon {
 	readEffectiveCleanMarker(expectedPid = null) {
 		const marker = readShutdownMarker(this.paths.shutdownMarkerFile)
 		if (!marker) return null
-		// Enforce a tight expiry window on `plugin-dispose` markers regardless of
-		// whether DSH PID is alive or dead: genuine Cmd+Q teardown completes within
-		// PLUGIN_DISPOSE_GRACE_MS, whereas an older marker must never mask a crash
-		// that happens between monitor polls (explicit user-quit keeps the full TTL).
+		// For `plugin-dispose`, distinguish hot-reload (PID still alive) from a real
+		// Cmd+Q exit (PID dead):
+		//  - Alive PID past PLUGIN_DISPOSE_HOT_RELOAD_MS (10s) => stale hot-reload marker, delete it.
+		//  - Dead PID within PLUGIN_DISPOSE_DEAD_TTL_MS (25s) => honor clean quit across the 15s steady poll.
 		if (marker.kind === 'plugin-dispose') {
 			const ageMs = this.clock() - Number(marker.atMs ?? 0)
-			if (ageMs >= PLUGIN_DISPOSE_GRACE_MS) {
-				clearShutdownMarker(this.paths.shutdownMarkerFile)
-				this.logger.info(`cleared expired plugin-dispose marker (pid=${marker.pid ?? 'unknown'}, age=${ageMs}ms)`)
+			const pidAlive = Boolean(marker.pid && this.launcher.isPidAlive(marker.pid))
+			if (pidAlive) {
+				if (ageMs >= PLUGIN_DISPOSE_HOT_RELOAD_MS) {
+					clearShutdownMarker(this.paths.shutdownMarkerFile)
+					this.logger.info(`cleared stale hot-reload plugin-dispose marker (pid=${marker.pid}, age=${ageMs}ms)`)
+				}
 				return null
 			}
-			if (marker.pid && this.launcher.isPidAlive(marker.pid)) {
-				// Still within teardown grace window with PID alive: preserve marker on disk.
+			if (ageMs >= PLUGIN_DISPOSE_DEAD_TTL_MS) {
+				clearShutdownMarker(this.paths.shutdownMarkerFile)
+				this.logger.info(`cleared expired plugin-dispose marker (pid=${marker.pid ?? 'unknown'}, age=${ageMs}ms)`)
 				return null
 			}
 		}
@@ -380,6 +386,7 @@ export class NarwalDaemon {
 			this.lifecycle.requestManualLaunch(now)
 			const launched = await this.invokeLaunchDsh({ background: false, context: 'ipc-start' })
 			this.persistState()
+			if (this.started && !this.stopping) this.scheduleNextTick()
 			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}
 
@@ -393,6 +400,7 @@ export class NarwalDaemon {
 			if (opened?.ok !== false && !this.lastProbe.dshRunning) {
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
 				this.lifecycle.requestManualLaunch(now)
+				if (this.started && !this.stopping) this.scheduleNextTick()
 			}
 			this.persistState()
 			return { ok: opened?.ok !== false, ...(opened?.ok === false ? { error: opened.error } : {}), opened }
@@ -417,6 +425,7 @@ export class NarwalDaemon {
 				plugin: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] },
 			}
 			this.persistState()
+			if (this.started && !this.stopping) this.scheduleNextTick()
 			return { ok: true, stopped }
 		}
 
@@ -437,12 +446,14 @@ export class NarwalDaemon {
 			this.lifecycle.requestManualLaunch(this.clock())
 			const launched = await this.invokeLaunchDsh({ background: false, context: 'ipc-restart' })
 			this.persistState()
+			if (this.started && !this.stopping) this.scheduleNextTick()
 			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}
 
 		if (action === 'reset-breaker') {
 			this.lifecycle.resetCircuitBreaker(now)
 			this.persistState()
+			if (this.started && !this.stopping) this.scheduleNextTick()
 			return { ok: true, state: this.lifecycle.snapshot(now).state }
 		}
 
