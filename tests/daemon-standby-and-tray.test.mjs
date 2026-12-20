@@ -150,14 +150,11 @@ test('tray-model: supports all 13 Narwal locales with zero DSH controls and exac
 		assert.equal(switches[0].enabled, true)
 
 		const updateItems = model.items.filter(i => i.id === 'plugin-update')
-		assert.equal(updateItems.length, 1, `locale ${locale} must have exactly 1 plugin-update row`)
-		assert.equal(updateItems[0].kind, 'action')
-		assert.equal(updateItems[0].action, 'check-plugin-update')
-		assert.equal(updateItems[0].enabled, true)
+		assert.equal(updateItems.length, 0, `locale ${locale} must hide plugin-update row when idle`)
 
 		const interactive = model.items.filter(i => i.action)
-		assert.equal(interactive.length, 2, `locale ${locale} must have only plugin-update and toggle-autostart actions`)
-		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['plugin-update', 'toggle-autostart']))
+		assert.equal(interactive.length, 1, `locale ${locale} must have only toggle-autostart action when no update is available`)
+		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['toggle-autostart']))
 		for (const item of model.items) {
 			assert.equal(forbidden.has(item.id), false)
 			assert.equal(forbidden.has(item.action), false)

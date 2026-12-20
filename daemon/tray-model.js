@@ -12,7 +12,7 @@ const COPY = {
 		deviceFallback: '未命名设备',
 		checkPluginUpdate: '检查插件更新',
 		checkingUpdate: '正在检查更新…',
-		updateAvailable: (from, to) => `更新插件 (v${from} → v${to})`,
+		updateAvailable: (_, to) => `更新至 v${to} 并重启`,
 		updatingPlugin: '正在更新插件…',
 		updatedTo: (to) => `已更新至 v${to}`,
 		updateFailedRetry: '更新失败（点击重试）',
@@ -30,7 +30,7 @@ const COPY = {
 		deviceFallback: '未命名裝置',
 		checkPluginUpdate: '檢查外掛更新',
 		checkingUpdate: '正在檢查更新…',
-		updateAvailable: (from, to) => `更新外掛 (v${from} → v${to})`,
+		updateAvailable: (_, to) => `更新至 v${to} 並重啟`,
 		updatingPlugin: '正在更新外掛…',
 		updatedTo: (to) => `已更新至 v${to}`,
 		updateFailedRetry: '更新失敗（點擊重試）',
@@ -48,7 +48,7 @@ const COPY = {
 		deviceFallback: 'Unnamed Device',
 		checkPluginUpdate: 'Check for Plugin Updates',
 		checkingUpdate: 'Checking for Updates…',
-		updateAvailable: (from, to) => `Update Plugin (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Update to v${to} & Restart`,
 		updatingPlugin: 'Updating Plugin…',
 		updatedTo: (to) => `Updated to v${to}`,
 		updateFailedRetry: 'Update Failed (Retry)',
@@ -66,7 +66,7 @@ const COPY = {
 		deviceFallback: '名称未設定デバイス',
 		checkPluginUpdate: 'プラグインの更新を確認',
 		checkingUpdate: '更新を確認中…',
-		updateAvailable: (from, to) => `プラグインを更新 (v${from} → v${to})`,
+		updateAvailable: (_, to) => `v${to} に更新して再起動`,
 		updatingPlugin: 'プラグインを更新中…',
 		updatedTo: (to) => `v${to} に更新済み`,
 		updateFailedRetry: '更新失敗（再試行）',
@@ -84,7 +84,7 @@ const COPY = {
 		deviceFallback: '이름 없는 기기',
 		checkPluginUpdate: '플러그인 업데이트 확인',
 		checkingUpdate: '업데이트 확인 중…',
-		updateAvailable: (from, to) => `플러그인 업데이트 (v${from} → v${to})`,
+		updateAvailable: (_, to) => `v${to}(으)로 업데이트 후 재시작`,
 		updatingPlugin: '플러그인 업데이트 중…',
 		updatedTo: (to) => `v${to}(으)로 업데이트됨`,
 		updateFailedRetry: '업데이트 실패 (다시 시도)',
@@ -102,7 +102,7 @@ const COPY = {
 		deviceFallback: 'Unbenanntes Gerät',
 		checkPluginUpdate: 'Nach Plugin-Updates suchen',
 		checkingUpdate: 'Suche nach Updates…',
-		updateAvailable: (from, to) => `Plugin aktualisieren (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Auf v${to} aktualisieren & neu starten`,
 		updatingPlugin: 'Plugin wird aktualisiert…',
 		updatedTo: (to) => `Auf v${to} aktualisiert`,
 		updateFailedRetry: 'Update fehlgeschlagen (Erneut versuchen)',
@@ -120,7 +120,7 @@ const COPY = {
 		deviceFallback: 'Dispositivo sin nombre',
 		checkPluginUpdate: 'Buscar actualizaciones del plugin',
 		checkingUpdate: 'Buscando actualizaciones…',
-		updateAvailable: (from, to) => `Actualizar plugin (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Actualizar a v${to} y reiniciar`,
 		updatingPlugin: 'Actualizando plugin…',
 		updatedTo: (to) => `Actualizado a v${to}`,
 		updateFailedRetry: 'Error al actualizar (Reintentar)',
@@ -138,7 +138,7 @@ const COPY = {
 		deviceFallback: 'Appareil sans nom',
 		checkPluginUpdate: 'Rechercher des mises à jour du plugin',
 		checkingUpdate: 'Recherche de mises à jour…',
-		updateAvailable: (from, to) => `Mettre à jour le plugin (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Mettre à jour vers v${to} et redémarrer`,
 		updatingPlugin: 'Mise à jour du plugin…',
 		updatedTo: (to) => `Mis à jour vers v${to}`,
 		updateFailedRetry: 'Échec de la mise à jour (Réessayer)',
@@ -156,7 +156,7 @@ const COPY = {
 		deviceFallback: 'Dispositivo sem nome',
 		checkPluginUpdate: 'Verificar atualizações do plugin',
 		checkingUpdate: 'Verificando atualizações…',
-		updateAvailable: (from, to) => `Atualizar plugin (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Atualizar para v${to} e reiniciar`,
 		updatingPlugin: 'Atualizando plugin…',
 		updatedTo: (to) => `Atualizado para v${to}`,
 		updateFailedRetry: 'Falha ao atualizar (Tentar novamente)',
@@ -174,7 +174,7 @@ const COPY = {
 		deviceFallback: 'Устройство без имени',
 		checkPluginUpdate: 'Проверить обновления плагина',
 		checkingUpdate: 'Проверка обновлений…',
-		updateAvailable: (from, to) => `Обновить плагин (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Обновить до v${to} и перезапустить`,
 		updatingPlugin: 'Обновление плагина…',
 		updatedTo: (to) => `Обновлено до v${to}`,
 		updateFailedRetry: 'Ошибка обновления (Повторить)',
@@ -192,7 +192,7 @@ const COPY = {
 		deviceFallback: 'Dispositivo senza nome',
 		checkPluginUpdate: 'Controlla aggiornamenti plugin',
 		checkingUpdate: 'Controllo aggiornamenti…',
-		updateAvailable: (from, to) => `Aggiorna plugin (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Aggiorna a v${to} e riavvia`,
 		updatingPlugin: 'Aggiornamento plugin…',
 		updatedTo: (to) => `Aggiornato a v${to}`,
 		updateFailedRetry: 'Aggiornamento non riuscito (Riprova)',
@@ -210,7 +210,7 @@ const COPY = {
 		deviceFallback: 'Naamloos apparaat',
 		checkPluginUpdate: 'Controleren op plug-inupdates',
 		checkingUpdate: 'Controleren op updates…',
-		updateAvailable: (from, to) => `Plug-in bijwerken (v${from} → v${to})`,
+		updateAvailable: (_, to) => `Bijwerken naar v${to} en herstarten`,
 		updatingPlugin: 'Plug-in bijwerken…',
 		updatedTo: (to) => `Bijgewerkt naar v${to}`,
 		updateFailedRetry: 'Update mislukt (Opnieuw proberen)',
@@ -228,7 +228,7 @@ const COPY = {
 		deviceFallback: 'جهاز بدون اسم',
 		checkPluginUpdate: 'التحقق من تحديثات الإضافة',
 		checkingUpdate: 'جارٍ التحقق من التحديثات…',
-		updateAvailable: (from, to) => `تحديث الإضافة (v${from} → v${to})`,
+		updateAvailable: (_, to) => `التحديث إلى v${to} وإعادة التشغيل`,
 		updatingPlugin: 'جارٍ تحديث الإضافة…',
 		updatedTo: (to) => `تم التحديث إلى v${to}`,
 		updateFailedRetry: 'فشل التحديث (إعادة المحاولة)',
@@ -346,7 +346,8 @@ export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 	}
 
 	items.push({ id: 'sep-1', separator: true })
-	items.push(buildPluginUpdateItem(snapshot.pluginUpdate, t, state))
+	const updateItem = buildPluginUpdateItem(snapshot.pluginUpdate, t, state)
+	if (updateItem) items.push(updateItem)
 	items.push({
 		id: 'toggle-autostart',
 		kind: 'switch',
@@ -392,40 +393,18 @@ function buildPluginUpdateItem(pluginUpdate, t, daemonState) {
 			enabled: false,
 		}
 	}
-	if (uState === 'checking') {
+	const CHECK_ERROR_CODES = new Set(['registry-unavailable', 'invalid-local-manifest'])
+	if (uState === 'error' && hasAvailableCandidate && !CHECK_ERROR_CODES.has(u.errorCode)) {
 		return {
 			id: 'plugin-update',
 			kind: 'action',
-			label: t.checkingUpdate,
-			action: null,
-			enabled: false,
-		}
-	}
-	if (uState === 'updated') {
-		return {
-			id: 'plugin-update',
-			kind: 'action',
-			label: t.updatedTo(u.currentVersion ?? u.latestVersion ?? '?'),
-			action: 'check-plugin-update',
+			label: t.updateFailedRetry,
+			action: 'apply-plugin-update',
 			enabled: !isStopping,
 		}
 	}
-	if (uState === 'error') {
-		return {
-			id: 'plugin-update',
-			kind: 'action',
-			label: hasAvailableCandidate ? t.updateFailedRetry : t.checkFailedRetry,
-			action: hasAvailableCandidate ? 'apply-plugin-update' : 'check-plugin-update',
-			enabled: !isStopping,
-		}
-	}
-	return {
-		id: 'plugin-update',
-		kind: 'action',
-		label: t.checkPluginUpdate,
-		action: 'check-plugin-update',
-		enabled: !isStopping,
-	}
+	// Auto-check silently in background; hide the menu row unless an update is actionable.
+	return null
 }
 
 export function renderTrayStatusText(model) {

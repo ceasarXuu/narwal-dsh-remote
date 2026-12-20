@@ -517,7 +517,7 @@ test('NarwalDaemon: exposes check-plugin-update and apply-plugin-update over IPC
 	const st0 = await client.getStatus({ locale: 'zh' })
 	assert.equal(st0.ok, true)
 	assert.equal(st0.status.pluginUpdate.state, 'idle')
-	assert.equal(st0.status.tray.items.find(i => i.id === 'plugin-update').action, 'check-plugin-update')
+	assert.equal(st0.status.tray.items.find(i => i.id === 'plugin-update'), undefined)
 
 	const checkResp = await client.sendAction('check-plugin-update')
 	assert.equal(checkResp.ok, true)
@@ -526,7 +526,7 @@ test('NarwalDaemon: exposes check-plugin-update and apply-plugin-update over IPC
 	const st1 = await client.getStatus({ locale: 'zh' })
 	const row1 = st1.status.tray.items.find(i => i.id === 'plugin-update')
 	assert.equal(row1.action, 'apply-plugin-update')
-	assert.match(row1.label, /0\.6\.11.*0\.6\.12/)
+	assert.match(row1.label, /0\.6\.12/)
 
 	const applyResp = await client.sendAction('apply-plugin-update')
 	assert.equal(applyResp.ok, true)
@@ -534,22 +534,23 @@ test('NarwalDaemon: exposes check-plugin-update and apply-plugin-update over IPC
 	assert.equal(applyResp.result.pluginUpdate.state, 'updated')
 
 	const st2 = await client.getStatus({ locale: 'zh' })
-	assert.match(st2.status.tray.items.find(i => i.id === 'plugin-update').label, /0\.6\.12/)
+	assert.equal(st2.status.tray.items.find(i => i.id === 'plugin-update'), undefined)
 })
 
 /* ---------------- Tray Model: All 13 Locales & All Update States ---------------- */
 
-test('tray-model: renders plugin-update row across all 13 locales and all states with zero DSH controls', () => {
+test('tray-model: hides plugin-update row unless actionable across all 13 locales with zero DSH controls', () => {
 	const forbidden = new Set(['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon'])
 	const stateCases = [
-		{ name: 'idle', pluginUpdate: { state: 'idle', currentVersion: '0.6.11' }, action: 'check-plugin-update', enabled: true },
-		{ name: 'up-to-date', pluginUpdate: { state: 'up-to-date', currentVersion: '0.6.11' }, action: 'check-plugin-update', enabled: true },
-		{ name: 'checking', pluginUpdate: { state: 'checking', currentVersion: '0.6.11' }, action: null, enabled: false },
-		{ name: 'available', pluginUpdate: { state: 'available', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz' }, action: 'apply-plugin-update', enabled: true },
-		{ name: 'updating', pluginUpdate: { state: 'updating', currentVersion: '0.6.11', latestVersion: '0.6.12' }, action: null, enabled: false },
-		{ name: 'updated', pluginUpdate: { state: 'updated', currentVersion: '0.6.12', latestVersion: '0.6.12' }, action: 'check-plugin-update', enabled: true },
-		{ name: 'error-check', pluginUpdate: { state: 'error', currentVersion: '0.6.11', errorCode: 'registry-unavailable' }, action: 'check-plugin-update', enabled: true },
-		{ name: 'error-apply', pluginUpdate: { state: 'error', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz', errorCode: 'swap-failed' }, action: 'apply-plugin-update', enabled: true },
+		{ name: 'idle', pluginUpdate: { state: 'idle', currentVersion: '0.6.11' }, visible: false },
+		{ name: 'up-to-date', pluginUpdate: { state: 'up-to-date', currentVersion: '0.6.11' }, visible: false },
+		{ name: 'checking', pluginUpdate: { state: 'checking', currentVersion: '0.6.11' }, visible: false },
+		{ name: 'available', pluginUpdate: { state: 'available', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz' }, visible: true, action: 'apply-plugin-update', enabled: true },
+		{ name: 'updating', pluginUpdate: { state: 'updating', currentVersion: '0.6.11', latestVersion: '0.6.12' }, visible: true, action: null, enabled: false },
+		{ name: 'updated', pluginUpdate: { state: 'updated', currentVersion: '0.6.12', latestVersion: '0.6.12' }, visible: false },
+		{ name: 'error-check', pluginUpdate: { state: 'error', currentVersion: '0.6.11', errorCode: 'registry-unavailable' }, visible: false },
+		{ name: 'error-check-with-stale-candidate', pluginUpdate: { state: 'error', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz', errorCode: 'registry-unavailable' }, visible: false },
+		{ name: 'error-apply', pluginUpdate: { state: 'error', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz', errorCode: 'swap-failed' }, visible: true, action: 'apply-plugin-update', enabled: true },
 	]
 
 	assert.equal(SUPPORTED_TRAY_LOCALES.length, 13)
@@ -564,19 +565,23 @@ test('tray-model: renders plugin-update row across all 13 locales and all states
 			}, { locale })
 			assert.equal(model.items.filter(i => i.kind === 'switch').length, 1)
 			const item = model.items.find(i => i.id === 'plugin-update')
-			assert.ok(item, `missing plugin-update item for ${locale}/${c.name}`)
-			assert.equal(item.kind, 'action')
-			assert.equal(item.action, c.action, `wrong action for ${locale}/${c.name}`)
-			assert.equal(item.enabled, c.enabled, `wrong enabled for ${locale}/${c.name}`)
-			assert.ok(typeof item.label === 'string' && item.label.length > 0, `empty label for ${locale}/${c.name}`)
+			if (!c.visible) {
+				assert.equal(item, undefined, `expected hidden plugin-update item for ${locale}/${c.name}`)
+			} else {
+				assert.ok(item, `missing plugin-update item for ${locale}/${c.name}`)
+				assert.equal(item.kind, 'action')
+				assert.equal(item.action, c.action, `wrong action for ${locale}/${c.name}`)
+				assert.equal(item.enabled, c.enabled, `wrong enabled for ${locale}/${c.name}`)
+				assert.ok(typeof item.label === 'string' && item.label.length > 0, `empty label for ${locale}/${c.name}`)
+				// Positioned between separator/devices and toggle-autostart switch
+				const updateIdx = model.items.findIndex(i => i.id === 'plugin-update')
+				const switchIdx = model.items.findIndex(i => i.id === 'toggle-autostart')
+				assert.ok(updateIdx > 0 && updateIdx < switchIdx, `plugin-update must appear before toggle-autostart in ${locale}`)
+			}
 			for (const entry of model.items) {
 				assert.equal(forbidden.has(entry.id), false)
 				assert.equal(forbidden.has(entry.action), false)
 			}
-			// Positioned between separator/devices and toggle-autostart switch
-			const updateIdx = model.items.findIndex(i => i.id === 'plugin-update')
-			const switchIdx = model.items.findIndex(i => i.id === 'toggle-autostart')
-			assert.ok(updateIdx > 0 && updateIdx < switchIdx, `plugin-update must appear before toggle-autostart in ${locale}`)
 		}
 	}
 })
