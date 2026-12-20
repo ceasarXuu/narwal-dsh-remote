@@ -85,15 +85,31 @@ function execFileAsync(runExecFile, cmd, args, options = {}) {
 	})
 }
 
+const DAEMON_CMD_PATTERN = /narwal-dsh-remote|daemon[\\/](?:daemon|cli)\.js/i
+
+export function sanitizeGuiLaunchEnv(env = process.env) {
+	const clean = { ...env }
+	for (const key of Object.keys(clean)) {
+		if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+			delete clean[key]
+		}
+	}
+	return clean
+}
+
 export async function probeDshProcess({
 	platform = process.platform,
 	statusFile,
 	expectedPid = null,
+	selfPid = process.pid,
 	isPidAlive = defaultIsPidAlive,
 	runExecFile = execFile,
 } = {}) {
+	// Never mistake the daemon itself (e.g. running under Electron with ELECTRON_RUN_AS_NODE=1) for DSH.
+	const isCandidate = pid => Number.isInteger(pid) && pid > 0 && pid !== selfPid
+
 	// 1. Fast path: previously tracked PID
-	if (typeof expectedPid === 'number' && expectedPid > 0 && isPidAlive(expectedPid)) {
+	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && isPidAlive(expectedPid)) {
 		return { running: true, pid: expectedPid, source: 'tracked-pid' }
 	}
 
@@ -101,8 +117,17 @@ export async function probeDshProcess({
 	if (statusFile) {
 		const status = readJsonSafe(statusFile)
 		const statusPid = Number(status?.pid)
-		if (Number.isInteger(statusPid) && statusPid > 0 && isPidAlive(statusPid)) {
+		if (isCandidate(statusPid) && isPidAlive(statusPid)) {
 			return { running: true, pid: statusPid, source: 'status-json' }
+		}
+	}
+
+	const isDaemonCommandLine = async (pid) => {
+		try {
+			const { stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args='])
+			return DAEMON_CMD_PATTERN.test(stdout)
+		} catch {
+			return false
 		}
 	}
 
@@ -110,8 +135,11 @@ export async function probeDshProcess({
 	if (platform === 'darwin') {
 		try {
 			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-x', MAC_DSH_APP_NAME])
-			const pid = stdout.split(/\s+/).map(v => Number(v)).find(n => Number.isInteger(n) && n > 0)
-			if (pid) return { running: true, pid, source: 'pgrep' }
+			const pids = stdout.split(/\s+/).map(v => Number(v)).filter(isCandidate)
+			for (const pid of pids) {
+				if (await isDaemonCommandLine(pid)) continue
+				return { running: true, pid, source: 'pgrep' }
+			}
 		} catch { /* not running or pgrep unavailable */ }
 	} else if (platform === 'win32') {
 		try {
@@ -120,18 +148,22 @@ export async function probeDshProcess({
 				'tasklist',
 				['/FI', 'IMAGENAME eq DeepSeek Harness.exe', '/FO', 'CSV', '/NH'],
 			)
-			const line = stdout.split(/\r?\n/).find(l => /DeepSeek Harness\.exe/i.test(l))
-			if (line) {
+			for (const line of stdout.split(/\r?\n/)) {
+				if (!/DeepSeek Harness\.exe/i.test(line)) continue
 				const match = line.match(/"[^"]+","(\d+)"/)
 				const pid = match ? Number(match[1]) : null
-				return { running: true, pid: Number.isInteger(pid) && pid > 0 ? pid : null, source: 'tasklist' }
+				if (pid !== null && !isCandidate(pid)) continue
+				return { running: true, pid: isCandidate(pid) ? pid : null, source: 'tasklist' }
 			}
 		} catch { /* not running or tasklist unavailable */ }
 	} else {
 		try {
 			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-f', 'deepseek-harness|DeepSeek Harness'])
-			const pid = stdout.split(/\s+/).map(v => Number(v)).find(n => Number.isInteger(n) && n > 0)
-			if (pid) return { running: true, pid, source: 'pgrep' }
+			const pids = stdout.split(/\s+/).map(v => Number(v)).filter(isCandidate)
+			for (const pid of pids) {
+				if (await isDaemonCommandLine(pid)) continue
+				return { running: true, pid, source: 'pgrep' }
+			}
 		} catch { /* not running */ }
 	}
 
@@ -231,14 +263,16 @@ export function buildLaunchCommand({ platform = process.platform, appPath, bundl
 	return { command: appPath || 'dsh', args: [] }
 }
 
-export function launchDsh({
+export async function launchDsh({
 	platform = process.platform,
 	appPath = null,
 	bundleId = MAC_DSH_BUNDLE_ID,
 	background = false,
+	env = process.env,
 	spawnImpl = spawn,
 	exists = existsSync,
 	onError = null,
+	spawnTimeoutMs = 5_000,
 } = {}) {
 	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, exists })
 	const { command, args } = buildLaunchCommand({
@@ -262,6 +296,7 @@ export function launchDsh({
 			detached: true,
 			stdio: 'ignore',
 			windowsHide: false,
+			env: sanitizeGuiLaunchEnv(env),
 		})
 	} catch (error) {
 		const message = String(error?.code || error?.message || error)
@@ -269,24 +304,47 @@ export function launchDsh({
 		return { ok: false, error: message, command, args, pid: null }
 	}
 
-	// Always attach an error listener so async ENOENT/EACCES never crashes the daemon.
-	let spawnError = null
-	child?.on?.('error', error => {
-		spawnError = error
-		onError?.(error)
-	})
-	child?.unref?.()
-
-	if (spawnError) {
-		return {
-			ok: false,
-			error: String(spawnError?.code || spawnError?.message || spawnError),
-			command,
-			args,
-			pid: null,
-		}
+	if (!child || typeof child.once !== 'function') {
+		child?.unref?.()
+		return { ok: true, command, args, pid: typeof child?.pid === 'number' ? child.pid : null }
 	}
-	return { ok: true, command, args, pid: typeof child?.pid === 'number' ? child.pid : null }
+
+	// Wait for 'spawn' vs 'error' before unref/returning so async ENOENT/EACCES
+	// returns { ok: false, error } cleanly instead of false success.
+	return new Promise(resolve => {
+		let settled = false
+		let timer = null
+		const finish = (result) => {
+			if (settled) return
+			settled = true
+			if (timer) clearTimeout(timer)
+			child.removeListener?.('spawn', onSpawn)
+			child.removeListener?.('error', onSpawnError)
+			resolve(result)
+		}
+		const onSpawn = () => {
+			child.unref?.()
+			finish({ ok: true, command, args, pid: typeof child.pid === 'number' ? child.pid : null })
+		}
+		const onSpawnError = (error) => {
+			onError?.(error)
+			finish({
+				ok: false,
+				error: String(error?.code || error?.message || error),
+				command,
+				args,
+				pid: null,
+			})
+		}
+		child.once('spawn', onSpawn)
+		child.once('error', onSpawnError)
+		// If a fake/stub process already has a numeric pid and never emits 'spawn', avoid hanging forever.
+		timer = setTimeout(() => {
+			if (typeof child.pid === 'number' && child.pid > 0) onSpawn()
+			else onSpawnError(Object.assign(new Error('spawn-timeout'), { code: 'ETIMEDOUT' }))
+		}, spawnTimeoutMs)
+		timer.unref?.()
+	})
 }
 
 export function openDsh(options = {}) {

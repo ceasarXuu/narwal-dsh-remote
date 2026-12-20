@@ -82,18 +82,21 @@ export class NarwalDaemon {
 	readEffectiveCleanMarker(expectedPid = null) {
 		const marker = readShutdownMarker(this.paths.shutdownMarkerFile)
 		if (!marker) return null
-		// If a plugin-dispose marker exists while DSH PID is still alive:
-		// - During teardown grace window (< PLUGIN_DISPOSE_GRACE_MS), preserve it on disk
-		//   in case DSH finishes exiting right after plugin dispose.
-		// - Once past the grace window with PID still alive, treat it as a hot-reload
-		//   and delete it so a subsequent real crash within the marker TTL is never masked.
-		if (marker.kind === 'plugin-dispose' && marker.pid && this.launcher.isPidAlive(marker.pid)) {
+		// Enforce a tight expiry window on `plugin-dispose` markers regardless of
+		// whether DSH PID is alive or dead: genuine Cmd+Q teardown completes within
+		// PLUGIN_DISPOSE_GRACE_MS, whereas an older marker must never mask a crash
+		// that happens between monitor polls (explicit user-quit keeps the full TTL).
+		if (marker.kind === 'plugin-dispose') {
 			const ageMs = this.clock() - Number(marker.atMs ?? 0)
 			if (ageMs >= PLUGIN_DISPOSE_GRACE_MS) {
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
-				this.logger.info(`cleared stale plugin-dispose marker for live DSH pid=${marker.pid} (hot-reload, age=${ageMs}ms)`)
+				this.logger.info(`cleared expired plugin-dispose marker (pid=${marker.pid ?? 'unknown'}, age=${ageMs}ms)`)
+				return null
 			}
-			return null
+			if (marker.pid && this.launcher.isPidAlive(marker.pid)) {
+				// Still within teardown grace window with PID alive: preserve marker on disk.
+				return null
+			}
 		}
 		if (expectedPid && marker.pid && marker.pid !== expectedPid) {
 			return null
@@ -187,7 +190,7 @@ export class NarwalDaemon {
 			this.logger.info(`boot decision: ${decision.action} (${decision.reason})`)
 			if (decision.action === 'launch-dsh') {
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
-				this.invokeLaunchDsh({ background: false, context: 'boot' })
+				await this.invokeLaunchDsh({ background: false, context: 'boot' })
 			}
 
 			this.tray = await this.trayFactory({
@@ -215,14 +218,12 @@ export class NarwalDaemon {
 		}
 	}
 
-	invokeLaunchDsh({ background = false, context = 'manual' } = {}) {
+	async invokeLaunchDsh({ background = false, context = 'manual' } = {}) {
 		const onError = (error) => {
 			this.logger.error(`${context} launch-dsh spawn error: ${error?.message ?? error}`)
-			this.lifecycle.onExit({ code: 1, now: this.clock() })
-			this.persistState()
 		}
 		try {
-			const launched = this.launcher.launchDsh({ background, onError })
+			const launched = await this.launcher.launchDsh({ background, onError })
 			if (launched && launched.ok === false) {
 				this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
 				this.lifecycle.onExit({ code: 1, now: this.clock() })
@@ -230,6 +231,7 @@ export class NarwalDaemon {
 			return launched
 		} catch (error) {
 			onError(error)
+			this.lifecycle.onExit({ code: 1, now: this.clock() })
 			return { ok: false, error: String(error?.code || error?.message || error) }
 		}
 	}
@@ -273,7 +275,7 @@ export class NarwalDaemon {
 				this.logger.info('executing scheduled DSH crash restart')
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
 				this.lifecycle.markRestartLaunched(now)
-				this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
+				await this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
 			}
 
 			this.persistState()
@@ -293,7 +295,7 @@ export class NarwalDaemon {
 		if (action === 'start-dsh') {
 			clearShutdownMarker(this.paths.shutdownMarkerFile)
 			this.lifecycle.requestManualLaunch(now)
-			const launched = this.invokeLaunchDsh({ background: false, context: 'ipc-start' })
+			const launched = await this.invokeLaunchDsh({ background: false, context: 'ipc-start' })
 			this.persistState()
 			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}
@@ -301,7 +303,7 @@ export class NarwalDaemon {
 		if (action === 'open-dsh') {
 			let opened
 			try {
-				opened = this.launcher.openDsh()
+				opened = await this.launcher.openDsh()
 			} catch (error) {
 				opened = { ok: false, error: String(error?.code || error?.message || error) }
 			}
@@ -350,7 +352,7 @@ export class NarwalDaemon {
 			}
 			clearShutdownMarker(this.paths.shutdownMarkerFile)
 			this.lifecycle.requestManualLaunch(this.clock())
-			const launched = this.invokeLaunchDsh({ background: false, context: 'ipc-restart' })
+			const launched = await this.invokeLaunchDsh({ background: false, context: 'ipc-restart' })
 			this.persistState()
 			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}

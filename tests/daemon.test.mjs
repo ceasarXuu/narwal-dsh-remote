@@ -26,7 +26,9 @@ import {
 	buildLaunchCommand,
 	detectDshInstallation,
 	launchDsh,
+	probeDshProcess,
 	probePluginHealth,
+	sanitizeGuiLaunchEnv,
 	stopDsh,
 } from '../daemon/dsh-launcher.js'
 import { createIpcClient } from '../daemon/ipc.js'
@@ -332,8 +334,9 @@ test('dsh-launcher: stopDsh without PID returns ok:false when quit command fails
 	assert.match(failedWin.error, /taskkill failed/)
 })
 
-test('dsh-launcher: missing executable and async spawn error return structured failure safely', () => {
-	const missingMac = launchDsh({
+test('dsh-launcher: missing executable, async spawn ENOENT, env sanitize, and self-PID exclusion', async t => {
+	const dir = makeTempDir(t, 'narwal-launcher-guards-')
+	const missingMac = await launchDsh({
 		platform: 'darwin',
 		appPath: '/Applications/DoesNotExist.app',
 		exists: () => false,
@@ -341,7 +344,7 @@ test('dsh-launcher: missing executable and async spawn error return structured f
 	assert.equal(missingMac.ok, false)
 	assert.equal(missingMac.error, 'executable-not-found')
 
-	const missingWin = launchDsh({
+	const missingWin = await launchDsh({
 		platform: 'win32',
 		appPath: 'C:\\Missing\\DeepSeek Harness.exe',
 		exists: () => false,
@@ -349,24 +352,67 @@ test('dsh-launcher: missing executable and async spawn error return structured f
 	assert.equal(missingWin.ok, false)
 	assert.equal(missingWin.error, 'executable-not-found')
 
-	// Simulated child emitting async ENOENT error must be caught by listener.
+	// GUI launch env must strip ELECTRON_RUN_AS_NODE so GUI DSH never runs as Node.
+	const sanitized = sanitizeGuiLaunchEnv({ PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1', FOO: 'bar' })
+	assert.equal(Object.hasOwn(sanitized, 'ELECTRON_RUN_AS_NODE'), false)
+	assert.equal(sanitized.FOO, 'bar')
+
+	let seenEnv = null
 	let captured = null
-	let errorHandler = null
-	const asyncErrRes = launchDsh({
+	const asyncErrRes = await launchDsh({
 		platform: 'linux',
 		appPath: '/usr/bin/fake-dsh',
+		env: { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1' },
 		exists: () => true,
 		onError: err => { captured = err },
-		spawnImpl: () => ({
-			pid: undefined,
-			on(ev, fn) { if (ev === 'error') errorHandler = fn },
-			unref() {},
+		spawnImpl: (_cmd, _args, opts) => {
+			seenEnv = opts.env
+			const listeners = new Map()
+			queueMicrotask(() => listeners.get('error')?.(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' })))
+			return {
+				pid: undefined,
+				once(ev, fn) { listeners.set(ev, fn) },
+				removeListener(ev) { listeners.delete(ev) },
+				unref() {},
+			}
+		},
+	})
+	assert.equal(Object.hasOwn(seenEnv, 'ELECTRON_RUN_AS_NODE'), false)
+	assert.equal(asyncErrRes.ok, false)
+	assert.equal(asyncErrRes.error, 'ENOENT')
+	assert.equal(captured?.code, 'ENOENT')
+
+	// Self-PID exclusion across status.json and pgrep (prevents Electron daemon matching itself).
+	const statusFile = join(dir, 'status.json')
+	writeFileSync(statusFile, JSON.stringify({ ok: true, pid: 5555 }))
+	const ignoredSelf = await probeDshProcess({
+		platform: 'darwin',
+		statusFile,
+		expectedPid: 5555,
+		selfPid: 5555,
+		isPidAlive: () => true,
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'pgrep') return { stdout: '5555\n6666\n' }
+			if (cmd === 'ps' && args.includes('6666')) return { stdout: '/usr/bin/node /x/narwal-dsh-remote/daemon/daemon.js\n' }
+			return { stdout: '' }
 		}),
 	})
-	assert.equal(asyncErrRes.ok, true)
-	assert.equal(typeof errorHandler, 'function')
-	errorHandler(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))
-	assert.equal(captured?.code, 'ENOENT')
+	assert.equal(ignoredSelf.running, false)
+
+	const foundRealDsh = await probeDshProcess({
+		platform: 'darwin',
+		statusFile,
+		expectedPid: 5555,
+		selfPid: 5555,
+		isPidAlive: () => true,
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'pgrep') return { stdout: '5555\n7777\n' }
+			if (cmd === 'ps' && args.includes('7777')) return { stdout: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness\n' }
+			return { stdout: '' }
+		}),
+	})
+	assert.equal(foundRealDsh.running, true)
+	assert.equal(foundRealDsh.pid, 7777)
 })
 
 test('tray: macOS missing swiftc logs actionable warning and degrades headless', async t => {
@@ -413,6 +459,29 @@ test('paths: singleton lock blocks live duplicate daemon and reclaims stale lock
 	const raceReclaimed = acquireSingletonLock(lockFile, { pid: 2001, now: Date.now() + 10_000, corruptGraceMs: 5_000 })
 	assert.equal(raceReclaimed.ok, true)
 	releaseSingletonLock(lockFile, { pid: 2001 })
+
+	// Contending reaper must NOT evict daemon.lock while another active .reap lock exists.
+	writeFileSync(lockFile, JSON.stringify({ pid: 999999 }), 'utf8')
+	writeFileSync(`${lockFile}.reap`, '888888\n', 'utf8')
+	const yielded = acquireSingletonLock(lockFile, {
+		pid: 3001,
+		isPidAlive: () => false,
+		corruptGraceMs: 5_000,
+	})
+	assert.equal(yielded.ok, false)
+	assert.equal(yielded.pending, true)
+	assert.equal(existsSync(lockFile), true, 'contender must not unlink lock without holding .reap')
+
+	// Once .reap itself is stale, a contender safely reclaims both .reap and dead daemon.lock.
+	const recovered = acquireSingletonLock(lockFile, {
+		pid: 3001,
+		now: Date.now() + 10_000,
+		isPidAlive: () => false,
+		corruptGraceMs: 5_000,
+	})
+	assert.equal(recovered.ok, true)
+	assert.equal(existsSync(`${lockFile}.reap`), false)
+	releaseSingletonLock(lockFile, { pid: 3001 })
 })
 
 /* ---------------- DSH Launcher & Health Probe ---------------- */
@@ -657,6 +726,40 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 	assert.equal(readShutdownMarker(paths.shutdownMarkerFile)?.kind, 'daemon-stop')
 })
 
+test('NarwalDaemon: expired plugin-dispose marker does not mask crash occurring between polls', async t => {
+	const dir = makeTempDir(t, 'narwal-expired-dispose-')
+	const paths = makePaths(dir)
+	let clockMs = 1_000_000
+	let dshRunning = true
+	const dshPid = 888
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'darwin',
+		pollIntervalMs: 60_000,
+		enableTray: false,
+		clock: () => clockMs,
+		lifecycleOptions: { baseDelayMs: 2000, maxRestartsInWindow: 3 },
+		launcher: {
+			probeProcess: async () => ({ running: dshRunning, pid: dshRunning ? dshPid : null, source: 'mock' }),
+			probeHealth: async () => ({ healthy: dshRunning, version: '0.6.11', deviceCount: 0, devices: [] }),
+			launchDsh: async () => ({ ok: true, pid: 889 }),
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: pid => dshRunning && pid === dshPid,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+	await daemon.start()
+
+	// Plugin disposed at t=0, then DSH crashes at t=11s with NO intermediate poll.
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
+	clockMs += 11_000
+	dshRunning = false
+	const decision = await daemon.tick()
+	assert.equal(decision.action, 'schedule-restart', 'expired plugin-dispose marker must not suppress crash recovery')
+	assert.equal(existsSync(paths.shutdownMarkerFile), false)
+})
+
 test('NarwalDaemon: stop-dsh and restart-dsh stay honest when stop times out', async t => {
 	const dir = makeTempDir(t, 'narwal-stop-timeout-')
 	const paths = makePaths(dir)
@@ -740,5 +843,24 @@ test('CLI smoke: help, dry-run install, and tray --print work cleanly', t => {
 	const launchJson = JSON.parse(launchOut)
 	assert.equal(launchJson.ok, false)
 	assert.equal(launchJson.error, 'executable-not-found')
+
+	// On macOS, missing `open` binary in PATH causes async ENOENT -> must exit 1 with ok:false.
+	if (process.platform === 'darwin' && existsSync('/Applications/DeepSeek Harness.app')) {
+		let enoentOut = ''
+		let enoentStatus = 0
+		try {
+			execFileSync(process.execPath, [CLI_PATH, 'launch-dsh', '--json'], {
+				env: { ...env, PATH: dir },
+				encoding: 'utf8',
+			})
+		} catch (error) {
+			enoentStatus = error?.status ?? 1
+			enoentOut = String(error?.stdout ?? '')
+		}
+		assert.equal(enoentStatus, 1)
+		const enoentJson = JSON.parse(enoentOut)
+		assert.equal(enoentJson.ok, false)
+		assert.equal(enoentJson.error, 'ENOENT')
+	}
 	writeFileSync(join(dir, 'ok'), '1') // verify temp dir writable
 })

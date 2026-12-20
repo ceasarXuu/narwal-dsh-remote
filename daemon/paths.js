@@ -113,6 +113,33 @@ function defaultPidAlive(pid) {
  * Acquire an atomic singleton lock file for the daemon process.
  * Recovers automatically from stale locks left by a dead process.
  */
+function tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs }) {
+	for (let i = 0; i < 2; i += 1) {
+		try {
+			const fd = openSync(reapFile, 'wx', 0o600)
+			try {
+				writeFileSync(fd, `${pid}\n`, 'utf8')
+			} finally {
+				closeSync(fd)
+			}
+			return true
+		} catch (error) {
+			if (error?.code !== 'EEXIST') return false
+			try {
+				const st = statSync(reapFile)
+				if (now - st.mtimeMs >= corruptGraceMs) {
+					removeFileSafe(reapFile)
+					continue
+				}
+			} catch {
+				continue
+			}
+			return false
+		}
+	}
+	return false
+}
+
 export function acquireSingletonLock(lockFile, {
 	pid = process.pid,
 	now = Date.now(),
@@ -120,7 +147,8 @@ export function acquireSingletonLock(lockFile, {
 	corruptGraceMs = 5_000,
 } = {}) {
 	ensureDir(dirname(lockFile))
-	for (let attempt = 0; attempt < 2; attempt += 1) {
+	const reapFile = `${lockFile}.reap`
+	for (let attempt = 0; attempt < 5; attempt += 1) {
 		try {
 			const fd = openSync(lockFile, 'wx', 0o600)
 			try {
@@ -137,30 +165,38 @@ export function acquireSingletonLock(lockFile, {
 			if (error?.code !== 'EEXIST') {
 				return { ok: false, error: `lock-failed:${error?.code ?? error?.message ?? 'unknown'}` }
 			}
-			const existing = readJsonSafe(lockFile)
-			const existingPid = Number(existing?.pid)
-			if (Number.isInteger(existingPid) && existingPid > 0) {
-				if (isPidAlive(existingPid)) {
-					return { ok: false, error: 'daemon-already-running', existingPid }
-				}
-				// Existing lock belongs to a dead process: reclaim once.
-				removeFileSafe(lockFile)
+			// Coordinate stale-lock eviction through a short-lived `.reap` lock so two
+			// contenders can never unlink a third winner's freshly acquired lock.
+			const gotReap = tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs })
+			if (!gotReap) {
+				sleepSyncMs(15)
 				continue
 			}
-			// Empty or unreadable lock file: do not reclaim if freshly created (race window).
 			try {
-				const st = statSync(lockFile)
-				if (now - st.mtimeMs < corruptGraceMs) {
-					return { ok: false, error: 'daemon-already-running', pending: true }
+				const existing = readJsonSafe(lockFile)
+				const existingPid = Number(existing?.pid)
+				if (Number.isInteger(existingPid) && existingPid > 0) {
+					if (isPidAlive(existingPid)) {
+						return { ok: false, error: 'daemon-already-running', existingPid }
+					}
+					removeFileSafe(lockFile)
+					continue
 				}
-			} catch {
-				// File vanished between open and stat; retry once.
-				continue
+				try {
+					const st = statSync(lockFile)
+					if (now - st.mtimeMs < corruptGraceMs) {
+						return { ok: false, error: 'daemon-already-running', pending: true }
+					}
+				} catch {
+					continue
+				}
+				removeFileSafe(lockFile)
+			} finally {
+				removeFileSafe(reapFile)
 			}
-			removeFileSafe(lockFile)
 		}
 	}
-	return { ok: false, error: 'daemon-already-running' }
+	return { ok: false, error: 'daemon-already-running', pending: true }
 }
 
 export function releaseSingletonLock(lockFile, { pid = process.pid } = {}) {

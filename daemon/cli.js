@@ -219,7 +219,7 @@ async function cmdLaunchDsh(flags, paths) {
 	const ipcResp = await client.sendAction('start-dsh')
 	const launchResult = ipcResp.ok || ipcResp.error !== 'daemon-not-running'
 		? ipcResp
-		: launchDsh()
+		: await launchDsh()
 	if (launchResult?.ok === false) {
 		if (flags.get('json')) printJson({ ok: false, error: launchResult.error ?? 'launch-failed', launched: launchResult })
 		else process.stderr.write(`Failed to launch DeepSeek Harness: ${launchResult.error ?? 'launch-failed'}\n`)
@@ -253,8 +253,9 @@ async function cmdSimpleIpcOrFallback(action, paths) {
 		return 0
 	}
 	if (action === 'open-dsh') {
-		printJson(openDsh())
-		return 0
+		const res = await openDsh()
+		printJson(res)
+		return res?.ok === false ? 1 : 0
 	}
 	process.stderr.write(`Narwal daemon is not running; cannot execute ${action}.\n`)
 	return 1
