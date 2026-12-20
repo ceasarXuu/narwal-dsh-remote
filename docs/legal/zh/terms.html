@@ -41,7 +41,7 @@
 <main>
   <nav class="top"><a href="../index.html">Narwal</a><a href="privacy.html">隐私政策</a><a href="terms.html">服务条款</a><a href="../en/terms.html" lang="en">English</a><label class="region-picker"><span>地区</span><select id="region-select" aria-label="选择地区"><option value="china" selected>中国大陆</option><option value="global">全球</option></select></label></nav>
   <h1>服务条款</h1>
-  <p class="updated">版本 3.1 · 更新日期与生效日期：2026 年 12 月 13 日</p>
+  <p class="updated">版本 3.2 · 更新日期与生效日期：2026 年 12 月 21 日</p>
   <p class="operator">运营者：张旭（个人开发者） · 联系邮箱：<a href="mailto:xuyutechnologies@outlook.com">xuyutechnologies@outlook.com</a><span data-region-only="china"> · 备案号：<a href="https://beian.miit.gov.cn/">浙ICP备2026014812号-5A</a></span></p>
   <nav class="toc" aria-label="目录"><ol>
     <li><a href="#service">一、服务内容与产品范围</a></li>
@@ -77,7 +77,8 @@
       <li><strong>5. Web Dev（LocalWeb 本地网页预览）：</strong>将运行于你本人桌面本地回环地址（<code>localhost</code>）的开发服务器网页通过安全隧道预览至 Narwal 移动端。<br><em>范围与说明：</em>全档位均支持同 Wi-Fi / Tailscale 免费无限直连预览；离网经中继预览需订阅 Plus 或 Pro，且<strong>经中继传输的页面与静态资源计入月度业务额度与隧道防滥用总上限</strong>。本功能仅限你本人私有开发调试预览，<strong>并非公网网站托管、固定域名发布、CDN 加速或面向第三方访客开放的公网反向代理服务</strong>。</li>
       <li><strong>6. GitHub 联动：</strong>通过你本机桌面已安装并自行登录授权的 Git 与 GitHub CLI（<code>gh</code>），读取本地仓库分支徽章，并查看或协作处理 GitHub Projects 看板与关联 Issue。<br><em>范围与说明：</em>全档位开放（直连免费，离网经中继需订阅 Plus 或 Pro）。Narwal 服务器<strong>不代存</strong>你的 GitHub 账号凭据或访问令牌，功能可用性取决于你本机的 <code>git</code> / <code>gh</code> 登录授权状态以及 GitHub 自身服务与接口限流政策。</li>
       <li><strong>7. 远程文件传输（消耗流量）：</strong>在已配对的移动设备与桌面设备之间上传、发送或下载文件、附件与原图。<br><em>范围与说明：</em>在同 Wi-Fi / Tailscale 直连下全档位免费不限；离网经中继传输需订阅 Plus 或 Pro，且<strong>文件、附件与原图均计入月度业务流量额度（Plus 500 MB/月、Pro 2 GB/月）及隧道防滥用总上限</strong>。当月业务额度耗尽后，中继文件传输将暂停直至下月 UTC 重置或升级更高档位（同 Wi-Fi / Tailscale 直连传输始终不受影响）。</li>
-      <li><strong>8. Tailscale（自建私网直连支持）：</strong>支持通过你自行部署与登录的 Tailscale 私有组网（Tailscale IP 或 MagicDNS）与配对桌面建立直连；该链路按直连处理，全档位（含 Free）免费可用且不消耗 Narwal 中继额度。<br><em>范围与说明：</em>Tailscale 为独立第三方网络服务，<strong>不包含在 Narwal 订阅费用或服务承诺中</strong>，需用户自行注册、安装、配置并维护；Narwal 不对 Tailscale 的连通性、政策调整或服务中断承担责任。</li>
+      <li><strong>8. 语音朗读（Read Aloud，消耗流量）：</strong>在移动端调用你本人桌面端 DSH 已启用的语音朗读能力播放助手回复音频。<br><em>范围与说明：</em>在同 Wi-Fi / Tailscale 直连下全档位免费不限；离网经中继播放需订阅 Plus 或 Pro，且<strong>经中继传输的语音朗读音频计入月度业务流量额度（Plus 500 MB/月、Pro 2 GB/月）及隧道防滥用总上限</strong>。当月业务额度耗尽后，经中继的语音朗读传输将暂停直至下月 UTC 重置或升级更高档位（同 Wi-Fi / Tailscale 直连播放不受影响）。语音合成由你桌面端已登录的 DSH / DeepSeek 账号提供，本服务<strong>不包含任何第三方语音合成配额或费用</strong>。</li>
+      <li><strong>9. Tailscale（自建私网直连支持）：</strong>支持通过你自行部署与登录的 Tailscale 私有组网（Tailscale IP 或 MagicDNS）与配对桌面建立直连；该链路按直连处理，全档位（含 Free）免费可用且不消耗 Narwal 中继额度。<br><em>范围与说明：</em>Tailscale 为独立第三方网络服务，<strong>不包含在 Narwal 订阅费用或服务承诺中</strong>，需用户自行注册、安装、配置并维护；Narwal 不对 Tailscale 的连通性、政策调整或服务中断承担责任。</li>
     </ul>
     <p>此外，Narwal 还提供保存于设备本地安全存储中的 6 位数字 PIN <strong>本地应用锁（App Lock）</strong>等辅助功能。<strong>Narwal 与 DeepSeek 无任何隶属、合作、认可或赞助关系。</strong>DeepSeek Harness、DeepSeek、Apple、Tailscale、GitHub、Google<span data-region-only="china">、友盟+</span> 等名称与商标均归各自权利人所有，仅用于说明兼容性或集成关系。</p>
   </section>
@@ -105,8 +106,8 @@
       <table>
         <thead><tr><th>方案</th><th>可配对桌面设备</th><th>核心权益与中继额度</th></tr></thead>
         <tbody>
-          <tr><td>Free（免费版）</td><td>1 台电脑</td><td>全功能开放（含远程对话、端到端加密、自定义 Bot、远程终端、Web Dev、GitHub 联动、本地文件传输与 Tailscale 直连），支持同 Wi-Fi / Tailscale 免费无限直连；不含离网中继</td></tr>
-          <tr><td>Narwal Plus（月度自动续期）</td><td>1 台电脑</td><td>包含 Free 全部功能及离网端到端加密中继；每月 <strong>500 MB</strong> 中继业务额度（覆盖远程文件传输、原图、远程终端 I/O 与经中继的 Web Dev 预览；远程对话文字与 640px 缩略图不计入业务额度），并设每月 <strong>3 GB</strong> 中继总密文隧道防滥用上限（触及该上限将暂停包括文字对话在内的全部中继流量）</td></tr>
+          <tr><td>Free（免费版）</td><td>1 台电脑</td><td>全功能开放（含远程对话、端到端加密、自定义 Bot、远程终端、Web Dev、GitHub 联动、语音朗读、本地文件传输与 Tailscale 直连），支持同 Wi-Fi / Tailscale 免费无限直连；不含离网中继</td></tr>
+          <tr><td>Narwal Plus（月度自动续期）</td><td>1 台电脑</td><td>包含 Free 全部功能及离网端到端加密中继；每月 <strong>500 MB</strong> 中继业务额度（覆盖远程文件传输、原图、语音朗读音频、远程终端 I/O 与经中继的 Web Dev 预览；远程对话文字与 640px 缩略图不计入业务额度），并设每月 <strong>3 GB</strong> 中继总密文隧道防滥用上限（触及该上限将暂停包括文字对话在内的全部中继流量）</td></tr>
           <tr><td>Narwal Pro（月度自动续期）</td><td>最多 10 台电脑</td><td>包含 Plus 全部功能；每月 <strong>2 GB</strong> 中继业务额度（口径同上），并设每月 <strong>8 GB</strong> 中继总密文隧道防滥用上限（触及该上限将暂停包括文字对话在内的全部中继流量）</td></tr>
         </tbody>
       </table>
@@ -137,7 +138,7 @@
 
     <h3>4.5 中继流量额度、隧道防滥用上限、重置周期与升档规则</h3>
     <ul>
-      <li><strong>业务额度（Plus 500 MB/月、Pro 2 GB/月）与界面标注说明：</strong>订阅页中标注的<strong>“远程对话（不限流量）”</strong>是指经中继传输的文字对话与 640px 缩略图<strong>不计入月度业务额度</strong>，但仍适用下方所述全隧道防滥用总上限；订阅页中标注的<strong>“远程文件传输（消耗流量）”</strong>，以及经中继传输的远程终端 I/O 与 Web Dev 预览，均<strong>计入月度业务额度</strong>与全隧道防滥用总上限。业务额度用尽后，中继文件/原图/终端/Web Dev 远程传输将暂停，而文字对话与同 Wi-Fi / Tailscale 直连不受影响。</li>
+      <li><strong>业务额度（Plus 500 MB/月、Pro 2 GB/月）与界面标注说明：</strong>订阅页中标注的<strong>“远程对话（不限流量）”</strong>是指经中继传输的文字对话与 640px 缩略图<strong>不计入月度业务额度</strong>，但仍适用下方所述全隧道防滥用总上限；订阅页中标注的<strong>“远程文件传输（消耗流量）”</strong>，以及经中继传输的语音朗读音频、远程终端 I/O 与 Web Dev 预览，均<strong>计入月度业务额度</strong>与全隧道防滥用总上限。业务额度用尽后，中继文件/原图/语音朗读/终端/Web Dev 远程传输将暂停，而文字对话与同 Wi-Fi / Tailscale 直连不受影响。</li>
       <li><strong>中继总密文隧道防滥用上限（Plus 3 GB/月、Pro 8 GB/月）：</strong>为保护公共中继基础设施防止自动化脚本或异常流量滥用，系统同时统计全通道加密密文总字节数。<strong>一旦触及该隧道总上限，该账号在当期内的全部中继连接（含文字对话）将被暂停</strong>直至下一周期重置或升级至更高档位；同 Wi-Fi / Tailscale 直连仍可正常无限使用。</li>
       <li><strong>重置周期与试用窗口：</strong>付费正式订阅的月度额度按 <strong>UTC 自然月</strong>自动重置；Plus 7 天免费试用期间使用独立的试用额度窗口，转为正式付费后进入正式月度窗口。</li>
       <li><strong>同窗口升级保留已用额度：</strong>在同一计费窗口内从 Plus 升级至 Pro 时，系统<strong>保留当期已消耗的字节用量</strong>并立即将剩余可用上限扩展至 Pro 额度（例如当期已用 400 MB 升至 Pro 后，剩余可用业务额度为 1.6 GB）。</li>
