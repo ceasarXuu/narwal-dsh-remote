@@ -308,17 +308,18 @@ export function chargeTerminalRelay(bridge, device, direction, bytes) {
 }
 
 /** 严格先预约结算后放行计费（供终端 RPC、实时 PTY Relay 输出与头像传输共享统一配额池）。 */
-export async function chargeTerminalRelayStrict(bridge, device, direction, bytes, { kind = 'remoteTerminal', isCancelled = null, requireCommercial = false } = {}) {
+export async function chargeTerminalRelayStrict(bridge, device, direction, bytes, { kind = 'remoteTerminal', isCancelled = null, forwardCancel = false, requireCommercial = false } = {}) {
 	const billing = await ensureBillingSynced(bridge, device)
 	if (isCancelled?.() || !isRelayTransport(device)) return null
-	if (requireCommercial && bridge?.billing && bridge.billing.isLegacy?.(device.tokenId) === true) {
-		throw billingUnavailable('route-unattached')
+	if (requireCommercial && (!billing || bridge?.billing?.isLegacy?.(device.tokenId) === true)) {
+		throw billingUnavailable(bridge?.billing?.isLegacy?.(device.tokenId) === true ? 'route-unattached' : 'billing-unconfigured')
 	}
 	if (!billing || !Number.isSafeInteger(bytes) || bytes <= 0) return null
 	const pairId = device.tokenId
 	billing.assertBusiness(pairId)
 	billing.assertQuota(pairId, bytes)
 	await reclaimOutputLeaseIfTight(bridge, billing, pairId, outstandingBytesForPair(bridge, pairId) + bytes)
+	if (isCancelled?.()) return null
 	const usage = billing.usage?.(pairId)
 	const outstanding = outstandingBytesForPair(bridge, pairId)
 	if (usage && usage.limitBytes !== null && usage.effectiveUsedBytes + outstanding + bytes > usage.limitBytes) {
@@ -326,12 +327,14 @@ export async function chargeTerminalRelayStrict(bridge, device, direction, bytes
 	}
 	const pool = strictPool(bridge, pairId)
 	pool.bytes += bytes
+	const cancelOpt = forwardCancel && typeof isCancelled === 'function' ? { isCancelled } : {}
 	const task = Promise.resolve().then(async () => {
 		if (isCancelled?.()) return null
-		try { return await billing.charge({ pairId, direction, bytes, kind }) } catch (err) {
+		try { return await billing.charge({ pairId, direction, bytes, kind, ...cancelOpt }) } catch (err) {
+			if (isCancelled?.()) return null
 			if (!shouldReclaimAndRetryCharge(err, billing, pairId, bytes)) throw err
 			if (!await reclaimOutputLeaseForAccount(bridge, billing, pairId)) throw err
-			return isCancelled?.() ? null : billing.charge({ pairId, direction, bytes, kind })
+			return isCancelled?.() ? null : billing.charge({ pairId, direction, bytes, kind, ...cancelOpt })
 		}
 	})
 	pool.tasks.add(task)
@@ -382,6 +385,16 @@ export async function flushTerminalRelayMeters(bridge, pairId = null) {
 /** Maid 头像在 Relay 通道下的商业流量计量（与终端共享在途配额池，直连完全免费）。 */
 export async function chargeMaidAvatarRelay(bridge, device, direction, bytes, opts = {}) {
 	return chargeTerminalRelayStrict(bridge, device, direction, bytes, { ...opts, kind: 'maidAvatar' })
+}
+
+/** 语音朗读音频在 Relay 通道下的商业流量计量（强制商业计费，与文件/终端/原图共享月度业务配额池，直连完全免费）。 */
+export async function chargeReadAloudRelay(bridge, device, bytes, opts = {}) {
+	return chargeTerminalRelayStrict(bridge, device, 'down', bytes, {
+		...opts,
+		kind: 'readAloud',
+		forwardCancel: true,
+		requireCommercial: true,
+	})
 }
 
 /**

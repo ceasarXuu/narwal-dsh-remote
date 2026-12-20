@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { isMethodNotFoundError } from './dsh-compat.js'
+import { isBillingCode } from './relay-billing.js'
 
 export const READ_ALOUD_METHODS = new Set([
 	'getReadAloudStatus',
@@ -253,7 +254,7 @@ export function normalizeReadingPlan(raw) {
 /** 保留 DSH 标准错误码；缺失可选插件的方法错误映射为 `narwal/read-aloud-unavailable`。 */
 export function mapReadAloudError(error) {
 	const code = typeof error?.code === 'string' ? error.code : ''
-	if (code.startsWith('narwal/read-aloud-') || KNOWN_DSH_READ_ALOUD_CODES.has(code)) {
+	if (code.startsWith('narwal/read-aloud-') || KNOWN_DSH_READ_ALOUD_CODES.has(code) || isBillingCode(code)) {
 		return {
 			code,
 			message: typeof error?.message === 'string' && error.message ? error.message : code,
