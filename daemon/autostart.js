@@ -98,6 +98,8 @@ ${keepAliveXml}
 \t<integer>${Math.max(1, Math.floor(Number(throttleInterval) || 10))}</integer>
 \t<key>ProcessType</key>
 \t<string>Background</string>
+\t<key>LowPriorityIO</key>
+\t<true/>
 \t<key>StandardOutPath</key>
 \t<string>${escapeXml(stdoutLog)}</string>
 \t<key>StandardErrorPath</key>

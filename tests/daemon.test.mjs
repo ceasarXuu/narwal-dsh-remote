@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { statSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readdirSync, statSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -21,11 +21,20 @@ import {
 	uninstallWindowsAutostart,
 	WIN_TASK_NAME,
 } from '../daemon/autostart.js'
-import { NarwalDaemon } from '../daemon/daemon.js'
+import {
+	AUTOSTART_REFRESH_INTERVAL_MS,
+	computeAdaptivePollIntervalMs,
+	NarwalDaemon,
+	POLL_INTERVAL_ACTIVE_MS,
+	POLL_INTERVAL_IDLE_MS,
+	POLL_INTERVAL_RUNNING_MS,
+} from '../daemon/daemon.js'
 import {
 	buildLaunchCommand,
+	clearPidVerifyCache,
 	detectDshInstallation,
 	launchDsh,
+	PID_VERIFY_CACHE_TTL_MS,
 	probeDshProcess,
 	probePluginHealth,
 	sanitizeGuiLaunchEnv,
@@ -199,6 +208,8 @@ test('autostart macOS: plist escapes XML, passes plutil -lint, and wraps launchc
 
 	assert.match(plistXml, /<key>RunAtLoad<\/key>\s*<true\/>/)
 	assert.match(plistXml, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/)
+	assert.match(plistXml, /<key>ProcessType<\/key>\s*<string>Background<\/string>/)
+	assert.match(plistXml, /<key>LowPriorityIO<\/key>\s*<true\/>/)
 	assert.match(plistXml, /my &amp; app/)
 	assert.match(plistXml, /Narwal &amp; Friends/)
 
@@ -843,6 +854,173 @@ test('NarwalDaemon: toggle-autostart IPC uses load:false/unload:false on macOS, 
 	const disabledStatus = await client.getStatus()
 	assert.equal(disabledStatus.status.autostartEnabled, false)
 	assert.equal(disabledStatus.status.tray.items.find(i => i.id === 'toggle-autostart').checked, false)
+})
+
+test('resource-hygiene: daemon modules import zero heavy dependencies', () => {
+	const daemonDir = join(REPO_ROOT, 'daemon')
+	const forbidden = ['ws', 'zod', 'chrome-devtools-mcp', '@modelcontextprotocol', '@deepseek-ai', 'narwal_noise']
+	const files = readdirSync(daemonDir).filter(name => name.endsWith('.js'))
+	assert.ok(files.length > 0)
+	for (const file of files) {
+		const source = readFileSync(join(daemonDir, file), 'utf8')
+		for (const dep of forbidden) {
+			assert.equal(
+				source.includes(`'${dep}`) || source.includes(`"${dep}`),
+				false,
+				`daemon/${file} must not import heavy dependency ${dep}`,
+			)
+		}
+	}
+})
+
+test('resource-hygiene: PID-verification cache eliminates repeated ps/powershell spawns and invalidates on exit', async () => {
+	clearPidVerifyCache()
+	let alive = true
+	const macCalls = []
+	const macExec = mockExecFile(macCalls, () => ({ stdout: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness\n' }))
+	const t0 = 1_000_000
+
+	const p1 = await probeDshProcess({
+		platform: 'darwin',
+		expectedPid: 9100,
+		selfPid: 1,
+		isPidAlive: () => alive,
+		runExecFile: macExec,
+		now: t0,
+	})
+	const p2 = await probeDshProcess({
+		platform: 'darwin',
+		expectedPid: 9100,
+		selfPid: 1,
+		isPidAlive: () => alive,
+		runExecFile: macExec,
+		now: t0 + 15_000,
+	})
+	assert.equal(p1.running, true)
+	assert.equal(p2.running, true)
+	assert.equal(macCalls.filter(c => c.cmd === 'ps').length, 1, 'steady tick must reuse PID verification cache')
+
+	// TTL expiry re-verifies once.
+	await probeDshProcess({
+		platform: 'darwin',
+		expectedPid: 9100,
+		selfPid: 1,
+		isPidAlive: () => alive,
+		runExecFile: macExec,
+		now: t0 + PID_VERIFY_CACHE_TTL_MS + 1,
+	})
+	assert.equal(macCalls.filter(c => c.cmd === 'ps').length, 2, 'expired cache entry must re-verify')
+
+	// PID dying invalidates cache entry immediately.
+	alive = false
+	const dead = await probeDshProcess({
+		platform: 'darwin',
+		expectedPid: 9100,
+		selfPid: 1,
+		isPidAlive: () => alive,
+		runExecFile: macExec,
+		now: t0 + PID_VERIFY_CACHE_TTL_MS + 5_000,
+	})
+	assert.equal(dead.running, false)
+	alive = true
+	await probeDshProcess({
+		platform: 'darwin',
+		expectedPid: 9100,
+		selfPid: 1,
+		isPidAlive: () => alive,
+		runExecFile: macExec,
+		now: t0 + PID_VERIFY_CACHE_TTL_MS + 6_000,
+	})
+	assert.equal(macCalls.filter(c => c.cmd === 'ps').length, 3, 'reused PID after death must re-verify')
+
+	// Windows powershell.exe check is also cached across steady ticks.
+	const winCalls = []
+	const winExec = mockExecFile(winCalls, () => ({ stdout: '"C:\\DSH\\DeepSeek Harness.exe"\r\n' }))
+	await probeDshProcess({
+		platform: 'win32',
+		expectedPid: 9200,
+		selfPid: 1,
+		isPidAlive: () => true,
+		runExecFile: winExec,
+		now: t0,
+	})
+	await probeDshProcess({
+		platform: 'win32',
+		expectedPid: 9200,
+		selfPid: 1,
+		isPidAlive: () => true,
+		runExecFile: winExec,
+		now: t0 + 30_000,
+	})
+	assert.equal(winCalls.filter(c => c.cmd === 'powershell.exe').length, 1, 'Windows steady tick must reuse PID verification cache')
+	clearPidVerifyCache()
+})
+
+test('resource-hygiene: adaptive poll intervals and throttled autostart status refresh', async t => {
+	assert.equal(computeAdaptivePollIntervalMs({ state: DAEMON_STATES.STARTING_DSH }), POLL_INTERVAL_ACTIVE_MS)
+	assert.equal(computeAdaptivePollIntervalMs({ state: DAEMON_STATES.CRASHED_BACKOFF }), POLL_INTERVAL_ACTIVE_MS)
+	assert.equal(computeAdaptivePollIntervalMs({ state: DAEMON_STATES.RUNNING, dshRunning: true, pluginHealthy: true }), POLL_INTERVAL_RUNNING_MS)
+	assert.equal(computeAdaptivePollIntervalMs({ state: DAEMON_STATES.DSH_STOPPED_CLEAN, dshRunning: false }), POLL_INTERVAL_IDLE_MS)
+	assert.equal(computeAdaptivePollIntervalMs({ state: DAEMON_STATES.CIRCUIT_OPEN, dshRunning: false }), POLL_INTERVAL_IDLE_MS)
+	assert.equal(POLL_INTERVAL_ACTIVE_MS, 3_000)
+	assert.equal(POLL_INTERVAL_RUNNING_MS, 15_000)
+	assert.equal(POLL_INTERVAL_IDLE_MS, 30_000)
+
+	const dir = makeTempDir(t, 'narwal-adaptive-poll-')
+	const paths = makePaths(dir)
+	let clockMs = 1_000_000
+	let autostartChecks = 0
+	let dshRunning = true
+	let pluginHealthy = true
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'win32',
+		enableTray: false,
+		launchOnBoot: false,
+		clock: () => clockMs,
+		autostart: {
+			getStatus: async () => { autostartChecks += 1; return { platform: 'win32', installed: false } },
+			install: async () => ({ ok: true, platform: 'win32' }),
+			uninstall: async () => ({ ok: true, platform: 'win32' }),
+		},
+		launcher: {
+			probeProcess: async () => ({ running: dshRunning, pid: dshRunning ? 3333 : null, source: 'mock' }),
+			probeHealth: async () => ({ healthy: pluginHealthy, version: '0.6.11', deviceCount: 0, devices: [] }),
+			launchDsh: async () => ({ ok: true, pid: 3333 }),
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: () => dshRunning,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+
+	await daemon.start()
+	assert.equal(autostartChecks, 1, 'start() queries autostart status once')
+	assert.equal(daemon.nextPollDelayMs(), POLL_INTERVAL_RUNNING_MS)
+
+	// Steady ticks within 5 min must NOT re-query autostart (zero schtasks spawns).
+	clockMs += 15_000
+	await daemon.tick()
+	clockMs += 15_000
+	await daemon.tick()
+	assert.equal(autostartChecks, 1, 'steady ticks within 5 min must skip autostart status subprocess')
+
+	// After 5 min, autostart status refreshes once.
+	clockMs += AUTOSTART_REFRESH_INTERVAL_MS
+	await daemon.tick()
+	assert.equal(autostartChecks, 2, 'autostart status refreshes after 5 min TTL')
+
+	// Clean stop transitions adaptive polling to 30s deep idle.
+	const client = createIpcClient({ stateFile: paths.stateFile })
+	await client.sendAction('stop-dsh')
+	dshRunning = false
+	pluginHealthy = false
+	await daemon.tick()
+	assert.equal(daemon.nextPollDelayMs(), POLL_INTERVAL_IDLE_MS)
+
+	// Explicit pollIntervalMs overrides adaptive mode.
+	const fixedDaemon = new NarwalDaemon({ paths: makePaths(makeTempDir(t, 'narwal-fixed-poll-')), pollIntervalMs: 42_000 })
+	assert.equal(fixedDaemon.nextPollDelayMs(), 42_000)
 })
 
 /* ---------------- Full Daemon + Loopback IPC Integration ---------------- */

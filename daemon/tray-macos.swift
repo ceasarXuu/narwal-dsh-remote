@@ -5,7 +5,7 @@ import Foundation
 // Communicates strictly over authenticated loopback HTTP IPC (127.0.0.1).
 // Zero external packages or native Node addons required.
 
-struct TrayMenuItemModel: Decodable {
+struct TrayMenuItemModel: Decodable, Equatable {
     let id: String
     let label: String?
     let action: String?
@@ -14,7 +14,7 @@ struct TrayMenuItemModel: Decodable {
     let separator: Bool?
 }
 
-struct TrayModel: Decodable {
+struct TrayModel: Decodable, Equatable {
     let title: String?
     let tone: String?
     let badge: String?
@@ -33,12 +33,16 @@ struct StatusEnvelope: Decodable {
     let status: DaemonStatusPayload?
 }
 
-final class NarwalTrayApp: NSObject, NSApplicationDelegate {
+final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let ipcURL: URL
     private let ipcToken: String
     private let iconPath: String?
     private let locale: String
     private var statusItem: NSStatusItem!
+    private var menu: NSMenu!
+    private var lastAppliedModel: TrayModel?
+    private var lastTooltip: String?
+    private var lastAppearsDisabled: Bool?
     private var pollTimer: Timer?
     private var consecutiveFailures = 0
 
@@ -63,15 +67,25 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate {
             button.toolTip = "Narwal Daemon"
         }
 
+        menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        statusItem.menu = menu
+
         renderPlaceholderMenu()
         pollStatus()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
             self?.pollStatus()
         }
+        pollTimer?.tolerance = 10.0
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        pollStatus()
     }
 
     private func renderPlaceholderMenu() {
-        let menu = NSMenu()
+        menu.removeAllItems()
         let connectingLabel = locale.hasPrefix("zh") ? "正在连接守护进程…" : "Connecting to Narwal Daemon…"
         let statusEntry = NSMenuItem(title: connectingLabel, action: nil, keyEquivalent: "")
         statusEntry.isEnabled = false
@@ -81,17 +95,28 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate {
         let quitItem = NSMenuItem(title: quitLabel, action: #selector(closeHelper), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-        statusItem.menu = menu
     }
 
     private func applyModel(_ model: TrayModel) {
         if let button = statusItem.button {
-            button.toolTip = model.tooltip ?? model.title ?? "Narwal Daemon"
-            button.appearsDisabled = (model.tone == "stopped")
+            let nextTooltip = model.tooltip ?? model.title ?? "Narwal Daemon"
+            if lastTooltip != nextTooltip {
+                button.toolTip = nextTooltip
+                lastTooltip = nextTooltip
+            }
+            let nextDisabled = (model.tone == "stopped")
+            if lastAppearsDisabled != nextDisabled {
+                button.appearsDisabled = nextDisabled
+                lastAppearsDisabled = nextDisabled
+            }
         }
 
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+        if lastAppliedModel == model {
+            return
+        }
+        lastAppliedModel = model
+
+        menu.removeAllItems()
         for item in model.items ?? [] {
             if item.separator == true {
                 menu.addItem(NSMenuItem.separator())
@@ -108,7 +133,6 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate {
             menuItem.target = self
             menu.addItem(menuItem)
         }
-        statusItem.menu = menu
     }
 
     private func pollStatus() {

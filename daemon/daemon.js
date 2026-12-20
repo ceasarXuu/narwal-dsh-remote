@@ -55,14 +55,38 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 }
 
 export const PLUGIN_DISPOSE_GRACE_MS = 10_000
+export const AUTOSTART_REFRESH_INTERVAL_MS = 5 * 60_000
+export const POLL_INTERVAL_ACTIVE_MS = 3_000
+export const POLL_INTERVAL_RUNNING_MS = 15_000
+export const POLL_INTERVAL_IDLE_MS = 30_000
 const DEFAULT_CLI_PATH = fileURLToPath(new URL('./cli.js', import.meta.url))
+
+export function computeAdaptivePollIntervalMs({ state, dshRunning = false, pluginHealthy = false } = {}) {
+	if (state === DAEMON_STATES.STARTING_DSH || state === DAEMON_STATES.CRASHED_BACKOFF) {
+		return POLL_INTERVAL_ACTIVE_MS
+	}
+	if (state === DAEMON_STATES.DSH_STOPPED_CLEAN || state === DAEMON_STATES.CIRCUIT_OPEN) {
+		return POLL_INTERVAL_IDLE_MS
+	}
+	if (dshRunning && pluginHealthy) {
+		return POLL_INTERVAL_RUNNING_MS
+	}
+	if (dshRunning) {
+		return POLL_INTERVAL_ACTIVE_MS
+	}
+	return POLL_INTERVAL_RUNNING_MS
+}
 
 export class NarwalDaemon {
 	constructor(options = {}) {
 		this.paths = options.paths ?? resolveDaemonPaths()
 		this.platform = options.platform ?? process.platform
 		this.bridgePort = Number(options.bridgePort) || DEFAULT_BRIDGE_PORT
-		this.pollIntervalMs = Number(options.pollIntervalMs) || 3_000
+		this.fixedPollIntervalMs = options.pollIntervalMs !== undefined
+			? (Number(options.pollIntervalMs) || POLL_INTERVAL_ACTIVE_MS)
+			: null
+		this.pollIntervalMs = this.fixedPollIntervalMs ?? POLL_INTERVAL_ACTIVE_MS
+		this.autostartRefreshIntervalMs = Number(options.autostartRefreshIntervalMs) || AUTOSTART_REFRESH_INTERVAL_MS
 		this.launchOnBoot = options.launchOnBoot ?? true
 		this.enableTray = options.enableTray ?? true
 		this.locale = options.locale ?? detectDefaultLocale()
@@ -92,6 +116,7 @@ export class NarwalDaemon {
 		this.stopping = false
 		this.lockHeld = false
 		this.autostartEnabled = false
+		this.lastAutostartRefreshAt = null
 		this.lastProbe = { dshRunning: false, dshPid: null, plugin: { healthy: false, deviceCount: 0, devices: [] } }
 	}
 
@@ -120,10 +145,41 @@ export class NarwalDaemon {
 		return marker
 	}
 
-	async refreshAutostartStatus() {
+	nextPollDelayMs() {
+		if (this.fixedPollIntervalMs !== null) return this.fixedPollIntervalMs
+		const now = this.clock()
+		const state = this.lifecycle.snapshot(now).state
+		return computeAdaptivePollIntervalMs({
+			state,
+			dshRunning: this.lastProbe.dshRunning,
+			pluginHealthy: Boolean(this.lastProbe.plugin?.healthy),
+		})
+	}
+
+	scheduleNextTick() {
+		if (this.stopping) return
+		if (this.timer) {
+			clearTimeout(this.timer)
+			this.timer = null
+		}
+		const delayMs = this.nextPollDelayMs()
+		this.pollIntervalMs = delayMs
+		this.timer = setTimeout(() => {
+			this.timer = null
+			void this.tick().finally(() => this.scheduleNextTick())
+		}, delayMs)
+		this.timer.unref?.()
+	}
+
+	async refreshAutostartStatus({ force = false } = {}) {
+		const now = this.clock()
+		if (!force && this.lastAutostartRefreshAt !== null && (now - this.lastAutostartRefreshAt) < this.autostartRefreshIntervalMs) {
+			return this.autostartEnabled
+		}
 		try {
 			const status = await this.autostart.getStatus({ daemonHome: this.paths.daemonHome })
 			this.autostartEnabled = Boolean(status?.installed)
+			this.lastAutostartRefreshAt = now
 		} catch (error) {
 			this.logger.warn(`failed to query autostart status: ${error?.message ?? error}`)
 		}
@@ -195,7 +251,7 @@ export class NarwalDaemon {
 				onAction: (action, body) => this.handleAction(action, body),
 			})
 			this.started = true
-			await this.refreshAutostartStatus()
+			await this.refreshAutostartStatus({ force: true })
 			this.persistState()
 			this.logger.info(`daemon started (pid=${process.pid}, ipc=${this.ipc.url}, port=${this.bridgePort})`)
 
@@ -233,10 +289,7 @@ export class NarwalDaemon {
 			})
 
 			this.persistState()
-			this.timer = setInterval(() => {
-				void this.tick()
-			}, this.pollIntervalMs)
-			this.timer.unref?.()
+			this.scheduleNextTick()
 			return this.snapshot()
 		} catch (error) {
 			try { await this.ipc?.close?.() } catch { /* ignore */ }
@@ -307,7 +360,7 @@ export class NarwalDaemon {
 				await this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
 			}
 
-			await this.refreshAutostartStatus()
+			await this.refreshAutostartStatus({ force: false })
 			this.persistState()
 			return decision
 		} catch (error) {
@@ -394,7 +447,7 @@ export class NarwalDaemon {
 		}
 
 		if (action === 'toggle-autostart') {
-			const currentlyEnabled = await this.refreshAutostartStatus()
+			const currentlyEnabled = await this.refreshAutostartStatus({ force: true })
 			const targetEnabled = typeof body?.enabled === 'boolean' ? body.enabled : !currentlyEnabled
 			try {
 				if (targetEnabled) {
@@ -413,6 +466,7 @@ export class NarwalDaemon {
 						return { ok: false, autostartEnabled: this.autostartEnabled, error }
 					}
 					this.autostartEnabled = true
+					this.lastAutostartRefreshAt = this.clock()
 				} else {
 					const res = await this.autostart.uninstall({
 						daemonHome: this.paths.daemonHome,
@@ -425,6 +479,7 @@ export class NarwalDaemon {
 						return { ok: false, autostartEnabled: this.autostartEnabled, error }
 					}
 					this.autostartEnabled = false
+					this.lastAutostartRefreshAt = this.clock()
 				}
 				this.persistState()
 				return { ok: true, autostartEnabled: this.autostartEnabled }
@@ -454,7 +509,7 @@ export class NarwalDaemon {
 		this.stopping = true
 		this.lifecycle.requestDaemonStop(reason)
 		if (this.timer) {
-			clearInterval(this.timer)
+			clearTimeout(this.timer)
 			this.timer = null
 		}
 		if (writeMarker) {

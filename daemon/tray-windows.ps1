@@ -35,6 +35,8 @@ if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
 }
 
 $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$script:lastTrayJson = ''
+$contextMenu.add_Opening({ Update-NarwalMenu })
 $notifyIcon.ContextMenuStrip = $contextMenu
 
 function Invoke-NarwalAction {
@@ -63,6 +65,11 @@ function Update-NarwalMenu {
         }
         $script:failures = 0
         $tray = $resp.status.tray
+        $trayJson = ($tray | ConvertTo-Json -Depth 6 -Compress)
+        if ($trayJson -eq $script:lastTrayJson) {
+            return
+        }
+        $script:lastTrayJson = $trayJson
         $tip = [string]$tray.tooltip
         if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
         $notifyIcon.Text = $tip
@@ -98,7 +105,7 @@ function Update-NarwalMenu {
 }
 
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 2000
+$timer.Interval = 30000
 $timer.Add_Tick({ Update-NarwalMenu })
 $timer.Start()
 

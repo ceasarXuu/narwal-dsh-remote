@@ -7,6 +7,13 @@ import { readJsonSafe, writeShutdownMarker } from './paths.js'
 export const DEFAULT_BRIDGE_PORT = 48317
 export const MAC_DSH_BUNDLE_ID = 'com.deepseek.dsh'
 export const MAC_DSH_APP_NAME = 'DeepSeek Harness'
+export const PID_VERIFY_CACHE_TTL_MS = 5 * 60_000
+
+const defaultPidVerifyCache = new Map()
+
+export function clearPidVerifyCache() {
+	defaultPidVerifyCache.clear()
+}
 
 export function defaultIsPidAlive(pid) {
 	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
@@ -104,31 +111,63 @@ export async function probeDshProcess({
 	selfPid = process.pid,
 	isPidAlive = defaultIsPidAlive,
 	runExecFile = execFile,
+	pidVerifyCache = defaultPidVerifyCache,
+	pidVerifyCacheTtlMs = PID_VERIFY_CACHE_TTL_MS,
+	now = Date.now(),
 } = {}) {
 	// Never mistake the daemon itself (e.g. running under Electron with ELECTRON_RUN_AS_NODE=1) for DSH.
 	const isCandidate = pid => Number.isInteger(pid) && pid > 0 && pid !== selfPid
 
+	const pruneVerifyCache = () => {
+		if (!pidVerifyCache || pidVerifyCache.size <= 64) return
+		for (const [cachedPid, entry] of pidVerifyCache.entries()) {
+			if (!entry || entry.platform !== platform || (now - entry.verifiedAt) >= pidVerifyCacheTtlMs) {
+				pidVerifyCache.delete(cachedPid)
+			}
+		}
+	}
+
+	const checkAliveAndTrackCache = (pid) => {
+		const alive = isPidAlive(pid)
+		if (!alive && pidVerifyCache) {
+			pidVerifyCache.delete(pid)
+		}
+		return alive
+	}
+
 	const isDaemonCommandLine = async (pid) => {
 		if (!Number.isInteger(pid) || pid <= 0) return false
+		if (pidVerifyCache) {
+			const cached = pidVerifyCache.get(pid)
+			if (cached && cached.platform === platform && (now - cached.verifiedAt) < pidVerifyCacheTtlMs) {
+				return cached.isDaemon
+			}
+		}
 		try {
+			let stdout = ''
 			if (platform === 'win32') {
-				const { stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
+				({ stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
 					'-NoProfile',
 					'-NonInteractive',
 					'-Command',
 					`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
-				])
-				return DAEMON_CMD_PATTERN.test(stdout)
+				]))
+			} else {
+				({ stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args=']))
 			}
-			const { stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args='])
-			return DAEMON_CMD_PATTERN.test(stdout)
+			const isDaemon = DAEMON_CMD_PATTERN.test(stdout)
+			if (pidVerifyCache) {
+				pruneVerifyCache()
+				pidVerifyCache.set(pid, { platform, isDaemon, verifiedAt: now })
+			}
+			return isDaemon
 		} catch {
 			return false
 		}
 	}
 
 	// 1. Fast path: previously tracked PID (also guard against PID reuse by an Electron daemon).
-	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && isPidAlive(expectedPid)) {
+	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && checkAliveAndTrackCache(expectedPid)) {
 		if (!(await isDaemonCommandLine(expectedPid))) {
 			return { running: true, pid: expectedPid, source: 'tracked-pid' }
 		}
@@ -138,7 +177,7 @@ export async function probeDshProcess({
 	if (statusFile) {
 		const status = readJsonSafe(statusFile)
 		const statusPid = Number(status?.pid)
-		if (isCandidate(statusPid) && isPidAlive(statusPid) && !(await isDaemonCommandLine(statusPid))) {
+		if (isCandidate(statusPid) && checkAliveAndTrackCache(statusPid) && !(await isDaemonCommandLine(statusPid))) {
 			return { running: true, pid: statusPid, source: 'status-json' }
 		}
 	}
