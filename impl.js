@@ -277,7 +277,7 @@ class NarwalBridge {
 		this.push?.close()
 		// 先关闭控制器准入，再排空全部在途/待入账计费，最后等待控制器停止并关闭计费句柄。
 		try { this.relayV2?.controller?.stop?.() } catch { /* nop */ }
-		try { this.watchCompanion?.stopAll?.() } catch { /* nop */ }
+		try { this.watchCompanion?.dispose?.() } catch { /* nop */ }
 		const drainTerminalMeters = flushTerminalRelayMeters(this)
 		this.stopTask = this.closeServer()
 		try { this.relay?.dispose?.() } catch { /* nop */ }

@@ -4,24 +4,25 @@
 // - Runs a dedicated Noise_KK_25519_ChaChaPoly_SHA256 responder WebSocket on
 //   GET /v3/ws/host with X-Narwal-Route-Id: <companionRouteId>, started ONLY
 //   while a Watch companion is provisioned and strictly isolated from the phone WS.
-// - Enforces least-privilege RPC dispatch: ONLY watch/snapshot, watch/messages,
-//   and watch/reply are permitted; every other method returns forbidden_scope.
+// - Delegates least-privilege RPC dispatch to watch-companion-rpc.js.
 import { createHash, randomBytes } from 'node:crypto'
 
 import { QuickReplyHandler } from './quick-reply.js'
 import { canonicalOrigin, isPairId, isToken } from './relay-access-schema.js'
 import { relaySocketUrl } from './relay-dialer.js'
-import { readSessionSummaries } from './session-summaries.js'
-import { projectTranscriptPage } from './session-transcript.js'
+import {
+	WATCH_ALLOWED_ACTIONS,
+	WATCH_ALLOWED_SCOPES,
+	handleWatchAction,
+	normalizeWatchScopes,
+} from './watch-companion-rpc.js'
 
+export { WATCH_ALLOWED_ACTIONS, WATCH_ALLOWED_SCOPES, handleWatchAction, normalizeWatchScopes }
 export const WATCH_COMPANION_METHODS = new Set(['watchCompanion', 'revokeWatchCompanion'])
-export const WATCH_ALLOWED_ACTIONS = new Set(['watch/snapshot', 'watch/messages', 'watch/reply'])
-export const WATCH_ALLOWED_SCOPES = Object.freeze(['read', 'reply'])
 export const WATCH_PROLOGUE_PREFIX = 'narwal-watch-v1:'
 
 const HEX_32 = /^[0-9a-f]{32}$/
 const HEX_64 = /^[0-9a-f]{64}$/
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
 const MAX_NOISE_CIPHERTEXT = 65_535
 const MAX_WATCH_PLAINTEXT = 48 * 1024
 const HANDSHAKE_MSG_BYTES = 48
@@ -29,22 +30,8 @@ const HANDSHAKE_TIMEOUT_MS = 5_000
 const HTTP_TIMEOUT_MS = 10_000
 const BASE_BACKOFF_MS = 1_000
 const MAX_BACKOFF_MS = 30_000
-const MAX_SNAPSHOT_SESSIONS = 12
-const MAX_PENDING_QUESTIONS = 10
-const MAX_MESSAGE_LIMIT = 20
-const DEFAULT_MESSAGE_LIMIT = 12
-const MAX_TITLE_CHARS = 120
-const MAX_MESSAGE_TEXT_CHARS = 800
-const MAX_SESSION_ID_LEN = 512
 
 const watchErr = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra })
-const clampInt = (v, min, max, fallback) => (Number.isSafeInteger(v) ? Math.min(max, Math.max(min, v)) : fallback)
-const isValidSessionId = v => typeof v === 'string' && v.length > 0 && v.length <= MAX_SESSION_ID_LEN && !CONTROL_CHAR_RE.test(v)
-const clipText = (v, max) => {
-	if (typeof v !== 'string') return ''
-	const chars = Array.from(v)
-	return chars.length <= max ? v : `${chars.slice(0, max - 1).join('')}…`
-}
 
 /** Exact Relay digest: SHA256(UTF8("narwal-relay/access/v1/<role>\0") || raw32). */
 export function watchAccessDigestHex(role, secretHex) {
@@ -61,156 +48,6 @@ export function watchCompanionPrologue(companionRouteId) {
 	return `${WATCH_PROLOGUE_PREFIX}${companionRouteId}`
 }
 
-export function normalizeWatchScopes(raw) {
-	if (raw === undefined || raw === null) return [...WATCH_ALLOWED_SCOPES]
-	if (!Array.isArray(raw) || raw.length === 0 || raw.length > WATCH_ALLOWED_SCOPES.length) {
-		throw watchErr('narwal/watch-companion-invalid-scopes', 'Invalid Watch companion scopes.')
-	}
-	const out = []
-	for (const item of raw) {
-		const trimmed = typeof item === 'string' ? item.trim() : ''
-		if (!WATCH_ALLOWED_SCOPES.includes(trimmed)) {
-			throw watchErr('narwal/watch-companion-invalid-scopes', 'Invalid Watch companion scopes.')
-		}
-		if (!out.includes(trimmed)) out.push(trimmed)
-	}
-	return out
-}
-
-function acquirePeer(bridge, pairId) {
-	for (const device of bridge?.devices?.values?.() ?? []) {
-		if (device && !device.disposed && (!pairId || device.tokenId === pairId) && device.peer) {
-			return { peer: device.peer, dispose: null }
-		}
-	}
-	if (typeof bridge?.deps?.createPeer !== 'function') return { peer: null, dispose: null }
-	let created = null
-	try { created = bridge.deps.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' }) ?? null } catch { /* nop */ }
-	return created ? { peer: created, dispose: () => { try { created.dispose?.() } catch { /* idempotent */ } } } : { peer: null, dispose: null }
-}
-
-function extractText(content) {
-	if (typeof content === 'string') return content
-	if (!Array.isArray(content)) return ''
-	return content.map(b => (typeof b === 'string' ? b : b?.type === 'text' && typeof b.text === 'string' ? b.text : '')).filter(Boolean).join('\n')
-}
-
-function normalizeMessages(page, maxItems) {
-	let projected = page
-	if (Array.isArray(page?.records)) {
-		try { projected = projectTranscriptPage(page, { mode: 'summary' }) } catch { projected = page }
-	}
-	const records = Array.isArray(projected?.records) ? projected.records : []
-	const messages = []
-	for (const record of records) {
-		const ev = record?.event ?? record
-		const type = ev?.type
-		const role = type === 'user/message' || ev?.role === 'user' ? 'user'
-			: type === 'assistant/message' || ev?.role === 'assistant' ? 'assistant'
-				: type === 'turn/text' || type === 'message' ? (ev?.data?.role === 'user' ? 'user' : 'assistant') : null
-		const text = role ? extractText(ev?.data?.message?.content ?? ev?.data?.content ?? ev?.data?.text ?? ev?.content ?? ev?.text) : ''
-		if (!role || !text) continue
-		const seq = Number.isSafeInteger(ev?.seq) ? ev.seq : undefined
-		const msgId = typeof ev?.data?.message?.id === 'string' ? ev.data.message.id : (typeof ev?.id === 'string' ? ev.id : undefined)
-		const ts = ev?.time ?? ev?.ts ?? ev?.createdAt
-		messages.push({
-			id: msgId ?? (seq !== undefined ? `seq:${seq}` : `m:${messages.length}`),
-			role,
-			text: clipText(text, MAX_MESSAGE_TEXT_CHARS),
-			...(seq !== undefined ? { seq } : {}),
-			...(Number.isFinite(ts) ? { createdAt: ts } : {}),
-		})
-	}
-	const bounded = messages.length > maxItems ? messages.slice(-maxItems) : messages
-	while (bounded.length > 0 && Buffer.byteLength(JSON.stringify(bounded), 'utf8') > MAX_WATCH_PLAINTEXT - 2048) bounded.shift()
-	return { messages: bounded, hasMore: Boolean(projected?.hasMore || messages.length > bounded.length) }
-}
-
-function collectPendingQuestions(bridge, pairId, nowMs) {
-	const raw = bridge?.getWatchPendingQuestions?.(pairId)
-	if (!Array.isArray(raw)) return []
-	return raw.slice(0, MAX_PENDING_QUESTIONS).map(item => ({
-		sessionId: isValidSessionId(item?.sessionId) ? item.sessionId : '',
-		questionId: typeof item?.questionId === 'string' ? clipText(item.questionId, 256) : '',
-		prompt: clipText(item?.prompt ?? item?.text ?? '', 200),
-		createdAt: Number.isFinite(item?.createdAt) ? item.createdAt : nowMs,
-	})).filter(item => item.sessionId && item.questionId)
-}
-
-/**
- * Least-privilege Watch RPC handler executed inside the Noise_KK companion channel.
- * Allows ONLY watch/snapshot, watch/messages, and watch/reply.
- */
-export async function handleWatchAction({
-	bridge, quickReplyHandler, pairId, scopes, request, now = Date.now,
-	stillPaired = () => true, isOpen = () => true,
-}) {
-	if (!request || typeof request !== 'object' || Array.isArray(request)) return { ok: false, error: 'forbidden_scope' }
-	const action = typeof request.action === 'string' ? request.action : (typeof request.method === 'string' ? request.method : '')
-	const reqId = typeof request.requestId === 'string' ? request.requestId : (typeof request.id === 'string' ? request.id : undefined)
-	const reqTag = reqId ? { requestId: reqId } : {}
-	if (!WATCH_ALLOWED_ACTIONS.has(action)) return { ok: false, error: 'forbidden_scope', ...(action ? { action } : {}), ...reqTag }
-	const scopeSet = new Set(Array.isArray(scopes) ? scopes : [])
-	if (!scopeSet.has(action === 'watch/reply' ? 'reply' : 'read')) return { ok: false, error: 'forbidden_scope', action, ...reqTag }
-	if (!stillPaired() || bridge?.stopping || bridge?.hostIncompatible === true) return { action, ok: false, error: 'watch_unavailable', ...reqTag }
-
-	if (action === 'watch/snapshot') {
-		if (typeof bridge?.deps?.invoke !== 'function') return { action, ok: false, error: 'watch_unavailable', ...reqTag }
-		const { peer, dispose } = acquirePeer(bridge, pairId)
-		if (!peer) return { action, ok: false, error: 'watch_unavailable', ...reqTag }
-		try {
-			const result = await readSessionSummaries(() => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer }), undefined, false)
-			const sessions = (Array.isArray(result?.items) ? result.items : [])
-				.filter(item => item && typeof item.sessionId === 'string' && !item.blank)
-				.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-				.slice(0, MAX_SNAPSHOT_SESSIONS)
-				.map(item => ({
-					sessionId: item.sessionId,
-					title: clipText(item.projections?.values?.title ?? '', MAX_TITLE_CHARS),
-					running: item.running === true,
-					updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
-					...(item.origin ? { origin: item.origin } : {}),
-					...(item.parentSessionId ? { parentSessionId: item.parentSessionId } : {}),
-				}))
-			const pendingQuestions = collectPendingQuestions(bridge, pairId, now())
-			while (sessions.length > 0 && Buffer.byteLength(JSON.stringify({ sessions, pendingQuestions }), 'utf8') > MAX_WATCH_PLAINTEXT - 2048) sessions.pop()
-			return { action, ok: true, ...reqTag, snapshot: { sessions, pendingQuestions, generatedAt: now() } }
-		} catch {
-			return { action, ok: false, error: 'watch_snapshot_failed', ...reqTag }
-		} finally { dispose?.() }
-	}
-
-	if (action === 'watch/messages') {
-		const { sessionId } = request
-		if (!isValidSessionId(sessionId)) return { action, ok: false, error: 'invalid_session_id', ...reqTag }
-		if (typeof bridge?.deps?.invoke !== 'function') return { action, ok: false, error: 'watch_unavailable', ...reqTag }
-		const limit = clampInt(request.limit, 1, MAX_MESSAGE_LIMIT, DEFAULT_MESSAGE_LIMIT)
-		const { peer, dispose } = acquirePeer(bridge, pairId)
-		if (!peer) return { action, ok: false, error: 'watch_unavailable', ...reqTag }
-		try {
-			const page = await bridge.deps.invoke({ namespace: 'session', method: 'page', args: { request: { sessionId, limit } }, peer })
-			const { messages, hasMore } = normalizeMessages(page, limit)
-			return { action, ok: true, sessionId, messages, hasMore, ...reqTag }
-		} catch {
-			return { action, ok: false, error: 'watch_messages_failed', ...reqTag }
-		} finally { dispose?.() }
-	}
-
-	const replyId = typeof request.replyId === 'string' && request.replyId.trim() ? request.replyId : reqId
-	const replyPayload = request.kind === 'prompt'
-		? { type: 'quickReply', replyId, kind: 'prompt', sessionId: request.sessionId, text: request.text }
-		: request.kind === 'question'
-			? { type: 'quickReply', replyId, kind: 'question', sessionId: request.sessionId, questionId: request.questionId, answers: request.answers }
-			: { type: 'quickReply', replyId, kind: request.kind }
-	const handler = quickReplyHandler ?? new QuickReplyHandler(bridge, { now })
-	try {
-		const res = await handler.handle({ payload: replyPayload, pairId, stillPaired, isOpen })
-		return { action, ok: res.ok === true, requestId: reqId ?? res.replyId, replyId: res.replyId }
-	} catch (error) {
-		return { action, ok: false, requestId: reqId ?? replyId, error: typeof error?.code === 'string' ? error.code : 'narwal/quick-reply-failed' }
-	}
-}
-
 export class WatchCompanionManager {
 	constructor(bridge, options = {}) {
 		this.bridge = bridge
@@ -225,12 +62,15 @@ export class WatchCompanionManager {
 		this.quickReplyHandler = options.quickReplyHandler ?? new QuickReplyHandler(bridge, { now: this.now })
 		this.entries = new Map()
 		this.queues = new Map()
+		this.revocationEpochs = new Map()
+		this.stopGeneration = 0
 		this.closed = false
 	}
 
 	#relayV2() { return this.relayV2Override ?? this.bridge?.relayV2 ?? null }
 	#noise() { return this.noiseOverride ?? this.#relayV2()?.noise ?? null }
 	#log(msg, ...args) { try { this.bridge?.log?.warn?.(msg, ...args) } catch { /* nop */ } }
+	#revEpoch(pairId) { return this.revocationEpochs.get(pairId) ?? 0 }
 
 	#serialize(pairId, task) {
 		const next = (this.queues.get(pairId) ?? Promise.resolve()).then(task, task)
@@ -244,9 +84,22 @@ export class WatchCompanionManager {
 		const relayV2 = this.#relayV2()
 		if (!relayV2 || relayV2.closed) throw watchErr('narwal/watch-companion-unavailable', 'Relay is unavailable.')
 		if (!isPairId(pairId)) throw watchErr('narwal/watch-companion-invalid-pairing', 'Pairing ID is invalid.')
+		const paired = relayV2.pairings?.paired?.(pairId)
+		if (!paired || !isToken(paired.phoneKey ?? '')) {
+			throw watchErr('narwal/watch-companion-unpaired', 'Pairing is no longer active.')
+		}
 		const access = relayV2.access?.verify?.()
-		const selected = access?.devices?.[pairId]?.selectedRoute
-		if (selected?.kind !== 'access' || !selected.routeId) throw watchErr('narwal/watch-companion-no-route', 'No active Relay route for this pairing.')
+		if (access?.policy?.enabled !== true) {
+			throw watchErr('narwal/watch-companion-disabled', 'Relay policy is disabled.')
+		}
+		const device = access.devices?.[pairId]
+		if (!device || device.allowRelay !== true || device.phoneKey !== paired.phoneKey) {
+			throw watchErr('narwal/watch-companion-disabled', 'Relay is disabled for this pairing.')
+		}
+		const selected = device.selectedRoute
+		if (selected?.kind !== 'access' || !selected.routeId) {
+			throw watchErr('narwal/watch-companion-no-route', 'No active Relay route for this pairing.')
+		}
 		const route = access.accessRoutes?.[selected.routeId]
 		if (!route || route.routeId !== selected.routeId || route.origin !== selected.origin || route.remoteState !== 'active') {
 			throw watchErr('narwal/watch-companion-route-inactive', 'Relay route is not active.')
@@ -258,7 +111,13 @@ export class WatchCompanionManager {
 		if (!account || account.ownerId !== route.ownerId || account.relayDesktopId !== route.relayDesktopId || !isToken(account.desktopToken ?? '')) {
 			throw watchErr('narwal/watch-companion-unavailable', 'Desktop Relay credential is unavailable.')
 		}
-		return { origin: canonicalOrigin(route.origin, this.originOptions), parentRouteId: route.routeId, desktopToken: account.desktopToken, expiresAt: route.expiresAt }
+		return {
+			origin: canonicalOrigin(route.origin, this.originOptions),
+			parentRouteId: route.routeId,
+			desktopToken: account.desktopToken,
+			phoneKey: paired.phoneKey,
+			expiresAt: route.expiresAt,
+		}
 	}
 
 	async #callRelay({ origin, path, method, desktopToken, body }) {
@@ -302,6 +161,20 @@ export class WatchCompanionManager {
 		}
 	}
 
+	#stillAuthorized(pairId, parent, revEpoch, stopGen) {
+		if (this.closed || this.stopGeneration !== stopGen || this.#revEpoch(pairId) !== revEpoch) return null
+		try {
+			const latest = this.#resolveParentRoute(pairId)
+			if (latest.origin !== parent.origin || latest.parentRouteId !== parent.parentRouteId ||
+				latest.desktopToken !== parent.desktopToken || latest.phoneKey !== parent.phoneKey) {
+				return null
+			}
+			return latest
+		} catch {
+			return null
+		}
+	}
+
 	async provision(pairId, args = {}) {
 		return this.#serialize(pairId, async () => {
 			if (this.closed) throw watchErr('narwal/watch-companion-unavailable', 'Watch companion manager is stopped.')
@@ -314,12 +187,15 @@ export class WatchCompanionManager {
 			const scopes = normalizeWatchScopes(args?.scopes)
 			const existing = this.entries.get(pairId)
 			const sameScopes = existing && existing.scopes.length === scopes.length && existing.scopes.every((s, i) => s === scopes[i])
-			if (args?.rotate !== true && existing && !existing.stopped && existing.parentRouteId === parent.parentRouteId &&
-				existing.origin === parent.origin && existing.desktopPublicKey === identity.publicKey &&
-				existing.expiresAt > this.now() && sameScopes) {
+			const reusable = args?.rotate !== true && existing && !existing.stopped && !existing.terminal &&
+				existing.parentRouteId === parent.parentRouteId && existing.origin === parent.origin &&
+				existing.desktopPublicKey === identity.publicKey && existing.expiresAt > this.now() && sameScopes
+			if (reusable) {
 				if (!existing.socket && !existing.timer) this.#dial(existing)
 				return this.#bundleOf(existing)
 			}
+			const revEpoch = this.#revEpoch(pairId)
+			const stopGen = this.stopGeneration
 			let companionRouteId = randomBytes(16).toString('hex')
 			while (companionRouteId === parent.parentRouteId) companionRouteId = randomBytes(16).toString('hex')
 			const watchToken = randomBytes(32).toString('hex')
@@ -335,12 +211,23 @@ export class WatchCompanionManager {
 				desktopToken: parent.desktopToken,
 				body: { companionRouteId, watchDigest, resumeDigest, scopes },
 			})
-			this.stopCompanionSocket(pairId)
+			// Re-verify authorization/revocation/shutdown after awaiting the Relay PUT (TOCTOU guard).
+			const confirmed = this.#stillAuthorized(pairId, parent, revEpoch, stopGen)
+			if (!confirmed) {
+				await this.#callRelay({
+					origin: parent.origin,
+					path: `/v3/routes/${parent.parentRouteId}/watch-companion`,
+					method: 'DELETE',
+					desktopToken: parent.desktopToken,
+				}).catch(() => {})
+				throw watchErr('narwal/watch-companion-revoked', 'Watch companion authorization changed while provisioning.')
+			}
+			this.#teardownEntry(pairId)
 			const entry = {
-				pairId, origin: parent.origin, parentRouteId: parent.parentRouteId, desktopToken: parent.desktopToken,
+				pairId, origin: confirmed.origin, parentRouteId: confirmed.parentRouteId, desktopToken: confirmed.desktopToken,
 				companionRouteId, watchToken, resumeToken, watchPrivateKey: watchKeypair.privateKey,
 				watchPublicKey: watchKeypair.publicKey, desktopPrivateKey: identity.privateKey,
-				desktopPublicKey: identity.publicKey, prologue, scopes, expiresAt: parent.expiresAt,
+				desktopPublicKey: identity.publicKey, prologue, scopes, expiresAt: confirmed.expiresAt,
 				attempts: 0, socket: null, timer: null, noiseSession: null, stopped: false, terminal: false,
 			}
 			this.entries.set(pairId, entry)
@@ -350,16 +237,31 @@ export class WatchCompanionManager {
 	}
 
 	async revoke(pairId, { skipRemote = false } = {}) {
+		this.stopCompanionSocket(pairId)
 		return this.#serialize(pairId, async () => {
-			const existing = this.entries.get(pairId)
-			this.stopCompanionSocket(pairId)
 			let remoteRevoked = false
 			if (!skipRemote) {
-				let target = existing ? { origin: existing.origin, parentRouteId: existing.parentRouteId, desktopToken: existing.desktopToken } : null
-				if (!target) { try { target = this.#resolveParentRoute(pairId) } catch { target = null } }
+				let target = null
+				try {
+					target = this.#resolveParentRoute(pairId)
+				} catch {
+					const relayV2 = this.#relayV2()
+					const access = relayV2?.access?.verify?.()
+					const selected = access?.devices?.[pairId]?.selectedRoute
+					const route = selected?.kind === 'access' ? access.accessRoutes?.[selected.routeId] : null
+					const account = route ? access.accountsByOrigin?.[route.origin] : null
+					if (route && account && isToken(account.desktopToken ?? '')) {
+						target = { origin: canonicalOrigin(route.origin, this.originOptions), parentRouteId: route.routeId, desktopToken: account.desktopToken }
+					}
+				}
 				if (target) {
 					try {
-						await this.#callRelay({ origin: target.origin, path: `/v3/routes/${target.parentRouteId}/watch-companion`, method: 'DELETE', desktopToken: target.desktopToken })
+						await this.#callRelay({
+							origin: target.origin,
+							path: `/v3/routes/${target.parentRouteId}/watch-companion`,
+							method: 'DELETE',
+							desktopToken: target.desktopToken,
+						})
 						remoteRevoked = true
 					} catch (error) {
 						if (error?.status === 404) remoteRevoked = true
@@ -479,7 +381,7 @@ export class WatchCompanionManager {
 		socket.send(Buffer.from(noise.encrypt(entry.noiseSession, encoded.toString('base64')), 'base64'), { binary: true })
 	}
 
-	stopCompanionSocket(pairId) {
+	#teardownEntry(pairId) {
 		const entry = this.entries.get(pairId)
 		if (!entry) return
 		this.entries.delete(pairId)
@@ -492,8 +394,20 @@ export class WatchCompanionManager {
 		try { socket?.terminate?.() } catch { /* idempotent */ }
 	}
 
+	stopCompanionSocket(pairId) {
+		this.revocationEpochs.set(pairId, this.#revEpoch(pairId) + 1)
+		this.#teardownEntry(pairId)
+	}
+
+	/** Stops all active companion sockets without permanently wedging the manager (safe on Relay disable). */
 	stopAll() {
+		this.stopGeneration += 1
+		for (const pairId of [...this.entries.keys()]) this.#teardownEntry(pairId)
+	}
+
+	/** Permanently closes the manager during bridge shutdown. */
+	dispose() {
 		this.closed = true
-		for (const pairId of [...this.entries.keys()]) this.stopCompanionSocket(pairId)
+		this.stopAll()
 	}
 }
