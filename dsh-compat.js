@@ -173,6 +173,10 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 	const modelController = safeService(ctx, 'modelController')
 	const workspaceController = safeService(ctx, 'workspaceController')
 	const workspaceRegistry = safeService(ctx, 'workspaceRegistry')
+	const pluginManager = safeService(ctx, 'pluginManager')
+	const pluginMarket = safeService(ctx, 'pluginMarket')
+	const pluginRegistryProbe = safeService(ctx, 'pluginRegistryProbe')
+	const settings = safeService(ctx, 'settings')
 	const floorOk = isHostFloorCompatible(ctx)
 	const knownVersion = Boolean(detectDshVersion(ctx))
 	const invokeFallbackOk = floorOk && knownVersion
@@ -193,6 +197,14 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 			|| Boolean(safeService(ctx, 'textToSpeech') && safeService(ctx, 'readAloud')),
 		sideChat: probeSideChatCapabilities(ctx).coreFork,
 		codeReview: hasCodeReviewCapability(ctx),
+		pluginManager: hasGatewayMethod(gateway, ['pluginManager/listBundles', 'pluginManager/listPlugins'], false)
+			|| typeof pluginManager?.listBundles === 'function',
+		pluginMarket: hasGatewayMethod(gateway, ['pluginMarket/listIndexes', 'pluginMarket/search'], false)
+			|| typeof pluginMarket?.listIndexes === 'function',
+		pluginRegistryProbe: hasGatewayMethod(gateway, ['pluginRegistryProbe/fastest'], false)
+			|| typeof pluginRegistryProbe?.fastest === 'function',
+		settings: hasGatewayMethod(gateway, ['settings/document', 'settings/update', 'settings/get'], false)
+			|| Boolean(settings),
 	}
 }
 
@@ -222,7 +234,10 @@ export function buildCompatSnapshot(bridge) {
 	const capabilities = probeDshCapabilities(bridge.ctx, {
 		maidReady: !bridge.maidIncompatible && Boolean(safeService(bridge.ctx, 'maidConversation') && hasMaidSessionServices(bridge.ctx)),
 	})
-	const OPTIONAL_EXTENSION_FEATURES = new Set(['readAloud', 'sideChat', 'codeReview'])
+	const OPTIONAL_EXTENSION_FEATURES = new Set([
+		'readAloud', 'sideChat', 'codeReview',
+		'pluginManager', 'pluginMarket', 'pluginRegistryProbe', 'settings',
+	])
 	const degradedFeatures = hostIncompatible
 		? ['core']
 		: Object.entries(capabilities)

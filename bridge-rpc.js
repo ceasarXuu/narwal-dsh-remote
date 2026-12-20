@@ -23,6 +23,7 @@ import { createSummaryGapMerger } from './session-summary-gap.js'
 import { pendingQuestionCallIds, projectTranscriptPage, transcriptFollower, transcriptRequest } from './session-transcript.js'
 import { readWorkspaceExpansion } from './workspace-expansion.js'
 import { workspaceFollowFilter } from './workspace-follow-revision.js'
+import { getPluginUiLists, guardPluginManagerCall, readPluginDetailFile } from './plugin-manager-bridge.js'
 import { answerUserQuestion } from './user-questions.js?event-result-args'
 
 function streamLog(event, details) {
@@ -241,6 +242,38 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	if (ns === 'narwal' && method === 'getWorkspaceExpansion') {
 		sendResult({ id, ok: true, value: readWorkspaceExpansion(bridge) })
+		return
+	}
+	if (ns === 'narwal' && method === 'getPluginUiLists') {
+		void getPluginUiLists(bridge).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			sendResult({
+				id,
+				ok: false,
+				error: {
+					code: error?.code ?? 'narwal/plugin-ui-lists-failed',
+					message: error?.message ?? String(error),
+					details: error?.details ?? {},
+				},
+			})
+		})
+		return
+	}
+	if (ns === 'narwal' && method === 'readPluginDetailFile') {
+		void readPluginDetailFile(bridge, args, device).then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			sendResult({
+				id,
+				ok: false,
+				error: {
+					code: typeof error?.code === 'string' ? error.code : 'narwal/detail-file-unavailable',
+					message: error?.message ?? String(error),
+					details: error?.details ?? {},
+				},
+			})
+		})
 		return
 	}
 	if (ns === 'narwal' && method === 'watchCompanion') {
@@ -698,6 +731,10 @@ export function handleDeviceFrame(bridge, device, text) {
 	} else if (ns === 'narwal' && method === 'getSessionCursor') {
 		result = bridge.deps.invoke({ namespace: 'session', method: 'projections', args, peer: device.peer })
 			.then(baseline => ({ kind: baseline?.kind, asOfSeq: baseline?.asOfSeq }))
+	} else if (ns === 'pluginManager') {
+		result = Promise.resolve()
+			.then(() => guardPluginManagerCall(bridge, device, method, args))
+			.then(() => bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer }))
 	} else {
 		result = bridge.deps.invoke({ namespace: ns, method, args, peer: device.peer })
 	}

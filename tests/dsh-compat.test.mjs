@@ -112,6 +112,10 @@ test('DSH 0.2.1-rc.1 (missing getPendingRemoteEvents) routes session/modelCatalo
 		readAloud: false,
 		sideChat: false,
 		codeReview: false,
+		pluginManager: false,
+		pluginMarket: false,
+		pluginRegistryProbe: false,
+		settings: false,
 	})
 	const { bridge, device, sent } = makeBridgeAndDevice(ctx)
 	handleDeviceFrame(bridge, device, { id: 'r1', ns: 'session', method: 'modelCatalog', args: {} })

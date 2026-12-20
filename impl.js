@@ -35,6 +35,14 @@ import { TodayTokenUsage } from './token-usage.js'
 import { openQuestionEvents, watchPendingQuestions } from './user-questions.js?event-result-args'
 import { WatchCompanionManager } from './watch-companion.js'
 const SESSION_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity', 'api-session/error']
+const PLUGIN_EVENTS = [
+	'plugin-manager/changed',
+	'plugin-manager/install-log',
+	'plugin-manager/install-state',
+	'plugin-manager/update-state',
+	'plugin-market/changed',
+	'settings/document-updated',
+]
 
 /**
  * #15 D1 hello capabilities. Thumbnails need the encrypted transport and a
@@ -320,6 +328,13 @@ class NarwalBridge {
 			} catch { /* event not declared in this composition */ }
 		}
 		for (const event of SESSION_EVENTS) {
+			listen(event, payload => {
+				for (const device of this.devices.values()) {
+					if (device.active) this.send(device, { event, payload })
+				}
+			})
+		}
+		for (const event of PLUGIN_EVENTS) {
 			listen(event, payload => {
 				for (const device of this.devices.values()) {
 					if (device.active) this.send(device, { event, payload })
