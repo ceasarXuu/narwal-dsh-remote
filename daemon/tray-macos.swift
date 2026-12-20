@@ -159,6 +159,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastTooltip: String?
     private var pollTimer: Timer?
     private var consecutiveFailures = 0
+    private var pollInFlight = false
+    private var stateEpoch = 0
     private var menuIsOpen = false
     private var switchInFlight = false
     private weak var activeSwitchControl: NSSwitch?
@@ -410,11 +412,22 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func pollStatus() {
+        if pollInFlight {
+            return
+        }
+        pollInFlight = true
+        let requestEpoch = stateEpoch
         let request = buildStatusRequest()
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
+            defer {
+                DispatchQueue.main.async {
+                    self.pollInFlight = false
+                }
+            }
             if error != nil || (response as? HTTPURLResponse)?.statusCode != 200 {
                 DispatchQueue.main.async {
+                    if requestEpoch != self.stateEpoch { return }
                     self.consecutiveFailures += 1
                     if self.consecutiveFailures >= 5 {
                         NSApp.terminate(nil)
@@ -428,6 +441,9 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
+                if requestEpoch != self.stateEpoch || self.switchInFlight {
+                    return
+                }
                 self.consecutiveFailures = 0
                 self.applyModel(tray)
             }
@@ -465,6 +481,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 self.switchInFlight = false
+                self.stateEpoch += 1
                 if actionOK {
                     self.activeSwitchState = targetEnabled ? .on : .off
                     sender.state = self.activeSwitchState

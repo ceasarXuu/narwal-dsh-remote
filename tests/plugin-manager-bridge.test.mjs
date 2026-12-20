@@ -81,6 +81,10 @@ test('guardPluginManagerCall blocks disabling or removing self bundles and allow
 			guardPluginManagerCall(bridge, device, 'removeBundle', { name }),
 			err => err?.code === 'narwal/bridge-self-protected' && err?.details?.bundle === name,
 		)
+		await assert.rejects(
+			guardPluginManagerCall(bridge, device, 'updateBundle', { name }),
+			err => err?.code === 'narwal/bridge-self-protected' && err?.details?.bundle === name,
+		)
 		await assert.doesNotReject(
 			guardPluginManagerCall(bridge, device, 'setBundleEnabled', { name, enabled: true }),
 		)
@@ -91,6 +95,9 @@ test('guardPluginManagerCall blocks disabling or removing self bundles and allow
 	)
 	await assert.doesNotReject(
 		guardPluginManagerCall(bridge, device, 'removeBundle', { name: 'some-other-bundle' }),
+	)
+	await assert.doesNotReject(
+		guardPluginManagerCall(bridge, device, 'updateBundle', { name: 'some-other-bundle' }),
 	)
 })
 
@@ -181,13 +188,14 @@ test('guardPluginManagerCall protects self rows via token match, listBundles, an
 		)
 	}
 
-	// 5. When both listBundles and listPlugins fail for an unknown id, let DSH's own error surface
+	// 5. Fail closed when both listBundles and listPlugins fail for an unknown id
 	{
 		const { bridge, device } = makeBridge({
 			invoke: async () => { throw new Error('pluginManager unavailable') },
 		})
-		await assert.doesNotReject(
+		await assert.rejects(
 			guardPluginManagerCall(bridge, device, 'setPluginEnabled', { id: 'unknown-entry-1', enabled: false }),
+			err => err?.code === 'narwal/bridge-self-protected' && err?.details?.reason === 'identity-verification-failed',
 		)
 	}
 })
@@ -343,6 +351,23 @@ test('readPluginDetailFile rejects invalid kinds, path traversal, disallowed MIM
 	// Missing fetch handler
 	{
 		const b = makeBridge()
+		await assert.rejects(
+			readPluginDetailFile(b.bridge, { kind: 'market', document: 'doc-1', path: 'a.png' }, b.device),
+			err => err?.code === 'narwal/detail-file-unavailable',
+		)
+	}
+
+	// Non-streaming response (no body.getReader) must fail closed
+	{
+		const b = makeBridge({
+			fetch: async () => ({
+				ok: true,
+				status: 200,
+				headers: new Headers({ 'content-type': 'image/png', 'content-length': '4' }),
+				body: null,
+				arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+			}),
+		})
 		await assert.rejects(
 			readPluginDetailFile(b.bridge, { kind: 'market', document: 'doc-1', path: 'a.png' }, b.device),
 			err => err?.code === 'narwal/detail-file-unavailable',

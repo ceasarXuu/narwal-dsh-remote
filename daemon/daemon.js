@@ -125,6 +125,8 @@ export class NarwalDaemon {
 		this.standbyServer = null
 		this.relayStandby = null
 		this.standbyTransition = Promise.resolve()
+		this.launching = false
+		this.launchInFlight = null
 		this.timer = null
 		this.tickInFlight = false
 		this.started = false
@@ -277,7 +279,7 @@ export class NarwalDaemon {
 	}
 
 	async #startStandbyUnlocked() {
-		if (!this.enableStandby || this.stopping || this.lastProbe.dshRunning) return
+		if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning) return
 		if (!this.standbyServer) {
 			try {
 				this.standbyServer = await this.standbyFactory({
@@ -317,7 +319,7 @@ export class NarwalDaemon {
 
 	syncStandby() {
 		return this.#serializeStandby(async () => {
-			if (!this.enableStandby || this.stopping || this.lastProbe.dshRunning) {
+			if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning) {
 				await this.#stopStandbyUnlocked()
 			} else {
 				await this.#startStandbyUnlocked()
@@ -329,9 +331,13 @@ export class NarwalDaemon {
 		if (this.stopping || this.lastProbe.dshRunning) {
 			return { ok: true, skipped: true }
 		}
+		if (this.launchInFlight) {
+			this.logger.info(`remote wake coalesced with in-flight launch (${meta?.source ?? 'unknown'})`)
+			const launched = await this.launchInFlight
+			return { ok: launched?.ok !== false, coalesced: true, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
+		}
 		const now = this.clock()
 		this.logger.info(`remote wake requested (${meta?.source ?? 'unknown'})`)
-		await this.stopStandby()
 		clearShutdownMarker(this.paths.shutdownMarkerFile)
 		this.lifecycle.resetCircuitBreaker(now)
 		this.lifecycle.requestManualLaunch(now)
@@ -416,25 +422,43 @@ export class NarwalDaemon {
 	}
 
 	async invokeLaunchDsh({ background = false, context = 'manual' } = {}) {
-		// Always release standby HTTP listener & relay long-poll BEFORE launching DSH
-		// so DSH can bind bridgePort cleanly without EADDRINUSE.
-		await this.stopStandby()
-		const onError = (error) => {
-			this.logger.error(`${context} launch-dsh spawn error: ${error?.message ?? error}`)
+		if (this.launchInFlight) {
+			this.logger.info(`${context} launch-dsh coalesced with in-flight launch`)
+			return this.launchInFlight
 		}
-		try {
-			const launched = await this.launcher.launchDsh({ background, onError })
-			if (launched && launched.ok === false) {
-				this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
+		this.launching = true
+		const task = (async () => {
+			// Always release standby HTTP listener & relay long-poll BEFORE launching DSH
+			// so DSH can bind bridgePort cleanly without EADDRINUSE.
+			await this.stopStandby()
+			const onError = (error) => {
+				this.logger.error(`${context} launch-dsh spawn error: ${error?.message ?? error}`)
+			}
+			try {
+				const launched = await this.launcher.launchDsh({ background, onError })
+				if (launched && launched.ok === false) {
+					this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
+					this.lifecycle.onExit({ code: 1, now: this.clock() })
+					return launched
+				}
+				return launched
+			} catch (error) {
+				onError(error)
 				this.lifecycle.onExit({ code: 1, now: this.clock() })
+				return { ok: false, error: String(error?.code || error?.message || error) }
+			}
+		})()
+		this.launchInFlight = task
+		let result
+		try {
+			result = await task
+			return result
+		} finally {
+			if (this.launchInFlight === task) this.launchInFlight = null
+			this.launching = false
+			if (result?.ok === false) {
 				await this.syncStandby()
 			}
-			return launched
-		} catch (error) {
-			onError(error)
-			this.lifecycle.onExit({ code: 1, now: this.clock() })
-			await this.syncStandby()
-			return { ok: false, error: String(error?.code || error?.message || error) }
 		}
 	}
 

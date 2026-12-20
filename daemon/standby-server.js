@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { hostname } from 'node:os'
@@ -8,28 +8,39 @@ import { readJsonSafe } from './paths.js'
 
 export const STANDBY_MAX_SKEW_MS = 60_000
 
+const HEX_64_RE = /^[0-9a-f]{64}$/i
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+const WAKE_KEY_DOMAIN = Buffer.from('narwal-daemon-wake-v1\0', 'utf8')
+
 function safeEqualBytes(a, b) {
 	if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) return false
 	if (a.length === 0 || a.length !== b.length) return false
 	return timingSafeEqual(a, b)
 }
 
-function decodeSecret(secret) {
-	if (typeof secret !== 'string') return null
-	const trimmed = secret.trim()
-	if (!trimmed) return null
-	if (/^[0-9a-f]{2,}$/i.test(trimmed) && trimmed.length % 2 === 0) {
-		return Buffer.from(trimmed, 'hex')
+function deriveV2WakeKey({ desktopPrivateKeyHex, phonePublicKeyHex, pairId }) {
+	const rawPriv = Buffer.from(desktopPrivateKeyHex, 'hex')
+	const rawPub = Buffer.from(phonePublicKeyHex, 'hex')
+	if (rawPriv.length !== 32 || rawPub.length !== 32) return null
+
+	const privateKey = createPrivateKey({
+		key: Buffer.concat([X25519_PKCS8_PREFIX, rawPriv]),
+		format: 'der',
+		type: 'pkcs8',
+	})
+	const publicKey = createPublicKey({
+		key: Buffer.concat([X25519_SPKI_PREFIX, rawPub]),
+		format: 'der',
+		type: 'spki',
+	})
+	const sharedSecret = diffieHellman({ privateKey, publicKey })
+	if (sharedSecret.length !== 32 || sharedSecret.every(byte => byte === 0)) {
+		return null
 	}
-	if (/^[A-Za-z0-9_-]+={0,2}$/.test(trimmed) && trimmed.length >= 4 && trimmed.length % 4 !== 1) {
-		const buf = Buffer.from(trimmed, 'base64url')
-		return buf.length > 0 ? buf : null
-	}
-	if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length % 4 === 0) {
-		const buf = Buffer.from(trimmed, 'base64')
-		return buf.length > 0 ? buf : null
-	}
-	return Buffer.from(trimmed, 'utf8')
+	return createHash('sha256')
+		.update(Buffer.concat([WAKE_KEY_DOMAIN, Buffer.from(pairId, 'utf8'), sharedSecret]))
+		.digest()
 }
 
 function parseTimestampMs(rawTs) {
@@ -42,10 +53,17 @@ function parseTimestampMs(rawTs) {
 }
 
 function verifyV2Hmac({ headers, method, path, profileDir, now }) {
-	const pairId = typeof headers['x-narwal-pair-id'] === 'string' ? headers['x-narwal-pair-id'].trim() : ''
+	const rawPairId = typeof headers['x-narwal-pair-id'] === 'string' ? headers['x-narwal-pair-id'].trim() : ''
 	const rawTs = typeof headers['x-narwal-ts'] === 'string' ? headers['x-narwal-ts'].trim() : ''
-	const sig = typeof headers['x-narwal-sig'] === 'string' ? headers['x-narwal-sig'].trim() : ''
-	if (!pairId || !rawTs || !sig) return { attempted: false, ok: false }
+	const rawSig = typeof headers['x-narwal-sig'] === 'string' ? headers['x-narwal-sig'].trim() : ''
+	const hasAnyV2Header = rawPairId !== '' || rawTs !== '' || rawSig !== ''
+		|| headers['x-narwal-pair-id'] !== undefined
+		|| headers['x-narwal-ts'] !== undefined
+		|| headers['x-narwal-sig'] !== undefined
+	if (!hasAnyV2Header) return { attempted: false, ok: false }
+	if (!rawPairId || !rawTs || !rawSig) return { attempted: true, ok: false, reason: 'incomplete-v2-headers' }
+	const pairId = rawPairId
+	const sig = rawSig
 
 	const tsMs = parseTimestampMs(rawTs)
 	if (tsMs === null || Math.abs(now - tsMs) > STANDBY_MAX_SKEW_MS) {
@@ -61,16 +79,31 @@ function verifyV2Hmac({ headers, method, path, profileDir, now }) {
 	if (!record) {
 		return { attempted: true, ok: false, reason: 'unknown-pair-id' }
 	}
-	if (!record.phoneKey && Number.isFinite(record.expiresAt) && record.expiresAt <= now) {
-		return { attempted: true, ok: false, reason: 'pairing-expired' }
+	// Fail-closed: only completed v2 pairings with a 64-char hex X25519 phoneKey may wake.
+	if (typeof record.phoneKey !== 'string' || !HEX_64_RE.test(record.phoneKey)) {
+		return { attempted: true, ok: false, reason: 'pairing-unclaimed' }
 	}
-	const secretBuf = decodeSecret(record.secret)
-	if (!secretBuf) {
-		return { attempted: true, ok: false, reason: 'secret-unavailable' }
+	const desktopPrivateKey = pairings?.identity?.privateKey
+	if (typeof desktopPrivateKey !== 'string' || !HEX_64_RE.test(desktopPrivateKey)) {
+		return { attempted: true, ok: false, reason: 'identity-key-unavailable' }
+	}
+
+	let wakeKey = null
+	try {
+		wakeKey = deriveV2WakeKey({
+			desktopPrivateKeyHex: desktopPrivateKey,
+			phonePublicKeyHex: record.phoneKey,
+			pairId,
+		})
+	} catch {
+		return { attempted: true, ok: false, reason: 'key-derivation-failed' }
+	}
+	if (!wakeKey) {
+		return { attempted: true, ok: false, reason: 'invalid-shared-secret' }
 	}
 
 	const message = `${pairId}\n${rawTs}\n${String(method || 'POST').toUpperCase()}\n${path}`
-	const expectedBuf = createHmac('sha256', secretBuf).update(message).digest()
+	const expectedBuf = createHmac('sha256', wakeKey).update(message).digest()
 	const actualBuf = Buffer.from(sig, 'hex')
 	if (!safeEqualBytes(actualBuf, expectedBuf)) {
 		return { attempted: true, ok: false, reason: 'signature-mismatch' }
@@ -78,10 +111,11 @@ function verifyV2Hmac({ headers, method, path, profileDir, now }) {
 	return { attempted: true, ok: true, auth: 'v2-hmac', pairId }
 }
 
-function verifyV1Bearer({ headers, profileDir, now }) {
+function verifyV1Bearer({ headers, profileDir }) {
+	if (headers.authorization === undefined) return { attempted: false, ok: false }
 	const header = typeof headers.authorization === 'string' ? headers.authorization.trim() : ''
 	const match = header.match(/^Bearer\s+([^\s]+)$/)
-	if (!match) return { attempted: false, ok: false }
+	if (!match) return { attempted: true, ok: false, reason: 'invalid-auth-scheme' }
 	const providedBuf = Buffer.from(match[1], 'utf8')
 	if (providedBuf.length === 0) return { attempted: true, ok: false, reason: 'empty-token' }
 
@@ -89,10 +123,8 @@ function verifyV1Bearer({ headers, profileDir, now }) {
 	const tokens = Array.isArray(data?.tokens) ? data.tokens : []
 	for (const entry of tokens) {
 		if (!entry || typeof entry.secret !== 'string' || !entry.secret) continue
-		if (!entry.deviceId && entry.expiresAt !== undefined) {
-			const expiresMs = Date.parse(entry.expiresAt)
-			if (!Number.isFinite(expiresMs) || expiresMs <= now) continue
-		}
+		// Strictly accept completed v1 pairings only (deviceId must be present).
+		if (typeof entry.deviceId !== 'string' || entry.deviceId.length === 0) continue
 		const expectedBuf = Buffer.from(entry.secret, 'utf8')
 		if (safeEqualBytes(providedBuf, expectedBuf)) {
 			return { attempted: true, ok: true, auth: 'v1-bearer', tokenId: entry.id ?? null }
@@ -109,7 +141,7 @@ export function verifyStandbyWakeAuth({ headers = {}, method = 'POST', path = '/
 	if (v2.ok) return v2
 	if (v2.attempted) return { ok: false, error: v2.reason ?? 'unauthorized' }
 
-	const v1 = verifyV1Bearer({ headers, profileDir, now })
+	const v1 = verifyV1Bearer({ headers, profileDir })
 	if (v1.ok) return v1
 	return { ok: false, error: v1.reason ?? 'unauthorized' }
 }

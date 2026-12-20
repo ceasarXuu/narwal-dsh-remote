@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -47,9 +47,45 @@ function writeJson(filePath, data) {
 	writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8')
 }
 
-function signV2({ pairId, secretBuffer, ts, method = 'POST', path = '/daemon/wake' }) {
+const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')
+const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex')
+const WAKE_KEY_DOMAIN = Buffer.from('narwal-daemon-wake-v1\0', 'utf8')
+
+function generateX25519HexPair() {
+	const { privateKey, publicKey } = generateKeyPairSync('x25519')
+	const privDer = privateKey.export({ format: 'der', type: 'pkcs8' })
+	const pubDer = publicKey.export({ format: 'der', type: 'spki' })
+	return {
+		privateKey: privDer.subarray(privDer.length - 32).toString('hex'),
+		publicKey: pubDer.subarray(pubDer.length - 32).toString('hex'),
+	}
+}
+
+function deriveV2WakeKey({ privateKeyHex, publicKeyHex, pairId }) {
+	const privateKey = createPrivateKey({
+		key: Buffer.concat([X25519_PKCS8_PREFIX, Buffer.from(privateKeyHex, 'hex')]),
+		format: 'der',
+		type: 'pkcs8',
+	})
+	const publicKey = createPublicKey({
+		key: Buffer.concat([X25519_SPKI_PREFIX, Buffer.from(publicKeyHex, 'hex')]),
+		format: 'der',
+		type: 'spki',
+	})
+	const sharedSecret = diffieHellman({ privateKey, publicKey })
+	return createHash('sha256')
+		.update(Buffer.concat([WAKE_KEY_DOMAIN, Buffer.from(pairId, 'utf8'), sharedSecret]))
+		.digest()
+}
+
+function signV2({ pairId, phonePrivateKeyHex, desktopPublicKeyHex, ts, method = 'POST', path = '/daemon/wake' }) {
+	const wakeKey = deriveV2WakeKey({
+		privateKeyHex: phonePrivateKeyHex,
+		publicKeyHex: desktopPublicKeyHex,
+		pairId,
+	})
 	const message = `${pairId}\n${ts}\n${method}\n${path}`
-	return createHmac('sha256', secretBuffer).update(message).digest('hex')
+	return createHmac('sha256', wakeKey).update(message).digest('hex')
 }
 
 /* ---------------- Tray Model: 13 Locales & Minimal Menu ---------------- */
@@ -244,24 +280,30 @@ test('readPersistedPairedDevices reads v2 + v1 offline without leaking credentia
 
 /* ---------------- Standby HTTP Server (LAN) ---------------- */
 
-test('standby-server: serves /daemon/status, enforces strict v2 HMAC & v1 Bearer auth, and closes cleanly before wake', async t => {
+test('standby-server: serves /daemon/status, enforces X25519 ECDH v2 & completed v1 Bearer auth, and closes cleanly before wake', async t => {
 	const dir = makeTempDir(t, 'narwal-standby-lan-')
-	const hexSecret = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
-	const b64uSecret = Buffer.from('my-base64url-wake-secret-32bytes').toString('base64url')
+	const desktop = generateX25519HexPair()
+	const phone = generateX25519HexPair()
+	const wrongPhone = generateX25519HexPair()
 	const v1Secret = 'v1-bearer-token-abcdef1234567890'
 	const nowMs = 1_700_000_000_000
 
 	writeJson(join(dir, 'relay-v2', 'pairings.json'), {
 		format: 3,
+		identity: {
+			privateKey: desktop.privateKey,
+			publicKey: desktop.publicKey,
+		},
 		records: [
-			{ id: 'pair-hex', label: 'Phone Hex', secret: hexSecret, expiresAt: nowMs + 60_000 },
-			{ id: 'pair-b64u', label: 'Phone B64u', secret: b64uSecret, expiresAt: nowMs + 60_000 },
-			{ id: 'pair-nosecret', label: 'Claimed No Secret', phoneKey: 'f'.repeat(64) },
+			{ id: 'pair-completed', label: 'Phone Claimed', phoneKey: phone.publicKey },
+			{ id: 'pair-pending', label: 'Phone Unclaimed', secret: '0123456789abcdef'.repeat(4), expiresAt: nowMs + 60_000 },
+			{ id: 'pair-zero', label: 'Low Order Key', phoneKey: '0'.repeat(64) },
 		],
 	})
 	writeJson(join(dir, 'narwal-server', 'tokens.json'), {
 		tokens: [
 			{ id: 'tok-live', label: 'iPad', deviceId: '22222222-2222-2222-2222-222222222222', secret: v1Secret },
+			{ id: 'tok-unclaimed-future', label: 'Pending QR', expiresAt: new Date(nowMs + 60_000).toISOString(), secret: 'unclaimed-qr-secret-123' },
 			{ id: 'tok-exp', label: 'Expired', expiresAt: new Date(nowMs - 1000).toISOString(), secret: 'expired-secret-123' },
 		],
 	})
@@ -298,10 +340,25 @@ test('standby-server: serves /daemon/status, enforces strict v2 HMAC & v1 Bearer
 		headers: { authorization: 'Bearer wrong-token' },
 	})).status, 401)
 
+	// Unclaimed v1 bearer (even unexpired!) -> 401
+	assert.equal((await fetch(`${base}/daemon/wake`, {
+		method: 'POST',
+		headers: { authorization: 'Bearer unclaimed-qr-secret-123' },
+	})).status, 401)
+
 	// Expired unclaimed v1 bearer -> 401
 	assert.equal((await fetch(`${base}/daemon/wake`, {
 		method: 'POST',
 		headers: { authorization: 'Bearer expired-secret-123' },
+	})).status, 401)
+
+	// Incomplete v2 headers must NOT fall through to valid v1 Bearer -> 401
+	assert.equal((await fetch(`${base}/daemon/wake`, {
+		method: 'POST',
+		headers: {
+			authorization: `Bearer ${v1Secret}`,
+			'x-narwal-pair-id': 'pair-completed',
+		},
 	})).status, 401)
 
 	// Expired v2 timestamp (> 60s skew) -> 401
@@ -309,51 +366,77 @@ test('standby-server: serves /daemon/status, enforces strict v2 HMAC & v1 Bearer
 	assert.equal((await fetch(`${base}/daemon/wake`, {
 		method: 'POST',
 		headers: {
-			'x-narwal-pair-id': 'pair-hex',
+			'x-narwal-pair-id': 'pair-completed',
 			'x-narwal-ts': staleTs,
-			'x-narwal-sig': signV2({ pairId: 'pair-hex', secretBuffer: Buffer.from(hexSecret, 'hex'), ts: staleTs }),
+			'x-narwal-sig': signV2({
+				pairId: 'pair-completed',
+				phonePrivateKeyHex: phone.privateKey,
+				desktopPublicKeyHex: desktop.publicKey,
+				ts: staleTs,
+			}),
 		},
 	})).status, 401)
 
-	// Bad v2 signature -> 401
+	// Wrong phone X25519 key -> 401
 	const goodTs = String(nowMs)
 	assert.equal((await fetch(`${base}/daemon/wake`, {
 		method: 'POST',
 		headers: {
-			'x-narwal-pair-id': 'pair-hex',
+			'x-narwal-pair-id': 'pair-completed',
+			'x-narwal-ts': goodTs,
+			'x-narwal-sig': signV2({
+				pairId: 'pair-completed',
+				phonePrivateKeyHex: wrongPhone.privateKey,
+				desktopPublicKeyHex: desktop.publicKey,
+				ts: goodTs,
+			}),
+		},
+	})).status, 401)
+
+	// Unclaimed pending v2 pairing (even unexpired with secret field) -> 401
+	assert.equal((await fetch(`${base}/daemon/wake`, {
+		method: 'POST',
+		headers: {
+			'x-narwal-pair-id': 'pair-pending',
+			'x-narwal-ts': goodTs,
+			'x-narwal-sig': createHmac('sha256', Buffer.from('0123456789abcdef'.repeat(4), 'hex'))
+				.update(`pair-pending\n${goodTs}\nPOST\n/daemon/wake`).digest('hex'),
+		},
+	})).status, 401)
+
+	// Low-order all-zero phoneKey -> 401
+	assert.equal((await fetch(`${base}/daemon/wake`, {
+		method: 'POST',
+		headers: {
+			'x-narwal-pair-id': 'pair-zero',
 			'x-narwal-ts': goodTs,
 			'x-narwal-sig': '0'.repeat(64),
 		},
 	})).status, 401)
 
-	// Record with phoneKey only (no secret) must NEVER authenticate -> 401
-	assert.equal((await fetch(`${base}/daemon/wake`, {
-		method: 'POST',
-		headers: {
-			'x-narwal-pair-id': 'pair-nosecret',
-			'x-narwal-ts': goodTs,
-			'x-narwal-sig': signV2({ pairId: 'pair-nosecret', secretBuffer: Buffer.from('f'.repeat(64), 'hex'), ts: goodTs }),
-		},
-	})).status, 401)
-
-	// Valid v2 HMAC with seconds timestamp & hex secret -> 200
+	// Valid v2 X25519 ECDH wake with seconds timestamp -> 200
 	const secTs = String(Math.floor(nowMs / 1000))
-	const wakeV2Hex = await fetch(`${base}/daemon/wake`, {
+	const wakeV2 = await fetch(`${base}/daemon/wake`, {
 		method: 'POST',
 		headers: {
-			'x-narwal-pair-id': 'pair-hex',
+			'x-narwal-pair-id': 'pair-completed',
 			'x-narwal-ts': secTs,
-			'x-narwal-sig': signV2({ pairId: 'pair-hex', secretBuffer: Buffer.from(hexSecret, 'hex'), ts: secTs }),
+			'x-narwal-sig': signV2({
+				pairId: 'pair-completed',
+				phonePrivateKeyHex: phone.privateKey,
+				desktopPublicKeyHex: desktop.publicKey,
+				ts: secTs,
+			}),
 		},
 	})
-	assert.equal(wakeV2Hex.status, 200)
-	assert.deepEqual(await wakeV2Hex.json(), { ok: true, waking: true })
+	assert.equal(wakeV2.status, 200)
+	assert.deepEqual(await wakeV2.json(), { ok: true, waking: true })
 	await new Promise(resolve => setTimeout(resolve, 20))
 	assert.equal(wakes.length, 1)
 	assert.equal(wakes[0].auth, 'v2-hmac')
-	assert.equal(wakes[0].pairId, 'pair-hex')
+	assert.equal(wakes[0].pairId, 'pair-completed')
 
-	// Fresh server to test base64url secret + v1 Bearer + clean port release
+	// Fresh server to test millisecond timestamp v2 wake
 	const server2 = await createStandbyServer({
 		profileDir: dir,
 		host: '127.0.0.1',
@@ -362,16 +445,22 @@ test('standby-server: serves /daemon/status, enforces strict v2 HMAC & v1 Bearer
 		onWake: meta => { wakes.push(meta) },
 	})
 	t.after(() => server2.close())
-	const wakeB64u = await fetch(`http://127.0.0.1:${server2.port}/daemon/wake`, {
+	const wakeV2Ms = await fetch(`http://127.0.0.1:${server2.port}/daemon/wake`, {
 		method: 'POST',
 		headers: {
-			'x-narwal-pair-id': 'pair-b64u',
+			'x-narwal-pair-id': 'pair-completed',
 			'x-narwal-ts': goodTs,
-			'x-narwal-sig': signV2({ pairId: 'pair-b64u', secretBuffer: Buffer.from(b64uSecret, 'base64url'), ts: goodTs }),
+			'x-narwal-sig': signV2({
+				pairId: 'pair-completed',
+				phonePrivateKeyHex: phone.privateKey,
+				desktopPublicKeyHex: desktop.publicKey,
+				ts: goodTs,
+			}),
 		},
 	})
-	assert.equal(wakeB64u.status, 200)
+	assert.equal(wakeV2Ms.status, 200)
 
+	// Fresh server to test completed v1 Bearer + clean port release
 	const server3 = await createStandbyServer({
 		profileDir: dir,
 		host: '127.0.0.1',
@@ -501,6 +590,49 @@ test('relay-standby: reads active routes, triggers onWake on { wake: true }, and
 	assert.equal(aborted, true)
 })
 
+test('relay-standby: onWake calling await standby.stop() never deadlocks and sends best-effort wakeId ack', async t => {
+	const dir = makeTempDir(t, 'narwal-standby-nondeadlock-')
+	const targets = [{
+		origin: 'https://relay.example.com',
+		routeId: '44444444444444444444444444444444',
+		desktopToken: 'e'.repeat(64),
+	}]
+	const calls = []
+	let resolveStopped
+	const stoppedPromise = new Promise(resolve => { resolveStopped = resolve })
+	let wakeMeta = null
+
+	const standby = createRelayStandby({
+		profileDir: dir,
+		targets,
+		fetchImpl: async (url, init) => {
+			const body = JSON.parse(init.body)
+			calls.push({ url, body })
+			if (calls.length === 1) {
+				return { ok: true, status: 200, json: async () => ({ ok: true, wake: true, wakeId: 42 }) }
+			}
+			// Simulate slow ack response to ensure wake is never blocked by ack.
+			return new Promise(resolve => {
+				setTimeout(() => resolve({ ok: true, status: 200, body: { cancel: async () => {} } }), 250)
+			})
+		},
+		onWake: async (meta) => {
+			wakeMeta = meta
+			await standby.stop()
+			resolveStopped('stopped')
+		},
+	})
+
+	const outcome = await Promise.race([
+		stoppedPromise,
+		new Promise((_, reject) => setTimeout(() => reject(new Error('deadlock: onWake stop() exceeded 1s')), 1000)),
+	])
+	assert.equal(outcome, 'stopped')
+	assert.equal(wakeMeta.wakeId, 42)
+	assert.deepEqual(calls[0].body, { waitMs: 25_000 })
+	assert.deepEqual(calls[1].body, { waitMs: 0, ackWakeId: 42 })
+})
+
 /* ---------------- Daemon Integration: Locale IPC + Standby Wake Ordering ---------------- */
 
 test('NarwalDaemon: forwards IPC locale and closes standby before launching DSH on wake', async t => {
@@ -583,4 +715,69 @@ test('NarwalDaemon: forwards IPC locale and closes standby before launching DSH 
 	assert.ok(closeIdx >= 0 && relayStopIdx >= 0 && launchIdx >= 0)
 	assert.ok(closeIdx < launchIdx, 'standby HTTP server must close before launchDsh')
 	assert.ok(relayStopIdx < launchIdx, 'relay standby must stop before launchDsh')
+})
+
+test('NarwalDaemon: coalesces concurrent handleWake/invokeLaunchDsh and suppresses standby while launching', async t => {
+	const dir = makeTempDir(t, 'narwal-daemon-coalesce-')
+	const paths = makePaths(dir)
+	let standbyStarts = 0
+	let launchCalls = 0
+	let releaseLaunch
+	const launchGate = new Promise(resolve => { releaseLaunch = resolve })
+	let dshRunning = false
+
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'darwin',
+		bridgePort: 0,
+		pollIntervalMs: 60_000,
+		enableTray: false,
+		enableStandby: true,
+		launchOnBoot: false,
+		standbyFactory: async () => {
+			standbyStarts += 1
+			return { closed: false, close: async () => {} }
+		},
+		relayStandbyFactory: () => ({ active: false, stop: async () => {} }),
+		launcher: {
+			probeProcess: async () => ({ running: dshRunning, pid: dshRunning ? 1234 : null, source: 'mock' }),
+			probeHealth: async () => ({ healthy: dshRunning, version: '0.6.11', deviceCount: 0, devices: [], pairedDevices: [] }),
+			launchDsh: async () => {
+				launchCalls += 1
+				await launchGate
+				dshRunning = true
+				return { ok: true, pid: 1234 }
+			},
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: () => dshRunning,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+	await daemon.start()
+	assert.equal(standbyStarts, 1)
+
+	const wake1 = daemon.handleWake({ source: 'lan' })
+	await new Promise(resolve => setTimeout(resolve, 20))
+	assert.equal(daemon.launching, true)
+	assert.equal(launchCalls, 1)
+
+	// Standby must NOT restart while a launch is in flight.
+	await daemon.syncStandby()
+	assert.equal(standbyStarts, 1)
+
+	const wake2 = daemon.handleWake({ source: 'relay' })
+	const manualLaunch = daemon.invokeLaunchDsh({ background: false, context: 'manual' })
+	await new Promise(resolve => setTimeout(resolve, 10))
+	assert.equal(launchCalls, 1)
+
+	releaseLaunch()
+	const [r1, r2, r3] = await Promise.all([wake1, wake2, manualLaunch])
+	assert.equal(r1.ok, true)
+	assert.equal(r2.ok, true)
+	assert.equal(r2.coalesced, true)
+	assert.equal(r3.ok, true)
+	assert.equal(launchCalls, 1)
+	assert.equal(daemon.launching, false)
+	assert.equal(standbyStarts, 1)
 })

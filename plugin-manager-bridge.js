@@ -119,7 +119,7 @@ export async function guardPluginManagerCall(bridge, device, method, args) {
 		}
 		return
 	}
-	if (method === 'removeBundle') {
+	if (method === 'removeBundle' || method === 'updateBundle') {
 		if (SELF_BUNDLE_NAMES.has(name)) {
 			throw selfProtectedError({ bundle: name })
 		}
@@ -133,10 +133,13 @@ export async function guardPluginManagerCall(bridge, device, method, args) {
 	}
 
 	const invoke = bridge?.deps?.invoke
-	if (typeof invoke !== 'function' || typeof id !== 'string' || id.length === 0) return
+	if (typeof invoke !== 'function' || typeof id !== 'string' || id.length === 0) {
+		throw selfProtectedError({ id, reason: 'identity-unavailable' })
+	}
 
 	const peer = device?.peer
 	let checkedBundles = false
+	let checkedPlugins = false
 	try {
 		const bundles = await invoke({
 			namespace: 'pluginManager',
@@ -144,9 +147,11 @@ export async function guardPluginManagerCall(bridge, device, method, args) {
 			args: {},
 			peer,
 		})
-		checkedBundles = true
-		const match = matchBundlesForSelfEntry(bundles, id)
-		if (match) throw selfProtectedError(match)
+		if (Array.isArray(bundles)) {
+			checkedBundles = true
+			const match = matchBundlesForSelfEntry(bundles, id)
+			if (match) throw selfProtectedError(match)
+		}
 	} catch (error) {
 		if (error?.code === 'narwal/bridge-self-protected') throw error
 		/* fall through to listPlugins */
@@ -159,13 +164,22 @@ export async function guardPluginManagerCall(bridge, device, method, args) {
 			args: {},
 			peer,
 		})
-		const match = matchPluginsForSelfEntry(plugins, id)
-		if (match) throw selfProtectedError(match)
+		if (Array.isArray(plugins)) {
+			checkedPlugins = true
+			const match = matchPluginsForSelfEntry(plugins, id)
+			if (match) throw selfProtectedError(match)
+		}
 	} catch (error) {
 		if (error?.code === 'narwal/bridge-self-protected') throw error
-		if (!checkedBundles) {
-			/* Let DSH's own pluginManager error surface when the call proceeds. */
-		}
+	}
+
+	// Fail closed: never allow disabling an entry if authoritative identity checks could not complete.
+	if (!checkedBundles && !checkedPlugins) {
+		throw bridgeError(
+			'narwal/bridge-self-protected',
+			SELF_PROTECTED_MESSAGE,
+			{ id, reason: 'identity-verification-failed' },
+		)
 	}
 }
 
@@ -344,15 +358,10 @@ async function readBoundedBytes(response, maxBytes) {
 		return Buffer.concat(chunks, total)
 	}
 
-	const arrayBuffer = await response.arrayBuffer()
-	const buffer = Buffer.from(arrayBuffer)
-	if (buffer.length > maxBytes) {
-		throw bridgeError('narwal/detail-file-too-large', 'Detail image exceeds size limit.', {
-			maxBytes,
-			byteLength: buffer.length,
-		})
-	}
-	return buffer
+	throw bridgeError(
+		'narwal/detail-file-unavailable',
+		'Host detail-file response does not support bounded streaming reads.',
+	)
 }
 
 /**

@@ -213,12 +213,14 @@ function buildPairedDevices(bridge, v2) {
 
 	for (const record of v2?.pairings?.list?.() ?? []) {
 		if (!record || typeof record.id !== 'string') continue
-		if (!record.phoneKey && Number.isFinite(record.expiresAt) && !activeById.has(record.id)) continue
+		// Authoritative completed v2 pairing requires phoneKey (or currently connected).
+		if (!record.phoneKey && !activeById.has(record.id)) continue
 		pushEntry(record.id, record.label)
 	}
 	for (const token of bridge.store?.list?.() ?? []) {
 		if (!token || typeof token.id !== 'string') continue
-		if (!token.deviceId && token.expiresAt !== undefined && !activeById.has(token.id)) continue
+		// Authoritative completed v1 pairing requires deviceId (or currently connected).
+		if (!token.deviceId && !activeById.has(token.id)) continue
 		pushEntry(token.id, token.label)
 	}
 	return out

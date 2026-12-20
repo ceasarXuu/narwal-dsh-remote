@@ -4,6 +4,36 @@ import { readJsonSafe } from './paths.js'
 export const DEFAULT_STANDBY_WAIT_MS = 25_000
 export const DEFAULT_BACKOFF_MIN_MS = 2_000
 export const DEFAULT_BACKOFF_MAX_MS = 30_000
+const DEFAULT_WAKE_ACK_TIMEOUT_MS = 3_000
+
+function sendWakeAckBestEffort({ fetchImpl, endpoint, target, wakeId, logger, timeoutMs = DEFAULT_WAKE_ACK_TIMEOUT_MS }) {
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	timer.unref?.()
+	try {
+		Promise.resolve(fetchImpl(endpoint, {
+			method: 'POST',
+			headers: {
+				authorization: `Bearer ${target.desktopToken}`,
+				'x-narwal-route-id': target.routeId,
+				'content-type': 'application/json',
+				accept: 'application/json',
+			},
+			body: JSON.stringify({ waitMs: 0, ackWakeId: wakeId }),
+			signal: controller.signal,
+		}))
+			.then(resp => resp?.body?.cancel?.().catch(() => {}))
+			.catch(error => {
+				logger?.warn(`relay standby wake ack failed for route ${target.routeId}: ${error?.message ?? error}`)
+			})
+			.finally(() => {
+				clearTimeout(timer)
+			})
+	} catch (error) {
+		clearTimeout(timer)
+		logger?.warn(`relay standby wake ack failed for route ${target.routeId}: ${error?.message ?? error}`)
+	}
+}
 
 /**
  * Extract active relay standby targets from `relay-v2/access-v1.json` (read-only).
@@ -135,6 +165,7 @@ export function createRelayStandby({
 				if (stopped || woke || masterController.signal.aborted) break
 
 				if (!response.ok) {
+					await response.body?.cancel?.().catch(() => {})
 					logger?.warn(`relay standby HTTP ${response.status} for route ${target.routeId}; backing off ${backoffMs}ms`)
 					await abortableSleep(backoffMs, masterController.signal)
 					backoffMs = Math.min(maxBackoffMs, backoffMs * 2)
@@ -146,13 +177,26 @@ export function createRelayStandby({
 				if (json && json.wake === true && !woke && !stopped) {
 					woke = true
 					masterController.abort()
-					const meta = { source: 'relay', origin: target.origin, routeId: target.routeId }
-					logger?.info(`relay standby received wake signal for route ${target.routeId}`)
-					try {
-						await onWake(meta)
-					} catch (error) {
-						logger?.error(`relay standby onWake failed: ${error?.message ?? error}`)
+					const wakeId = Number.isSafeInteger(json.wakeId) ? json.wakeId : null
+					const meta = {
+						source: 'relay',
+						origin: target.origin,
+						routeId: target.routeId,
+						...(wakeId !== null ? { wakeId } : {}),
 					}
+					logger?.info(`relay standby received wake signal for route ${target.routeId}`)
+					// Dispatch independently so handleWake() calling stop() never deadlocks
+					// waiting for this polling loop to finish.
+					setImmediate(() => {
+						if (wakeId !== null) {
+							sendWakeAckBestEffort({ fetchImpl, endpoint, target, wakeId, logger })
+						}
+						Promise.resolve()
+							.then(() => onWake(meta))
+							.catch(error => {
+								logger?.error(`relay standby onWake failed: ${error?.message ?? error}`)
+							})
+					})
 					break
 				}
 			} catch (error) {

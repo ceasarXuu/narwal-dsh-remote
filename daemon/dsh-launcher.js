@@ -265,7 +265,7 @@ export function readPersistedPairedDevices(profileDir) {
 	if (Array.isArray(pairings?.records)) {
 		for (const record of pairings.records) {
 			if (!record || typeof record !== 'object') continue
-			if (!record.phoneKey && Number.isFinite(record.expiresAt)) continue
+			if (typeof record.phoneKey !== 'string' || !record.phoneKey) continue
 			pushOffline(record.id, record.label)
 		}
 	}
@@ -274,7 +274,7 @@ export function readPersistedPairedDevices(profileDir) {
 	if (Array.isArray(tokenData?.tokens)) {
 		for (const token of tokenData.tokens) {
 			if (!token || typeof token !== 'object') continue
-			if (!token.deviceId && token.expiresAt !== undefined) continue
+			if (typeof token.deviceId !== 'string' || !token.deviceId) continue
 			pushOffline(token.id, token.label)
 		}
 	}
