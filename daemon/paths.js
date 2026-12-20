@@ -113,31 +113,71 @@ function defaultPidAlive(pid) {
  * Acquire an atomic singleton lock file for the daemon process.
  * Recovers automatically from stale locks left by a dead process.
  */
+function readReapToken(reapFile) {
+	const parsed = readJsonSafe(reapFile)
+	return typeof parsed?.token === 'string' && parsed.token ? parsed.token : null
+}
+
+export function ownsReapLock(reapFile, token) {
+	if (!reapFile || !token) return false
+	return readReapToken(reapFile) === token
+}
+
+export function releaseReapLock(reapFile, token) {
+	if (!ownsReapLock(reapFile, token)) return false
+	removeFileSafe(reapFile)
+	return true
+}
+
 function tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs }) {
+	const token = `${pid}:${randomBytes(12).toString('hex')}`
 	for (let i = 0; i < 2; i += 1) {
 		try {
 			const fd = openSync(reapFile, 'wx', 0o600)
 			try {
-				writeFileSync(fd, `${pid}\n`, 'utf8')
+				writeFileSync(fd, `${JSON.stringify({ pid, token, atMs: now })}\n`, 'utf8')
 			} finally {
 				closeSync(fd)
 			}
-			return true
+			return token
 		} catch (error) {
-			if (error?.code !== 'EEXIST') return false
+			if (error?.code !== 'EEXIST') return null
 			try {
 				const st = statSync(reapFile)
 				if (now - st.mtimeMs >= corruptGraceMs) {
-					removeFileSafe(reapFile)
+					const staleToken = readReapToken(reapFile)
+					// Only remove stale .reap if it still carries the same token/inode.
+					try {
+						const st2 = statSync(reapFile)
+						if (st2.ino === st.ino && st2.dev === st.dev && readReapToken(reapFile) === staleToken) {
+							removeFileSafe(reapFile)
+						}
+					} catch { /* vanished */ }
 					continue
 				}
 			} catch {
 				continue
 			}
-			return false
+			return null
 		}
 	}
-	return false
+	return null
+}
+
+export function safeUnlinkDeadLock(lockFile, reapFile, reapToken, { expectedRaw, expectedIno, expectedDev }) {
+	if (!ownsReapLock(reapFile, reapToken)) return false
+	try {
+		const currentStat = statSync(lockFile)
+		const currentRaw = readFileSync(lockFile, 'utf8')
+		if (currentStat.ino !== expectedIno || currentStat.dev !== expectedDev || currentRaw !== expectedRaw) {
+			return false
+		}
+		if (!ownsReapLock(reapFile, reapToken)) return false
+		removeFileSafe(lockFile)
+		return true
+	} catch {
+		return false
+	}
 }
 
 export function acquireSingletonLock(lockFile, {
@@ -165,34 +205,46 @@ export function acquireSingletonLock(lockFile, {
 			if (error?.code !== 'EEXIST') {
 				return { ok: false, error: `lock-failed:${error?.code ?? error?.message ?? 'unknown'}` }
 			}
-			// Coordinate stale-lock eviction through a short-lived `.reap` lock so two
-			// contenders can never unlink a third winner's freshly acquired lock.
-			const gotReap = tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs })
-			if (!gotReap) {
+			// Coordinate stale-lock eviction through a token-owned `.reap` lock so a
+			// paused or contending reaper can never unlink a winner's fresh lock or `.reap`.
+			const reapToken = tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs })
+			if (!reapToken) {
 				sleepSyncMs(15)
 				continue
 			}
 			try {
-				const existing = readJsonSafe(lockFile)
+				let st
+				let raw
+				try {
+					st = statSync(lockFile)
+					raw = readFileSync(lockFile, 'utf8')
+				} catch {
+					continue
+				}
+				let existing = null
+				try { existing = JSON.parse(raw) } catch { existing = null }
 				const existingPid = Number(existing?.pid)
 				if (Number.isInteger(existingPid) && existingPid > 0) {
 					if (isPidAlive(existingPid)) {
 						return { ok: false, error: 'daemon-already-running', existingPid }
 					}
-					removeFileSafe(lockFile)
+					safeUnlinkDeadLock(lockFile, reapFile, reapToken, {
+						expectedRaw: raw,
+						expectedIno: st.ino,
+						expectedDev: st.dev,
+					})
 					continue
 				}
-				try {
-					const st = statSync(lockFile)
-					if (now - st.mtimeMs < corruptGraceMs) {
-						return { ok: false, error: 'daemon-already-running', pending: true }
-					}
-				} catch {
-					continue
+				if (now - st.mtimeMs < corruptGraceMs) {
+					return { ok: false, error: 'daemon-already-running', pending: true }
 				}
-				removeFileSafe(lockFile)
+				safeUnlinkDeadLock(lockFile, reapFile, reapToken, {
+					expectedRaw: raw,
+					expectedIno: st.ino,
+					expectedDev: st.dev,
+				})
 			} finally {
-				removeFileSafe(reapFile)
+				releaseReapLock(reapFile, reapToken)
 			}
 		}
 	}

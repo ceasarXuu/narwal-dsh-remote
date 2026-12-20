@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { statSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,8 +41,10 @@ import {
 import {
 	acquireSingletonLock,
 	readShutdownMarker,
+	releaseReapLock,
 	releaseSingletonLock,
 	resolveDaemonPaths,
+	safeUnlinkDeadLock,
 	writeShutdownMarker,
 } from '../daemon/paths.js'
 import { buildTrayModel, renderTrayStatusText } from '../daemon/tray-model.js'
@@ -413,6 +415,36 @@ test('dsh-launcher: missing executable, async spawn ENOENT, env sanitize, and se
 	})
 	assert.equal(foundRealDsh.running, true)
 	assert.equal(foundRealDsh.pid, 7777)
+
+	// Windows tasklist must also exclude both selfPid and another Electron-hosted daemon PID.
+	const winFound = await probeDshProcess({
+		platform: 'win32',
+		selfPid: 5555,
+		isPidAlive: () => true,
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'tasklist') {
+				return {
+					stdout: [
+						'"DeepSeek Harness.exe","5555","Console","1","100,000 K"',
+						'"DeepSeek Harness.exe","6666","Console","1","90,000 K"',
+						'"DeepSeek Harness.exe","8888","Console","1","250,000 K"',
+					].join('\r\n'),
+				}
+			}
+			if (cmd === 'powershell.exe') {
+				const joined = args.join(' ')
+				if (joined.includes('ProcessId=6666')) {
+					return { stdout: '"C:\\DSH\\DeepSeek Harness.exe" "C:\\pkg\\narwal-dsh-remote\\daemon\\cli.js" start --foreground\r\n' }
+				}
+				if (joined.includes('ProcessId=8888')) {
+					return { stdout: '"C:\\DSH\\DeepSeek Harness.exe"\r\n' }
+				}
+			}
+			return { stdout: '' }
+		}),
+	})
+	assert.equal(winFound.running, true)
+	assert.equal(winFound.pid, 8888)
 })
 
 test('tray: macOS missing swiftc logs actionable warning and degrades headless', async t => {
@@ -480,6 +512,35 @@ test('paths: singleton lock blocks live duplicate daemon and reclaims stale lock
 		corruptGraceMs: 5_000,
 	})
 	assert.equal(recovered.ok, true)
+	assert.equal(existsSync(`${lockFile}.reap`), false)
+
+	// Paused reaper with stale token must NOT unlink another winner's lock or .reap.
+	const currentRaw = readFileSync(lockFile, 'utf8')
+	const currentStat = statSync(lockFile)
+	writeFileSync(`${lockFile}.reap`, JSON.stringify({ pid: 4001, token: 'new-token' }), 'utf8')
+	assert.equal(
+		safeUnlinkDeadLock(lockFile, `${lockFile}.reap`, 'stale-token', {
+			expectedRaw: currentRaw,
+			expectedIno: currentStat.ino,
+			expectedDev: currentStat.dev,
+		}),
+		false,
+	)
+	assert.equal(releaseReapLock(`${lockFile}.reap`, 'stale-token'), false)
+	assert.equal(existsSync(lockFile), true)
+	assert.equal(existsSync(`${lockFile}.reap`), true)
+
+	// Content mismatch even with valid token must also refuse to unlink.
+	assert.equal(
+		safeUnlinkDeadLock(lockFile, `${lockFile}.reap`, 'new-token', {
+			expectedRaw: '{"pid":999}',
+			expectedIno: currentStat.ino,
+			expectedDev: currentStat.dev,
+		}),
+		false,
+	)
+	assert.equal(existsSync(lockFile), true)
+	assert.equal(releaseReapLock(`${lockFile}.reap`, 'new-token'), true)
 	assert.equal(existsSync(`${lockFile}.reap`), false)
 	releaseSingletonLock(lockFile, { pid: 3001 })
 })

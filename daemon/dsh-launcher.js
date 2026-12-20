@@ -123,7 +123,17 @@ export async function probeDshProcess({
 	}
 
 	const isDaemonCommandLine = async (pid) => {
+		if (!Number.isInteger(pid) || pid <= 0) return false
 		try {
+			if (platform === 'win32') {
+				const { stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
+					'-NoProfile',
+					'-NonInteractive',
+					'-Command',
+					`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+				])
+				return DAEMON_CMD_PATTERN.test(stdout)
+			}
 			const { stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args='])
 			return DAEMON_CMD_PATTERN.test(stdout)
 		} catch {
@@ -153,6 +163,7 @@ export async function probeDshProcess({
 				const match = line.match(/"[^"]+","(\d+)"/)
 				const pid = match ? Number(match[1]) : null
 				if (pid !== null && !isCandidate(pid)) continue
+				if (pid !== null && await isDaemonCommandLine(pid)) continue
 				return { running: true, pid: isCandidate(pid) ? pid : null, source: 'tasklist' }
 			}
 		} catch { /* not running or tasklist unavailable */ }
