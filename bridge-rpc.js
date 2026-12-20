@@ -8,9 +8,9 @@ import { readGitHubProjects, readWorkspaceBranches } from './github-projects.js'
 import { REMOTE_TERMINAL_METHODS } from './remote-terminal.js'
 import { listDesktopDirectory } from './workspace-fs.js'
 import { LIVE_ACTIVITY_METHODS } from './live-activities.js'
-import { isBillingCode } from './relay-billing.js'
+import { billingUnavailable, isBillingCode } from './relay-billing.js'
 import {
-	artifactReadMeter, assertBusinessAccessAsync, chargeMaidAvatarRelay, chargeTerminalRelayStrict, contentBytes,
+	artifactReadMeter, assertBusinessAccessAsync, chargeMaidAvatarRelay, chargeReadAloudRelay, chargeTerminalRelayStrict, contentBytes,
 	ensureBillingSynced, isRelayTransport, legacyAttachmentMeter, relayBusinessBypass,
 } from './relay-billing-transfer.js'
 import { prepareBillingRoute } from './relay-billing-route.js'
@@ -134,11 +134,12 @@ export function handleDeviceFrame(bridge, device, text) {
 		const task = device.streams.get(id)
 		if (task) {
 			device.streams.delete(id)
+			task.markUnsubscribed?.()
 			bridge.disposeStream(device, id, task)
 			task.compactor?.cancel()
 			task.gap?.cancel()
 			bridge.send(device, { id, done: true })
-		} else if (/^s|^i/.test(id) && typeof request?.id === 'string' && device.pendingUnsub.add(id)) {
+		} else if ((/^s|^i/.test(id) || device.pendingReadAloud?.has(id)) && typeof request?.id === 'string' && device.pendingUnsub.add(id)) {
 			/* runStream 的 subscribe 若在展开中:未登记完成也提前记录,以免泄漏 */
 			bridge.send(device, { id, done: true })
 		}
@@ -645,6 +646,11 @@ export function handleDeviceFrame(bridge, device, text) {
 			.catch(error => sendResult({ id, ok: false, error: { code: error?.code ?? 'narwal/code-review', message: error?.message ?? 'Code review request failed.', details: error?.details ?? {} } }))
 		return
 	}
+	if (ns === 'readAloud' && isRelayTransport(device)) {
+		const err = { code: 'narwal/read-aloud-unavailable', message: 'Relay 通道下请使用可计量的语音朗读入口。' }
+		sendResult({ id, ok: false, error: err })
+		return
+	}
 	if (ns === 'narwal' && READ_ALOUD_METHODS.has(method)) {
 		if (!device.peer || device.tokenId === 'relay') {
 			sendResult({ id, ok: true, value: { kind: 'unavailable', reason: 'not-supported' } })
@@ -747,19 +753,69 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		delete request.assistantStream
 		streamArgs = { ...streamArgs, request }
 	}
+	if (ns === 'readAloud' && isRelayTransport(device)) {
+		bridge.send(device, { id, ok: false, error: { code: 'narwal/read-aloud-unavailable', message: 'Relay 通道下请使用可计量的语音朗读入口。' } })
+		return
+	}
 	if (ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD && (!device.peer || device.tokenId === 'relay')) {
 		bridge.send(device, { id, ok: false, error: { code: 'narwal/read-aloud-unavailable', message: '当前连接不支持语音朗读。' } })
 		return
 	}
+	const isReadAloudStream = ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD
+	let readAloudUnsubscribed = false
+	if (isReadAloudStream) {
+		if (!device.pendingReadAloud) device.pendingReadAloud = new Set()
+		device.pendingReadAloud.add(id)
+	}
+	const readAloudCancelled = () => (
+		readAloudUnsubscribed
+		|| bridge.stopping
+		|| bridge.devices.get(device.sessionId) !== device
+		|| device.disposed
+		|| !device.active
+		|| device.activityRevision !== revision
+		|| device.pendingUnsub.has(id)
+	)
 	try {
+		if (isReadAloudStream && isRelayTransport(device)) {
+			if (readAloudCancelled()) {
+				device.pendingUnsub.delete(id)
+				device.pendingReadAloud?.delete(id)
+				bridge.send(device, { id, done: true })
+				return
+			}
+			const billing = await assertBusinessAccessAsync(bridge, device, { requireCommercial: true })
+			if (readAloudCancelled()) {
+				device.pendingUnsub.delete(id)
+				device.pendingReadAloud?.delete(id)
+				bridge.send(device, { id, done: true })
+				return
+			}
+			if (!billing) throw billingUnavailable('billing-unconfigured')
+			billing.assertQuota?.(device.tokenId, 1)
+			if (readAloudCancelled()) {
+				device.pendingUnsub.delete(id)
+				device.pendingReadAloud?.delete(id)
+				bridge.send(device, { id, done: true })
+				return
+			}
+		}
 		handle = ns === 'narwal' && method === 'userQuestionEvents'
 			? bridge.deps.openQuestionEvents(device)
-			: ns === 'narwal' && method === READ_ALOUD_STREAM_METHOD
+			: isReadAloudStream
 				? await openReadAloudStream(bridge, device, streamArgs, {
-					isCancelled: () => bridge.stopping || device.disposed || !device.active || device.activityRevision !== revision,
+					isCancelled: readAloudCancelled,
+					onBytes: bytes => chargeReadAloudRelay(bridge, device, bytes, { isCancelled: readAloudCancelled }),
 				})
 				: await bridge.deps.stream({ namespace: ns, method, args: streamArgs, peer: device.peer })
 	} catch (error) {
+		if (isReadAloudStream) {
+			device.pendingReadAloud?.delete(id)
+			if (readAloudCancelled()) {
+				device.pendingUnsub.delete(id)
+				return
+			}
+		}
 		if (device.activityRevision !== revision) return
 		bridge.send(device, {
 			id,
@@ -773,6 +829,7 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 		return
 	}
 	const iterator = handle?.[Symbol.asyncIterator]?.()
+	if (isReadAloudStream) device.pendingReadAloud?.delete(id)
 	if (device.disposed || device.activityRevision !== revision) {
 		bridge.disposeStream(device, id, { iterator, handle })
 		return
@@ -801,7 +858,11 @@ async function runStream(bridge, device, id, ns, method, args, revision) {
 			if (typeof hostHandle?.dispose === 'function') return hostHandle.dispose.apply(hostHandle, disposeArgs)
 		},
 	}
-	const task = { iterator, handle: bridgeHandle }
+	const task = {
+		iterator,
+		handle: bridgeHandle,
+		...(isReadAloudStream ? { markUnsubscribed: () => { readAloudUnsubscribed = true } } : {}),
+	}
 	/* 延迟发送（合帧/终态等待）统一校验设备归属、活动修订与当前 task。 */
 	const emitItem = item => {
 		if (bridge.devices.get(device.sessionId) !== device) return

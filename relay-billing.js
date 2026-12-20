@@ -475,9 +475,14 @@ export class RelayBilling {
 		return this.#settleRecord(found.context, found.reservation, found.reservation.watermark, { final: true })
 	}
 
-	async charge({ pairId, direction, bytes, kind = 'preview', operationId: requested }) {
+	async charge({ pairId, direction, bytes, kind = 'preview', operationId: requested, isCancelled = null }) {
 		if (!isCount(bytes) || bytes === 0) return null
+		if (isCancelled?.()) return null
 		const reservation = await this.reserve({ pairId, direction, bytes, kind, operationId: requested })
+		if (isCancelled?.()) {
+			await this.release({ pairId, operationId: reservation.operationId }).catch(() => {})
+			return null
+		}
 		if (reservation.limitBytes < bytes) {
 			await this.release({ pairId, operationId: reservation.operationId }).catch(() => {})
 			throw businessQuotaExhausted(this.#current(pairId)?.snapshot)

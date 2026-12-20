@@ -17,6 +17,8 @@ import {
 	validatePlanArgs,
 	validateSynthesizeArgs,
 } from '../read-aloud.js'
+import { handleDeviceFrame } from '../bridge-rpc.js'
+import { BILLING_CODES, businessQuotaExhausted } from '../relay-billing.js'
 
 function makeAsyncStream(items, { onDispose, onReturn } = {}) {
 	let index = 0
@@ -448,4 +450,374 @@ test('transcodePcmToM4a smoke test with real afconvert produces compact M4A on m
 	assert.ok(Buffer.isBuffer(m4a) && m4a.length > 0, 'm4a buffer should be non-empty')
 	assert.ok(m4a.length < pcm.length / 4, `expected compact M4A (<${pcm.length / 4}), got ${m4a.length}`)
 	assert.equal(m4a.subarray(4, 8).toString('ascii'), 'ftyp')
+})
+
+test('mapReadAloudError preserves structured billing errors verbatim', () => {
+	const err = businessQuotaExhausted(null, 500_000_000)
+	const mapped = mapReadAloudError(err)
+	assert.equal(mapped.code, BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED)
+	assert.equal(mapped.message, err.message)
+	assert.deepEqual(mapped.details, err.details)
+})
+
+function makeBridgeForReadAloud({ transport, billing, onStream }) {
+	const sent = []
+	const device = {
+		sessionId: 'dev-1',
+		tokenId: 'pair-1',
+		peer: 'peer-1',
+		transport,
+		active: true,
+		disposed: false,
+		activityRevision: 1,
+		streams: new Map(),
+		pendingUnsub: new Set(),
+	}
+	const bridge = {
+		stopping: false,
+		billing,
+		devices: new Map([[device.sessionId, device]]),
+		deps: {
+			stream: onStream,
+		},
+		send(_dev, frame) {
+			sent.push(frame)
+		},
+		disposeStream(_dev, _id, task) {
+			task?.handle?.dispose?.()
+		},
+	}
+	return { bridge, device, sent }
+}
+
+async function waitFor(predicate, timeoutMs = 1500) {
+	const start = Date.now()
+	while (!predicate()) {
+		if (Date.now() - start > timeoutMs) throw new Error('waitFor timeout')
+		await new Promise(resolve => setTimeout(resolve, 10))
+	}
+}
+
+test('bridge-rpc read-aloud stays unmetered on direct LAN transport', async () => {
+	let billingCalls = 0
+	const billing = {
+		snapshot: () => ({ plan: 'free', canRelay: false }),
+		isLegacy: () => false,
+		assertBusiness: () => { billingCalls += 1 },
+		assertQuota: () => { billingCalls += 1 },
+		reserve: async () => { billingCalls += 1; return { operationId: 'op', limitBytes: 1000 } },
+		charge: async () => { billingCalls += 1 },
+	}
+	const pcm = Buffer.alloc(400)
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: undefined,
+		billing,
+		onStream: async () => makeAsyncStream([{ pcm: pcm.toString('base64') }]),
+	})
+	handleDeviceFrame(bridge, device, JSON.stringify({
+		id: 'ra-lan',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	}))
+	await waitFor(() => sent.some(f => f.done === true || f.ok === false))
+	assert.equal(billingCalls, 0)
+	assert.equal(sent.at(-1).done, true)
+	assert.ok(sent.some(f => f.item?.type === 'audio' && f.item.bytes === 400))
+})
+
+test('bridge-rpc read-aloud fails fast on Relay when business quota is exhausted', async () => {
+	let upstreamCalled = 0
+	const billing = {
+		snapshot: () => ({ plan: 'plus', canRelay: true }),
+		isLegacy: () => false,
+		assertBusiness: () => {},
+		assertQuota: () => { throw businessQuotaExhausted({ plan: 'plus' }, 500_000_000) },
+		reserve: async () => { throw new Error('should not reserve') },
+		charge: async () => { throw new Error('should not charge') },
+	}
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing,
+		onStream: async () => {
+			upstreamCalled += 1
+			return makeAsyncStream([])
+		},
+	})
+	handleDeviceFrame(bridge, device, {
+		id: 'ra-exhaust',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => sent.length > 0)
+	assert.equal(upstreamCalled, 0)
+	assert.equal(sent[0].ok, false)
+	assert.equal(sent[0].error.code, BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED)
+})
+
+test('bridge-rpc read-aloud charges exact streamed WAV bytes on Relay and aborts mid-stream on exhaustion', async () => {
+	const charged = []
+	let remaining = 600
+	const billing = {
+		snapshot: () => ({ plan: 'plus', canRelay: true, usage: { limitBytes: 600 } }),
+		isLegacy: () => false,
+		usage: () => ({ limitBytes: 600, effectiveUsedBytes: 600 - remaining }),
+		assertBusiness: () => {},
+		assertQuota: (_pairId, bytes) => {
+			if (bytes > remaining) throw businessQuotaExhausted({ plan: 'plus', usage: { limitBytes: 600 } }, 600 - remaining)
+		},
+		reserve: async () => ({ operationId: 'op', limitBytes: remaining }),
+		charge: async ({ pairId, direction, bytes, kind }) => {
+			if (bytes > remaining) throw businessQuotaExhausted({ plan: 'plus', usage: { limitBytes: 600 } }, 600 - remaining)
+			remaining -= bytes
+			charged.push({ pairId, direction, bytes, kind })
+		},
+	}
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing,
+		onStream: async () => makeAsyncStream([
+			{ pcm: Buffer.alloc(400).toString('base64') },
+			{ pcm: Buffer.alloc(400).toString('base64') },
+		]),
+	})
+	handleDeviceFrame(bridge, device, {
+		id: 'ra-mid',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => sent.some(f => f.done === true || f.ok === false))
+	assert.deepEqual(charged, [{ pairId: 'pair-1', direction: 'down', bytes: 400, kind: 'readAloud' }])
+	const audioFrames = sent.filter(f => f.item?.type === 'audio')
+	assert.equal(audioFrames.length, 1, 'uncharged second chunk must not be yielded')
+	assert.equal(sent.at(-1).ok, false)
+	assert.equal(sent.at(-1).error.code, BILLING_CODES.BUSINESS_QUOTA_EXHAUSTED)
+	assert.equal(sent.at(-1).error.details.usedBytes, 400)
+	assert.equal(sent.at(-1).error.details.limitBytes, 600)
+})
+
+test('bridge-rpc read-aloud stays unmetered on Tailscale direct and blocks generic readAloud/* on Relay', async () => {
+	let billingCalls = 0
+	const billing = {
+		snapshot: () => ({ plan: 'free', canRelay: false }),
+		isLegacy: () => false,
+		assertBusiness: () => { billingCalls += 1 },
+		assertQuota: () => { billingCalls += 1 },
+		reserve: async () => { billingCalls += 1; return { operationId: 'op', limitBytes: 1000 } },
+		charge: async () => { billingCalls += 1 },
+	}
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: 'tailscale',
+		billing,
+		onStream: async () => makeAsyncStream([{ pcm: Buffer.alloc(200).toString('base64') }]),
+	})
+	handleDeviceFrame(bridge, device, {
+		id: 'ra-ts',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => sent.some(f => f.done === true || f.ok === false))
+	assert.equal(billingCalls, 0)
+	assert.equal(sent.at(-1).done, true)
+
+	// Generic readAloud/* bypass blocked on Relay (both unary and stream)
+	let upstreamCalls = 0
+	const relay = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing,
+		onStream: async () => { upstreamCalls += 1; return makeAsyncStream([]) },
+	})
+	handleDeviceFrame(relay.bridge, relay.device, {
+		id: 'bypass-unary',
+		ns: 'readAloud',
+		method: 'plan',
+		args: {},
+	})
+	handleDeviceFrame(relay.bridge, relay.device, {
+		id: 'bypass-stream',
+		ns: 'readAloud',
+		method: 'synthesize',
+		stream: true,
+		args: {},
+	})
+	await waitFor(() => relay.sent.length === 2)
+	assert.equal(upstreamCalls, 0)
+	assert.equal(relay.sent[0].ok, false)
+	assert.equal(relay.sent[0].error.code, 'narwal/read-aloud-unavailable')
+	assert.equal(relay.sent[1].ok, false)
+	assert.equal(relay.sent[1].error.code, 'narwal/read-aloud-unavailable')
+})
+
+test('bridge-rpc read-aloud fails closed when Relay billing is unconfigured or legacy', async () => {
+	let upstreamCalls = 0
+	const noBilling = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing: undefined,
+		onStream: async () => { upstreamCalls += 1; return makeAsyncStream([]) },
+	})
+	handleDeviceFrame(noBilling.bridge, noBilling.device, {
+		id: 'ra-unconf',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => noBilling.sent.length === 1)
+	assert.equal(upstreamCalls, 0)
+	assert.equal(noBilling.sent[0].ok, false)
+	assert.equal(noBilling.sent[0].error.code, BILLING_CODES.UNAVAILABLE)
+
+	const legacyBilling = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing: {
+			isLegacy: () => true,
+			snapshot: () => null,
+			assertBusiness: () => {},
+			assertQuota: () => {},
+			reserve: async () => { throw new Error('unexpected') },
+			charge: async () => { throw new Error('unexpected') },
+		},
+		onStream: async () => { upstreamCalls += 1; return makeAsyncStream([]) },
+	})
+	handleDeviceFrame(legacyBilling.bridge, legacyBilling.device, {
+		id: 'ra-legacy',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => legacyBilling.sent.length === 1)
+	assert.equal(upstreamCalls, 0)
+	assert.equal(legacyBilling.sent[0].ok, false)
+	assert.equal(legacyBilling.sent[0].error.code, BILLING_CODES.UNAVAILABLE)
+})
+
+test('bridge-rpc read-aloud cancels cleanly during billing wait without starting synthesis', async () => {
+	let releaseSync
+	let upstreamCalls = 0
+	const billing = {
+		snapshot: () => null,
+		isLegacy: () => false,
+		waitSync: () => new Promise(resolve => { releaseSync = resolve }),
+		assertBusiness: () => {},
+		assertQuota: () => {},
+		reserve: async () => ({ operationId: 'op', limitBytes: 10_000 }),
+		charge: async () => {},
+	}
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing,
+		onStream: async () => { upstreamCalls += 1; return makeAsyncStream([]) },
+	})
+	handleDeviceFrame(bridge, device, {
+		id: 'ra-cancel-sync',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => typeof releaseSync === 'function')
+	handleDeviceFrame(bridge, device, { id: 'ra-cancel-sync', unsubscribe: true })
+	releaseSync()
+	await new Promise(resolve => setTimeout(resolve, 25))
+	assert.equal(upstreamCalls, 0)
+	assert.equal(sent.at(-1).done, true)
+})
+
+test('bridge-rpc read-aloud charges exact M4A bytes on Relay and releases instead of settling if cancelled in-flight', async () => {
+	const charged = []
+	const m4aPayload = Buffer.from('00000018ftypM4Atestaudio')
+	const billing = {
+		snapshot: () => ({ plan: 'pro', canRelay: true }),
+		isLegacy: () => false,
+		usage: () => ({ limitBytes: 10_000, effectiveUsedBytes: 0 }),
+		assertBusiness: () => {},
+		assertQuota: () => {},
+		reserve: async () => ({ operationId: 'op', limitBytes: 10_000 }),
+		charge: async ({ pairId, direction, bytes, kind }) => {
+			charged.push({ pairId, direction, bytes, kind })
+		},
+	}
+	// Verify openReadAloudStream invokes onBytes with exact M4A output length (not PCM input length)
+	const pcm = Buffer.alloc(1600)
+	const stream = await openReadAloudStream(
+		{ deps: { stream: async () => makeAsyncStream([{ pcm: pcm.toString('base64') }]) } },
+		{ peer: 'p', transport: 'relay' },
+		{ sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10 },
+		{
+			transcodePcmToM4a: async () => m4aPayload,
+			onBytes: bytes => billing.charge({ pairId: 'pair-m4a', direction: 'down', bytes, kind: 'readAloud' }),
+		},
+	)
+	const frames = []
+	for await (const frame of stream) frames.push(frame)
+	assert.deepEqual(charged, [{ pairId: 'pair-m4a', direction: 'down', bytes: m4aPayload.length, kind: 'readAloud' }])
+	assert.equal(frames.find(f => f.type === 'audio-start').format, 'm4a')
+
+	// Verify RelayBilling.charge releases instead of settling when cancelled during reserve()
+	const { RelayBilling } = await import('../relay-billing.js')
+	let settled = 0
+	let released = 0
+	let cancelled = false
+	const fakeBilling = Object.create(RelayBilling.prototype)
+	fakeBilling.reserve = async () => { cancelled = true; return { operationId: 'op-cancel', limitBytes: 1000 } }
+	fakeBilling.settle = async () => { settled += 1 }
+	fakeBilling.release = async () => { released += 1 }
+	const res = await RelayBilling.prototype.charge.call(fakeBilling, {
+		pairId: 'pair-c',
+		direction: 'down',
+		bytes: 500,
+		kind: 'readAloud',
+		isCancelled: () => cancelled,
+	})
+	assert.equal(res, null)
+	assert.equal(settled, 0)
+	assert.equal(released, 1)
+})
+
+test('bridge-rpc registered read-aloud stream releases reservation with zero settled bytes on unsubscribe mid-reserve', async () => {
+	const { RelayBilling } = await import('../relay-billing.js')
+	let releaseReserve
+	let settled = 0
+	let released = 0
+	const billing = {
+		snapshot: () => ({ plan: 'pro', canRelay: true }),
+		isLegacy: () => false,
+		usage: () => ({ limitBytes: 10_000, effectiveUsedBytes: 0 }),
+		assertBusiness: () => {},
+		assertQuota: () => {},
+		reserve: () => new Promise(resolve => {
+			releaseReserve = () => resolve({ operationId: 'op-mid', limitBytes: 10_000 })
+		}),
+		settle: async () => { settled += 1 },
+		release: async () => { released += 1 },
+	}
+	billing.charge = RelayBilling.prototype.charge.bind(billing)
+	const { bridge, device, sent } = makeBridgeForReadAloud({
+		transport: 'relay',
+		billing,
+		onStream: async () => makeAsyncStream([{ pcm: Buffer.alloc(400).toString('base64') }]),
+	})
+	handleDeviceFrame(bridge, device, {
+		id: 'ra-unsub-mid',
+		ns: 'narwal',
+		method: 'synthesizeReadAloud',
+		stream: true,
+		args: { sessionId: 's1', messageId: 'm1', seq: 1, voice: 'stella', start: 0, end: 10, format: 'wav' },
+	})
+	await waitFor(() => typeof releaseReserve === 'function')
+	handleDeviceFrame(bridge, device, { id: 'ra-unsub-mid', unsubscribe: true })
+	releaseReserve()
+	await new Promise(resolve => setTimeout(resolve, 30))
+	assert.equal(settled, 0)
+	assert.equal(released, 1)
+	assert.equal(sent.filter(f => f.item?.type === 'audio').length, 0)
+	assert.equal(sent.at(-1).done, true)
 })
