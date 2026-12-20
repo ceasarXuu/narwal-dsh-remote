@@ -164,6 +164,8 @@ function tryAcquireReapLock(reapFile, { now, pid, corruptGraceMs }) {
 	return null
 }
 
+// Pure-Node POSIX boundary: Node `fs` exposes no atomic `unlink_if_inode_matches` syscall,
+// so OS scheduler policies (launchd KeepAlive / schtasks IgnoreNew) + `.reap` token/inode/content checks provide defense-in-depth.
 export function safeUnlinkDeadLock(lockFile, reapFile, reapToken, { expectedRaw, expectedIno, expectedDev }) {
 	if (!ownsReapLock(reapFile, reapToken)) return false
 	try {

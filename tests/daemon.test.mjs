@@ -445,6 +445,24 @@ test('dsh-launcher: missing executable, async spawn ENOENT, env sanitize, and se
 	})
 	assert.equal(winFound.running, true)
 	assert.equal(winFound.pid, 8888)
+
+	// Reused Electron-daemon PID in expectedPid AND status.json must be ignored.
+	writeFileSync(statusFile, JSON.stringify({ ok: true, pid: 6667 }))
+	const ignoredReused = await probeDshProcess({
+		platform: 'darwin',
+		statusFile,
+		expectedPid: 6666,
+		selfPid: 5555,
+		isPidAlive: () => true,
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'ps' && (args.includes('6666') || args.includes('6667'))) {
+				return { stdout: '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness /pkg/narwal-dsh-remote/daemon/cli.js start\n' }
+			}
+			if (cmd === 'pgrep') return { stdout: '' }
+			return { stdout: '' }
+		}),
+	})
+	assert.equal(ignoredReused.running, false)
 })
 
 test('tray: macOS missing swiftc logs actionable warning and degrades headless', async t => {

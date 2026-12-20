@@ -108,20 +108,6 @@ export async function probeDshProcess({
 	// Never mistake the daemon itself (e.g. running under Electron with ELECTRON_RUN_AS_NODE=1) for DSH.
 	const isCandidate = pid => Number.isInteger(pid) && pid > 0 && pid !== selfPid
 
-	// 1. Fast path: previously tracked PID
-	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && isPidAlive(expectedPid)) {
-		return { running: true, pid: expectedPid, source: 'tracked-pid' }
-	}
-
-	// 2. Plugin status.json PID
-	if (statusFile) {
-		const status = readJsonSafe(statusFile)
-		const statusPid = Number(status?.pid)
-		if (isCandidate(statusPid) && isPidAlive(statusPid)) {
-			return { running: true, pid: statusPid, source: 'status-json' }
-		}
-	}
-
 	const isDaemonCommandLine = async (pid) => {
 		if (!Number.isInteger(pid) || pid <= 0) return false
 		try {
@@ -138,6 +124,22 @@ export async function probeDshProcess({
 			return DAEMON_CMD_PATTERN.test(stdout)
 		} catch {
 			return false
+		}
+	}
+
+	// 1. Fast path: previously tracked PID (also guard against PID reuse by an Electron daemon).
+	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && isPidAlive(expectedPid)) {
+		if (!(await isDaemonCommandLine(expectedPid))) {
+			return { running: true, pid: expectedPid, source: 'tracked-pid' }
+		}
+	}
+
+	// 2. Plugin status.json PID (also guard against PID reuse by an Electron daemon).
+	if (statusFile) {
+		const status = readJsonSafe(statusFile)
+		const statusPid = Number(status?.pid)
+		if (isCandidate(statusPid) && isPidAlive(statusPid) && !(await isDaemonCommandLine(statusPid))) {
+			return { running: true, pid: statusPid, source: 'status-json' }
 		}
 	}
 
