@@ -456,11 +456,11 @@ test('provision, rotation, real Noise_KK Swift-contract RPCs, forbidden_scope, r
 	const qCustomCalls = fx.invocations.filter(i => i.namespace === 'userQuestions' && i.method === 'answer')
 	assert.deepEqual(qCustomCalls[1].args.answer, { answers: [{ id: 'q-deploy-1', selected: [], custom: 'Go ahead' }] })
 
-	// Unresolved questionId fails closed with question_not_found without invoking userQuestions/answer.
+	// Unresolved questionId (including whitespace-only eventId/callId) fails closed with question_not_found without invoking userQuestions/answer.
 	const answerCountBefore = fx.invocations.filter(i => i.namespace === 'userQuestions' && i.method === 'answer').length
 	const missingQuestionReply = await watchRpc(noise, ws, watchSession, {
 		action: 'watch/reply', requestId: 'req-q-missing', kind: 'question',
-		sessionId: 'sess-1', questionId: 'q-does-not-exist', selectedOptions: ['Yes'],
+		sessionId: 'sess-1', questionId: 'q-does-not-exist', eventId: '   ', callId: '   ', selectedOptions: ['Yes'],
 	})
 	assert.deepEqual(missingQuestionReply, { action: 'watch/reply', ok: false, error: 'question_not_found', requestId: 'req-q-missing' })
 	assert.equal(fx.invocations.filter(i => i.namespace === 'userQuestions' && i.method === 'answer').length, answerCountBefore)

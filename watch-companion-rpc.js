@@ -162,15 +162,16 @@ async function resolveQuestionCallId(bridge, peer, sessionId, questionId) {
 	} catch { return null }
 }
 
+const nonEmptyTrimmed = v => (typeof v === 'string' && v.trim() ? v.trim() : '')
+
 export function buildWatchReplyPayload(request, reqId, resolvedCallId) {
-	const replyId = typeof request.replyId === 'string' && request.replyId.trim() ? request.replyId : reqId
+	const replyId = nonEmptyTrimmed(request.replyId) || reqId
 	if (request.kind === 'prompt') {
 		return { type: 'quickReply', replyId, kind: 'prompt', sessionId: request.sessionId, text: request.text }
 	}
 	if (request.kind === 'question') {
-		const targetCallId = typeof request.eventId === 'string' && request.eventId.trim() ? request.eventId.trim()
-			: typeof request.callId === 'string' && request.callId.trim() ? request.callId.trim()
-				: (resolvedCallId || request.questionId)
+		const targetCallId = nonEmptyTrimmed(request.eventId) || nonEmptyTrimmed(request.callId) || nonEmptyTrimmed(resolvedCallId)
+		if (!targetCallId) return null
 		if (Array.isArray(request.answers)) {
 			return {
 				type: 'quickReply', replyId, kind: 'question',
@@ -284,14 +285,15 @@ export async function handleWatchAction({
 	}
 
 	let resolvedCallId
-	if (request.kind === 'question' && !request.eventId && !request.callId) {
+	if (request.kind === 'question' && !nonEmptyTrimmed(request.eventId) && !nonEmptyTrimmed(request.callId)) {
 		const { peer, dispose } = acquirePeer(bridge, pairId)
 		try { resolvedCallId = await resolveQuestionCallId(bridge, peer, request.sessionId, request.questionId) } finally { dispose?.() }
-		if (!resolvedCallId) {
+		if (!nonEmptyTrimmed(resolvedCallId)) {
 			return { action, ok: false, error: 'question_not_found', ...reqTag }
 		}
 	}
 	const replyPayload = buildWatchReplyPayload(request, reqId, resolvedCallId)
+	if (!replyPayload) return { action, ok: false, error: 'question_not_found', ...reqTag }
 	const handler = quickReplyHandler ?? new QuickReplyHandler(bridge, { now })
 	try {
 		const res = await handler.handle({ payload: replyPayload, pairId, stillPaired, isOpen })
