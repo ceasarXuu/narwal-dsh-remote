@@ -56,6 +56,9 @@
       "optional": true
     }
   },
+  "bin": {
+    "narwal-daemon": "./daemon/cli.js"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -190,7 +193,25 @@
     "relay-access-upgrade.js",
     "vendor/relay-access.mjs",
     "relay-access-transactions.js",
-    "relay-access-revocations.js"
+    "relay-access-revocations.js",
+    "daemon/paths.js",
+    "daemon/lifecycle.js",
+    "daemon/dsh-launcher.js",
+    "daemon/autostart.js",
+    "daemon/ipc.js",
+    "daemon/tray-model.js",
+    "daemon/tray.js",
+    "daemon/tray-macos.swift",
+    "daemon/tray-windows.ps1",
+    "daemon/daemon.js",
+    "daemon/cli.js",
+    "daemon/assets/narwal-tray-16.png",
+    "daemon/assets/narwal-tray-32.png",
+    "daemon/assets/narwal-tray-48.png",
+    "daemon/assets/narwal-tray-64.png",
+    "daemon/assets/narwal-tray-128.png",
+    "daemon/assets/narwal-tray.icns",
+    "daemon/assets/narwal-tray.ico"
   ],
   "dsh": {
     "bundle": {

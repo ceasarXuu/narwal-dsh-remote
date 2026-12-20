@@ -72,6 +72,19 @@ function writeStatus(status) {
 	} catch { /* diagnostics must not stop the bridge */ }
 }
 
+function writePluginDisposeMarker(reason = 'cordis-dispose') {
+	try {
+		const daemonDir = process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon')
+		mkdirSync(daemonDir, { recursive: true, mode: 0o700 })
+		const now = Date.now()
+		writeFileSync(
+			join(daemonDir, 'shutdown-marker.json'),
+			JSON.stringify({ kind: 'plugin-dispose', pid: process.pid, reason, at: new Date(now).toISOString(), atMs: now }, null, 2),
+			{ encoding: 'utf8', mode: 0o600 },
+		)
+	} catch { /* shutdown marker must not block plugin teardown */ }
+}
+
 /**
  * 启动这份运行时。
  *
@@ -361,6 +374,7 @@ export async function apply(ctx, config) {
 
 	return async () => {
 		stopped = true
+		writePluginDisposeMarker('cordis-dispose')
 		clearTimeout(debounce)
 		scheduler?.disarm()
 		watching?.close()

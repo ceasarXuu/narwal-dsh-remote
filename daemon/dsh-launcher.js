@@ -1,0 +1,299 @@
+import { execFile, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { readJsonSafe, writeShutdownMarker } from './paths.js'
+
+export const DEFAULT_BRIDGE_PORT = 48317
+export const MAC_DSH_BUNDLE_ID = 'com.deepseek.dsh'
+export const MAC_DSH_APP_NAME = 'DeepSeek Harness'
+
+export function defaultIsPidAlive(pid) {
+	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
+	try {
+		process.kill(pid, 0)
+		return true
+	} catch (error) {
+		return error?.code === 'EPERM'
+	}
+}
+
+export function detectDshInstallation({
+	platform = process.platform,
+	env = process.env,
+	home = homedir(),
+	exists = existsSync,
+} = {}) {
+	const override = String(env.DSH_APP_PATH ?? '').trim()
+	if (override) {
+		return {
+			platform,
+			found: exists(override),
+			appPath: override,
+			bundleId: platform === 'darwin' ? MAC_DSH_BUNDLE_ID : null,
+			source: 'env:DSH_APP_PATH',
+		}
+	}
+
+	if (platform === 'darwin') {
+		const candidates = [
+			join('/Applications', `${MAC_DSH_APP_NAME}.app`),
+			join(home, 'Applications', `${MAC_DSH_APP_NAME}.app`),
+		]
+		for (const candidate of candidates) {
+			if (exists(candidate)) {
+				return { platform, found: true, appPath: candidate, bundleId: MAC_DSH_BUNDLE_ID, source: 'applications' }
+			}
+		}
+		return { platform, found: false, appPath: candidates[0], bundleId: MAC_DSH_BUNDLE_ID, source: 'default-missing' }
+	}
+
+	if (platform === 'win32') {
+		const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+		const programFiles = env.ProgramFiles || 'C:\\Program Files'
+		const candidates = [
+			join(localAppData, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+			join(programFiles, 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+		]
+		for (const candidate of candidates) {
+			if (exists(candidate)) {
+				return { platform, found: true, appPath: candidate, bundleId: null, source: 'program-files' }
+			}
+		}
+		return { platform, found: false, appPath: candidates[0], bundleId: null, source: 'default-missing' }
+	}
+
+	const linuxCandidates = [
+		join(home, '.local', 'bin', 'dsh'),
+		'/usr/local/bin/dsh',
+		'/usr/bin/dsh',
+	]
+	for (const candidate of linuxCandidates) {
+		if (exists(candidate)) {
+			return { platform, found: true, appPath: candidate, bundleId: null, source: 'path' }
+		}
+	}
+	return { platform, found: false, appPath: 'dsh', bundleId: null, source: 'default-missing' }
+}
+
+function execFileAsync(runExecFile, cmd, args, options = {}) {
+	return new Promise((resolve, reject) => {
+		runExecFile(cmd, args, { encoding: 'utf8', timeout: 4000, ...options }, (error, stdout, stderr) => {
+			if (error) reject(Object.assign(error, { stdout, stderr }))
+			else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
+		})
+	})
+}
+
+export async function probeDshProcess({
+	platform = process.platform,
+	statusFile,
+	expectedPid = null,
+	isPidAlive = defaultIsPidAlive,
+	runExecFile = execFile,
+} = {}) {
+	// 1. Fast path: previously tracked PID
+	if (typeof expectedPid === 'number' && expectedPid > 0 && isPidAlive(expectedPid)) {
+		return { running: true, pid: expectedPid, source: 'tracked-pid' }
+	}
+
+	// 2. Plugin status.json PID
+	if (statusFile) {
+		const status = readJsonSafe(statusFile)
+		const statusPid = Number(status?.pid)
+		if (Number.isInteger(statusPid) && statusPid > 0 && isPidAlive(statusPid)) {
+			return { running: true, pid: statusPid, source: 'status-json' }
+		}
+	}
+
+	// 3. OS process scan fallback
+	if (platform === 'darwin') {
+		try {
+			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-x', MAC_DSH_APP_NAME])
+			const pid = stdout.split(/\s+/).map(v => Number(v)).find(n => Number.isInteger(n) && n > 0)
+			if (pid) return { running: true, pid, source: 'pgrep' }
+		} catch { /* not running or pgrep unavailable */ }
+	} else if (platform === 'win32') {
+		try {
+			const { stdout } = await execFileAsync(
+				runExecFile,
+				'tasklist',
+				['/FI', 'IMAGENAME eq DeepSeek Harness.exe', '/FO', 'CSV', '/NH'],
+			)
+			const line = stdout.split(/\r?\n/).find(l => /DeepSeek Harness\.exe/i.test(l))
+			if (line) {
+				const match = line.match(/"[^"]+","(\d+)"/)
+				const pid = match ? Number(match[1]) : null
+				return { running: true, pid: Number.isInteger(pid) && pid > 0 ? pid : null, source: 'tasklist' }
+			}
+		} catch { /* not running or tasklist unavailable */ }
+	} else {
+		try {
+			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-f', 'deepseek-harness|DeepSeek Harness'])
+			const pid = stdout.split(/\s+/).map(v => Number(v)).find(n => Number.isInteger(n) && n > 0)
+			if (pid) return { running: true, pid, source: 'pgrep' }
+		} catch { /* not running */ }
+	}
+
+	return { running: false, pid: null, source: 'none' }
+}
+
+export async function probePluginHealth({
+	port = DEFAULT_BRIDGE_PORT,
+	statusFile = null,
+	fetchImpl = globalThis.fetch,
+	timeoutMs = 2500,
+} = {}) {
+	const status = statusFile ? readJsonSafe(statusFile) : null
+	if (typeof fetchImpl !== 'function') {
+		return {
+			healthy: Boolean(status?.ok),
+			reachable: false,
+			port,
+			version: status?.version ?? null,
+			deviceName: null,
+			deviceCount: 0,
+			devices: [],
+			encryptedPairing: null,
+			dshVersion: null,
+			update: status?.update ?? null,
+		}
+	}
+
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	try {
+		const response = await fetchImpl(`http://127.0.0.1:${port}/stats`, {
+			method: 'GET',
+			headers: { accept: 'application/json' },
+			signal: controller.signal,
+		})
+		if (!response.ok) {
+			return {
+				healthy: false,
+				reachable: true,
+				httpStatus: response.status,
+				port,
+				version: status?.version ?? null,
+				deviceName: null,
+				deviceCount: 0,
+				devices: [],
+				encryptedPairing: null,
+				dshVersion: null,
+				update: status?.update ?? null,
+			}
+		}
+		const payload = await response.json()
+		const devices = Array.isArray(payload?.devices) ? payload.devices : []
+		return {
+			healthy: true,
+			reachable: true,
+			port: Number(payload?.port) || port,
+			version: typeof payload?.version === 'string' ? payload.version : (status?.version ?? null),
+			deviceName: typeof payload?.deviceName === 'string' ? payload.deviceName : null,
+			deviceCount: devices.length,
+			devices,
+			pairedTokens: Number.isFinite(payload?.tokens) ? payload.tokens : null,
+			encryptedPairing: typeof payload?.encryptedPairing === 'boolean' ? payload.encryptedPairing : null,
+			dshVersion: typeof payload?.compat?.dshVersion === 'string' ? payload.compat.dshVersion : null,
+			update: status?.update ?? null,
+		}
+	} catch (error) {
+		return {
+			healthy: false,
+			reachable: false,
+			error: String(error?.name === 'AbortError' ? 'timeout' : (error?.message ?? error)),
+			port,
+			version: status?.version ?? null,
+			deviceName: null,
+			deviceCount: 0,
+			devices: [],
+			encryptedPairing: null,
+			dshVersion: null,
+			update: status?.update ?? null,
+		}
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
+export function buildLaunchCommand({ platform = process.platform, appPath, bundleId = MAC_DSH_BUNDLE_ID, background = false } = {}) {
+	if (platform === 'darwin') {
+		const args = []
+		if (background) args.push('-g')
+		if (appPath) args.push('-a', appPath)
+		else args.push('-b', bundleId)
+		return { command: 'open', args }
+	}
+	if (platform === 'win32') {
+		return { command: appPath || 'DeepSeek Harness.exe', args: [] }
+	}
+	return { command: appPath || 'dsh', args: [] }
+}
+
+export function launchDsh({
+	platform = process.platform,
+	appPath = null,
+	bundleId = MAC_DSH_BUNDLE_ID,
+	background = false,
+	spawnImpl = spawn,
+} = {}) {
+	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform })
+	const { command, args } = buildLaunchCommand({
+		platform,
+		appPath: install.appPath,
+		bundleId: install.bundleId ?? bundleId,
+		background,
+	})
+	const child = spawnImpl(command, args, {
+		detached: true,
+		stdio: 'ignore',
+		windowsHide: false,
+	})
+	child?.unref?.()
+	return { ok: true, command, args, pid: typeof child?.pid === 'number' ? child.pid : null }
+}
+
+export function openDsh(options = {}) {
+	return launchDsh({ ...options, background: false })
+}
+
+export async function stopDsh({
+	platform = process.platform,
+	pid = null,
+	markerFile = null,
+	killImpl = (target, sig) => process.kill(target, sig),
+	runExecFile = execFile,
+	isPidAlive = defaultIsPidAlive,
+	timeoutMs = 8000,
+	reason = 'dsh-quit',
+} = {}) {
+	// Always write clean-stop marker BEFORE terminating so daemon never treats it as a crash.
+	if (markerFile) {
+		writeShutdownMarker(markerFile, { kind: 'dsh-quit', pid, reason })
+	}
+
+	if (platform === 'darwin') {
+		try {
+			await execFileAsync(runExecFile, 'osascript', ['-e', `tell application "${MAC_DSH_APP_NAME}" to quit`])
+		} catch {
+			if (pid) {
+				try { killImpl(pid, 'SIGTERM') } catch { /* already gone */ }
+			}
+		}
+	} else if (pid) {
+		try { killImpl(pid, 'SIGTERM') } catch { /* already gone */ }
+	} else if (platform === 'win32') {
+		try {
+			await execFileAsync(runExecFile, 'taskkill', ['/IM', 'DeepSeek Harness.exe'])
+		} catch { /* already gone */ }
+	}
+
+	if (!pid) return { ok: true, waited: false }
+	const deadline = Date.now() + timeoutMs
+	while (Date.now() < deadline) {
+		if (!isPidAlive(pid)) return { ok: true, waited: true, clean: true }
+		await new Promise(resolve => setTimeout(resolve, 150))
+	}
+	return { ok: false, waited: true, clean: false, error: 'stop-timeout' }
+}
