@@ -2,7 +2,6 @@
 // Matches NarwalWatchApp.swift (Snapshot, WatchMessage, applyRelayMessages, sendReply)
 // and DSH session/page address schema ({ kind: 'session', sessionId } / subagent).
 import { QuickReplyHandler } from './quick-reply.js'
-import { readSessionSummaries } from './session-summaries.js'
 import { projectTranscriptPage } from './session-transcript.js'
 
 export const WATCH_ALLOWED_ACTIONS = new Set(['watch/snapshot', 'watch/messages', 'watch/reply'])
@@ -11,6 +10,7 @@ export const WATCH_ALLOWED_SCOPES = Object.freeze(['read', 'reply'])
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
 const MAX_WATCH_PLAINTEXT = 48 * 1024
 const MAX_SNAPSHOT_SESSIONS = 12
+const MAX_PENDING_QUESTIONS = 10
 const MAX_MESSAGE_LIMIT = 20
 const DEFAULT_MESSAGE_LIMIT = 12
 const MAX_TITLE_CHARS = 120
@@ -85,7 +85,7 @@ export function normalizeWatchMessages(page, maxItems) {
 	let updatedAt
 	for (const record of records) {
 		const ev = record?.event
-		if (!ev || (ev.type !== 'user/message' && ev.type !== 'assistant/message')) continue
+		if (!ev || ev.ignorable === true || (ev.type !== 'user/message' && ev.type !== 'assistant/message')) continue
 		const role = ev.type === 'user/message' ? 'user' : 'assistant'
 		const content = role === 'assistant'
 			? ev.data?.message?.content
@@ -114,24 +114,78 @@ export function normalizeWatchMessages(page, maxItems) {
 	}
 }
 
-export function buildWatchReplyPayload(request, reqId) {
+function collectSessionQuestions(item) {
+	const values = item?.projections?.values
+	const answered = new Set()
+	for (const target of ['next-step', 'next-turn']) {
+		for (const msg of values?.inbox?.[target] ?? []) {
+			if (msg?.source?.kind === 'user-question-reply' && typeof msg.source.callId === 'string') {
+				answered.add(msg.source.callId)
+			}
+		}
+	}
+	const sessionTitle = clipText(values?.title ?? '', MAX_TITLE_CHARS)
+	const out = []
+	for (const entry of values?.userQuestions?.active ?? []) {
+		const callId = typeof entry?.callId === 'string' ? entry.callId : ''
+		if (!callId || (entry.state !== 'open' && entry.state !== 'continued') || answered.has(callId)) continue
+		for (const q of Array.isArray(entry.questions) ? entry.questions : []) {
+			if (!q || typeof q.id !== 'string' || typeof q.question !== 'string' || q.intent?.kind === 'approval') continue
+			const options = Array.isArray(q.options)
+				? q.options.filter(o => typeof o?.label === 'string').slice(0, 8).map(o => ({
+					label: clipText(o.label, 80),
+					...(typeof o.description === 'string' && o.description ? { description: clipText(o.description, 120) } : {}),
+				}))
+				: undefined
+			out.push({
+				id: q.id,
+				callId,
+				sessionId: item.sessionId,
+				...(sessionTitle ? { sessionTitle } : {}),
+				prompt: clipText(q.question, 200),
+				...(options?.length ? { options } : {}),
+				...(q.multiSelect === true ? { multiSelect: true } : {}),
+			})
+		}
+	}
+	return out
+}
+
+async function resolveQuestionCallId(bridge, peer, sessionId, questionId) {
+	if (!bridge?.deps?.invoke || !peer || !sessionId || !questionId) return questionId
+	try {
+		const list = await bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer })
+		const item = (Array.isArray(list?.items) ? list.items : []).find(s => s?.sessionId === sessionId)
+		if (!item) return questionId
+		const match = collectSessionQuestions(item).find(q => q.id === questionId || q.callId === questionId)
+		return match?.callId ?? questionId
+	} catch { return questionId }
+}
+
+export function buildWatchReplyPayload(request, reqId, resolvedCallId) {
 	const replyId = typeof request.replyId === 'string' && request.replyId.trim() ? request.replyId : reqId
 	if (request.kind === 'prompt') {
 		return { type: 'quickReply', replyId, kind: 'prompt', sessionId: request.sessionId, text: request.text }
 	}
 	if (request.kind === 'question') {
+		const targetCallId = typeof request.eventId === 'string' && request.eventId.trim() ? request.eventId.trim()
+			: typeof request.callId === 'string' && request.callId.trim() ? request.callId.trim()
+				: (resolvedCallId || request.questionId)
 		if (Array.isArray(request.answers)) {
 			return {
 				type: 'quickReply', replyId, kind: 'question',
-				sessionId: request.sessionId, questionId: request.questionId, answers: request.answers,
+				sessionId: request.sessionId, questionId: targetCallId, answers: request.answers,
 			}
 		}
 		const selected = Array.isArray(request.selectedOptions) ? request.selectedOptions : []
 		const trimmedText = typeof request.text === 'string' ? request.text.trim() : ''
-		const answer = { id: request.questionId, selected, ...(trimmedText ? { custom: trimmedText } : {}) }
+		// Omit custom when selectedOptions is present so single-select answers pass user-questions.js validation.
+		const answer = selected.length > 0
+			? { id: request.questionId, selected }
+			: { id: request.questionId, selected: [], ...(trimmedText ? { custom: trimmedText } : {}) }
 		return {
 			type: 'quickReply', replyId, kind: 'question',
-			sessionId: request.sessionId, questionId: request.questionId, answers: [answer],
+			sessionId: request.sessionId, questionId: targetCallId, answers: [answer],
 		}
 	}
 	return { type: 'quickReply', replyId, kind: request.kind }
@@ -174,30 +228,28 @@ export async function handleWatchAction({
 		const { peer, dispose } = acquirePeer(bridge, pairId)
 		if (!peer) return { action, ok: false, error: 'watch_unavailable', ...reqTag }
 		try {
-			const readList = () => bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer })
-			const result = await readSessionSummaries(readList, undefined, false)
-			const recentSessions = (Array.isArray(result?.items) ? result.items : [])
+			const list = await bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer })
+			const allSessions = (Array.isArray(list?.items) ? list.items : [])
 				.filter(item => item && typeof item.sessionId === 'string' && !item.blank)
 				.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-				.slice(0, MAX_SNAPSHOT_SESSIONS)
-				.map(item => ({
-					sessionId: item.sessionId,
-					title: clipText(item.projections?.values?.title ?? '', MAX_TITLE_CHARS),
-					running: item.running === true,
-					updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
-					scope,
-				}))
-			const runningCount = recentSessions.filter(s => s.running).length
-			const questions = []
-			const pending = questions.length
+			const runningCount = allSessions.filter(item => item.running === true).length
+			const allQuestions = allSessions.flatMap(collectSessionQuestions)
+			const waitingCount = allQuestions.length
+			const recentSessions = allSessions.slice(0, MAX_SNAPSHOT_SESSIONS).map(item => ({
+				sessionId: item.sessionId,
+				title: clipText(item.projections?.values?.title ?? '', MAX_TITLE_CHARS),
+				running: item.running === true,
+				updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+				scope,
+			}))
 			const snapshot = {
-				state: runningCount > 0 ? 'running' : 'idle',
-				pending,
+				state: waitingCount > 0 ? 'waiting' : runningCount > 0 ? 'running' : 'idle',
+				pending: waitingCount,
 				runningCount,
-				waitingCount: pending,
+				waitingCount,
 				updatedAt: now(),
 				language: resolveLanguage(request, bridge),
-				questions,
+				questions: allQuestions.slice(0, MAX_PENDING_QUESTIONS),
 				recentSessions,
 				lockScreenReplyEnabled: scopeSet.has('reply'),
 			}
@@ -231,7 +283,12 @@ export async function handleWatchAction({
 		} finally { dispose?.() }
 	}
 
-	const replyPayload = buildWatchReplyPayload(request, reqId)
+	let resolvedCallId
+	if (request.kind === 'question' && !request.eventId && !request.callId && request.sessionId && request.questionId) {
+		const { peer, dispose } = acquirePeer(bridge, pairId)
+		try { resolvedCallId = await resolveQuestionCallId(bridge, peer, request.sessionId, request.questionId) } finally { dispose?.() }
+	}
+	const replyPayload = buildWatchReplyPayload(request, reqId, resolvedCallId)
 	const handler = quickReplyHandler ?? new QuickReplyHandler(bridge, { now })
 	try {
 		const res = await handler.handle({ payload: replyPayload, pairId, stillPaired, isOpen })

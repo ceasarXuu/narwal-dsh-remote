@@ -176,8 +176,14 @@ export class WatchCompanionManager {
 	}
 
 	async provision(pairId, args = {}) {
+		// Capture epochs BEFORE awaiting the per-pair queue so a queued pre-revoke call aborts after teardown.
+		const startRevEpoch = this.#revEpoch(pairId)
+		const startStopGen = this.stopGeneration
 		return this.#serialize(pairId, async () => {
 			if (this.closed) throw watchErr('narwal/watch-companion-unavailable', 'Watch companion manager is stopped.')
+			if (this.stopGeneration !== startStopGen || this.#revEpoch(pairId) !== startRevEpoch) {
+				throw watchErr('narwal/watch-companion-revoked', 'Watch companion request was superseded by teardown or revocation.')
+			}
 			const parent = this.#resolveParentRoute(pairId)
 			const noise = this.#noise()
 			const identity = this.#relayV2()?.pairings?.identity
@@ -194,8 +200,6 @@ export class WatchCompanionManager {
 				if (!existing.socket && !existing.timer) this.#dial(existing)
 				return this.#bundleOf(existing)
 			}
-			const revEpoch = this.#revEpoch(pairId)
-			const stopGen = this.stopGeneration
 			let companionRouteId = randomBytes(16).toString('hex')
 			while (companionRouteId === parent.parentRouteId) companionRouteId = randomBytes(16).toString('hex')
 			const watchToken = randomBytes(32).toString('hex')
@@ -212,7 +216,7 @@ export class WatchCompanionManager {
 				body: { companionRouteId, watchDigest, resumeDigest, scopes },
 			})
 			// Re-verify authorization/revocation/shutdown after awaiting the Relay PUT (TOCTOU guard).
-			const confirmed = this.#stillAuthorized(pairId, parent, revEpoch, stopGen)
+			const confirmed = this.#stillAuthorized(pairId, parent, startRevEpoch, startStopGen)
 			if (!confirmed) {
 				await this.#callRelay({
 					origin: parent.origin,

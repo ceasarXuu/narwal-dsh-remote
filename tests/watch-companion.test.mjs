@@ -176,10 +176,36 @@ async function createFixture(t, noise, { fetchHook } = {}) {
 	const sessions = Array.from({ length: 15 }, (_, idx) => ({
 		sessionId: `sess-${idx + 1}`,
 		updatedAt: 1_000 + idx * 10,
-		running: idx === 14,
+		running: idx === 0 || idx === 14,
 		blank: idx === 13,
 		cwd: '/tmp/project',
-		projections: { values: { title: `Session ${idx + 1}` } },
+		projections: {
+			values: {
+				title: `Session ${idx + 1}`,
+				...(idx === 0 ? {
+					userQuestions: {
+						active: [{
+							callId: 'call-deploy-1',
+							state: 'open',
+							questions: [{
+								id: 'q-deploy-1',
+								question: 'Deploy now?',
+								options: [{ label: 'Yes' }, { label: 'No' }],
+							}],
+						}],
+					},
+				} : {}),
+				...(idx === 14 ? {
+					inbox: { 'next-step': [{ source: { kind: 'user-question-reply', callId: 'call-answered' } }] },
+					userQuestions: {
+						active: [
+							{ callId: 'call-answered', state: 'open', questions: [{ id: 'q-done', question: 'Old?' }] },
+							{ callId: 'call-approval', state: 'open', questions: [{ id: 'q-appr', question: 'Approve?', intent: { kind: 'approval' } }] },
+						],
+					},
+				} : {}),
+			},
+		},
 	}))
 	const bridge = {
 		store: { dir },
@@ -219,6 +245,16 @@ async function createFixture(t, noise, { fetchHook } = {}) {
 									data: {
 										turn: 1, step: 1,
 										message: { id: 'a1', source: { provider: 'test', model: 'm1' }, content: [{ type: 'text', text: 'All green.' }] },
+									},
+								},
+							},
+							{
+								type: 'event',
+								event: {
+									type: 'assistant/message', seq: 4, time: 1004, ignorable: true,
+									data: {
+										turn: 1, step: 2,
+										message: { id: 'a2', source: { provider: 'test', model: 'm1' }, content: [{ type: 'text', text: 'Ignorable noise' }] },
 									},
 								},
 							},
@@ -358,20 +394,25 @@ test('provision, rotation, real Noise_KK Swift-contract RPCs, forbidden_scope, r
 	const watchSession = await watchHandshake(noise, ws, entry)
 	t.after(() => { try { noise.close(watchSession) } catch {} })
 
-	// 1. watch/snapshot matches NarwalWatchApp.swift Snapshot Decodable schema.
+	// 1. watch/snapshot matches NarwalWatchApp.swift Snapshot Decodable schema & counts across ALL sessions.
 	const snap = await watchRpc(noise, ws, watchSession, { action: 'watch/snapshot' })
 	assert.equal(snap.ok, true)
-	assert.equal(snap.snapshot.state, 'running')
-	assert.equal(snap.snapshot.pending, 0)
-	assert.equal(snap.snapshot.runningCount, 1)
+	assert.equal(snap.snapshot.state, 'waiting')
+	assert.equal(snap.snapshot.pending, 1)
+	assert.equal(snap.snapshot.waitingCount, 1)
+	assert.equal(snap.snapshot.runningCount, 2)
 	assert.equal(snap.snapshot.language, 'zh-CN')
 	assert.equal(snap.snapshot.lockScreenReplyEnabled, true)
 	assert.ok(Number.isFinite(snap.snapshot.updatedAt))
-	assert.deepEqual(snap.snapshot.questions, [])
+	assert.equal(snap.snapshot.questions.length, 1)
+	assert.equal(snap.snapshot.questions[0].id, 'q-deploy-1')
+	assert.equal(snap.snapshot.questions[0].callId, 'call-deploy-1')
+	assert.equal(snap.snapshot.questions[0].sessionId, 'sess-1')
 	assert.equal(snap.snapshot.recentSessions.length, 12)
 	assert.equal(snap.snapshot.recentSessions[0].sessionId, 'sess-15')
 	assert.equal(snap.snapshot.recentSessions[0].scope, expectedScope)
 	assert.ok(!snap.snapshot.recentSessions.some(s => s.sessionId === 'sess-14'))
+	assert.ok(!snap.snapshot.recentSessions.some(s => s.sessionId === 'sess-1'))
 
 	// 2. watch/messages uses real DSH session/page address+maxMessages and returns scope + time + lastReply.
 	const msgs = await watchRpc(noise, ws, watchSession, { action: 'watch/messages', sessionId: 'sess-15', maxMessages: 10 })
@@ -392,7 +433,7 @@ test('provision, rotation, real Noise_KK Swift-contract RPCs, forbidden_scope, r
 	assert.equal(badMsgs.error, 'watch_messages_failed')
 	fx.setPageMode('valid')
 
-	// 3. watch/reply prompt & Swift selectedOptions question format.
+	// 3. watch/reply prompt & Swift selectedOptions question format (resolves distinct callId, omits custom when selectedOptions present).
 	const promptReply = await watchRpc(noise, ws, watchSession, {
 		action: 'watch/reply', requestId: 'req-p1', kind: 'prompt', sessionId: 'sess-15', text: 'Proceed',
 	})
@@ -400,11 +441,20 @@ test('provision, rotation, real Noise_KK Swift-contract RPCs, forbidden_scope, r
 
 	const questionReply = await watchRpc(noise, ws, watchSession, {
 		action: 'watch/reply', requestId: 'req-q1', kind: 'question',
-		sessionId: 'sess-15', questionId: 'q-1', selectedOptions: ['Yes'], text: 'Go ahead',
+		sessionId: 'sess-1', questionId: 'q-deploy-1', selectedOptions: ['Yes'], text: 'Should be omitted',
 	})
 	assert.deepEqual(questionReply, { action: 'watch/reply', ok: true, requestId: 'req-q1', replyId: 'req-q1' })
-	const qCall = fx.invocations.find(i => i.namespace === 'userQuestions' && i.method === 'answer')
-	assert.deepEqual(qCall.args.answer, { answers: [{ id: 'q-1', selected: ['Yes'], custom: 'Go ahead' }] })
+	const qCall = fx.invocations.find(i => i.namespace === 'userQuestions' && i.method === 'answer' && i.args.callId === 'call-deploy-1')
+	assert.ok(qCall, 'expected resolved callId call-deploy-1')
+	assert.deepEqual(qCall.args.answer, { answers: [{ id: 'q-deploy-1', selected: ['Yes'] }] })
+
+	const customReply = await watchRpc(noise, ws, watchSession, {
+		action: 'watch/reply', requestId: 'req-q2', kind: 'question',
+		sessionId: 'sess-1', questionId: 'q-deploy-1', selectedOptions: [], text: 'Go ahead',
+	})
+	assert.deepEqual(customReply, { action: 'watch/reply', ok: true, requestId: 'req-q2', replyId: 'req-q2' })
+	const qCustomCalls = fx.invocations.filter(i => i.namespace === 'userQuestions' && i.method === 'answer')
+	assert.deepEqual(qCustomCalls[1].args.answer, { answers: [{ id: 'q-deploy-1', selected: [], custom: 'Go ahead' }] })
 
 	// 4. Forbidden methods rejected with forbidden_scope.
 	for (const forbidden of [
@@ -494,8 +544,17 @@ test('authorization gates and TOCTOU revoke-during-PUT abort cleanly with DELETE
 	assert.equal(fx.httpCalls[0].method, 'PUT')
 	assert.equal(fx.httpCalls[1].method, 'DELETE')
 
-	// dispose() permanently blocks future provisioning.
+	// Queued pre-revoke provision aborts cleanly after revoke bumps epoch BEFORE dequeue.
 	fx.accessState.devices[fx.pairId].allowRelay = true
+	const first = fx.manager.provision(fx.pairId)
+	const queued = fx.manager.provision(fx.pairId, { rotate: true })
+	const rev = fx.manager.revoke(fx.pairId)
+	await assert.rejects(() => first, { code: 'narwal/watch-companion-revoked' })
+	await assert.rejects(() => queued, { code: 'narwal/watch-companion-revoked' })
+	await rev
+	assert.equal(fx.manager.entries.size, 0)
+
+	// dispose() permanently blocks future provisioning.
 	fx.manager.dispose()
 	await assert.rejects(() => fx.manager.provision(fx.pairId), { code: 'narwal/watch-companion-unavailable' })
 })
