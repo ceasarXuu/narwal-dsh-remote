@@ -24,6 +24,7 @@ import { pendingQuestionCallIds, projectTranscriptPage, transcriptFollower, tran
 import { readWorkspaceExpansion } from './workspace-expansion.js'
 import { workspaceFollowFilter } from './workspace-follow-revision.js'
 import { answerUserQuestion } from './user-questions.js?event-result-args'
+import { WATCH_COMPANION_METHODS } from './watch-companion.js'
 
 function streamLog(event, details) {
 	try {
@@ -219,6 +220,28 @@ export function handleDeviceFrame(bridge, device, text) {
 	}
 	if (ns === 'narwal' && method === 'getWorkspaceExpansion') {
 		sendResult({ id, ok: true, value: readWorkspaceExpansion(bridge) })
+		return
+	}
+	if (ns === 'narwal' && WATCH_COMPANION_METHODS.has(method)) {
+		if (!device.transport || !device.peer || !device.tokenId || device.tokenId === 'relay') {
+			sendResult({ id, ok: false, error: { code: 'narwal/watch-companion-e2ee-required', message: 'Watch companion requires an encrypted paired phone connection.' } })
+			return
+		}
+		if (!bridge.watchCompanion) {
+			sendResult({ id, ok: false, error: { code: 'narwal/watch-companion-unavailable', message: 'Watch companion is unavailable.' } })
+			return
+		}
+		const task = method === 'watchCompanion'
+			? bridge.watchCompanion.provision(device.tokenId, args)
+			: bridge.watchCompanion.revoke(device.tokenId)
+		void task.then(value => {
+			sendResult({ id, ok: true, value })
+		}).catch(error => {
+			const code = typeof error?.code === 'string' && error.code.startsWith('narwal/watch-companion-')
+				? error.code
+				: 'narwal/watch-companion-failed'
+			sendResult({ id, ok: false, error: { code, message: error?.message ?? 'Watch companion request failed.' } })
+		})
 		return
 	}
 	if (ns === 'narwal' && method === 'getWorkspaceBranches') {

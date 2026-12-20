@@ -33,6 +33,7 @@ import { TokenStore } from './token-store.js?device-pairing'
 import { TrafficUsage } from './traffic-usage.js'
 import { TodayTokenUsage } from './token-usage.js'
 import { openQuestionEvents, watchPendingQuestions } from './user-questions.js?event-result-args'
+import { WatchCompanionManager } from './watch-companion.js'
 const SESSION_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity', 'api-session/error']
 
 /**
@@ -81,6 +82,7 @@ class NarwalBridge {
 		this.todayTokenUsage = new TodayTokenUsage(ctx)
 		this.attachmentUploads = new AttachmentUploads(this)
 		this.artifacts = createArtifactDownloads()
+		this.watchCompanion = new WatchCompanionManager(this)
 		this.remoteTerminal = createRemoteTerminalManager(
 			ctx,
 			payload => {
@@ -275,6 +277,7 @@ class NarwalBridge {
 		this.push?.close()
 		// 先关闭控制器准入，再排空全部在途/待入账计费，最后等待控制器停止并关闭计费句柄。
 		try { this.relayV2?.controller?.stop?.() } catch { /* nop */ }
+		try { this.watchCompanion?.stopAll?.() } catch { /* nop */ }
 		const drainTerminalMeters = flushTerminalRelayMeters(this)
 		this.stopTask = this.closeServer()
 		try { this.relay?.dispose?.() } catch { /* nop */ }

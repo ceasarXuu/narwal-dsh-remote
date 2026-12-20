@@ -26,7 +26,7 @@ export class RelayAccessController {
 		})
 		this.store.guard = () => { if (this.stopped) throw new RelayAccessError('ACCESS_STOPPED', 'relay access controller is stopped'); this.#assertConverged() }
 	}
-	stop() { this.stopped = true; if (this.reconcileTimer) { clearTimeout(this.reconcileTimer); this.reconcileTimer = null } return this.chain }
+	stop() { this.stopped = true; if (this.reconcileTimer) { clearTimeout(this.reconcileTimer); this.reconcileTimer = null } try { this.bridge?.watchCompanion?.stopAll?.() } catch { /* best effort */ } return this.chain }
 	#run(task) { const exec = () => (this.stopped ? undefined : task()); const next = this.chain.then(exec, exec); this.chain = next.catch(() => {}); return next }
 
 	#log(message, ...args) { try { this.bridge?.log?.warn?.(message, ...args) } catch { /* logger optional */ } }
@@ -118,6 +118,7 @@ export class RelayAccessController {
 				state: applyPolicyEnabledState(current, value, this.now()),
 			}))
 			if (!value) {
+				try { this.bridge?.watchCompanion?.stopAll?.() } catch { /* best effort */ }
 				for (const pairId of Object.keys(state.devices)) this.#dialer()?.stop(pairId)
 				for (const pairId of Object.keys(state.devices)) await this.#pauseRoute(pairId).catch(error => { if (error?.code === 'ACCESS_READONLY') throw error; this.#log('relay pause failed: %s', error?.message) })
 				return this.status()
@@ -145,7 +146,7 @@ export class RelayAccessController {
 			if (!isPairId(pairId) || !this.#pairing(pairId)) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'pairing not found')
 			await this.#register(pairId, { ensureRoute: false })
 			const value = allow === true
-			if (!value) this.#dialer()?.stop(pairId)
+			if (!value) { try { this.bridge?.watchCompanion?.stopCompanionSocket?.(pairId) } catch { /* best effort */ } this.#dialer()?.stop(pairId) }
 			const state = await this.store.update(() => this.store.load(), current => {
 				const device = current.devices[pairId]
 				if (!device) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'device not found')
@@ -231,6 +232,7 @@ export class RelayAccessController {
 		return this.#run(async () => {
 			this.#assertConverged()
 			if (!isPairId(pairId)) throw new RelayAccessError('ACCESS_DEVICE_UNKNOWN', 'pairing id is invalid')
+			try { this.bridge?.watchCompanion?.stopCompanionSocket?.(pairId) } catch { /* best effort */ }
 			await executeRevokePairing({
 				store: this.store, http: this.http, tx: this.tx, now: this.now, newId: operationId,
 				assertConverged: () => this.#assertConverged(), readState: () => this.#state(),
