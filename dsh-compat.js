@@ -3,6 +3,7 @@ import { join } from 'node:path'
 
 import { hasCodeReviewCapability } from './code-review.js'
 import { probeSideChatCapabilities } from './side-chat.js'
+import { hasTimelineCapability } from './timeline.js'
 export const MIN_DSH_VERSION = '0.2.1-rc.1'
 export const OFFICIAL_PLUGIN_UPDATES_DSH_VERSION = '0.3.0-rc.1'
 export const MAID_SESSION_SERVICES = [
@@ -205,6 +206,9 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 			|| typeof pluginRegistryProbe?.fastest === 'function',
 		settings: hasGatewayMethod(gateway, ['settings/document', 'settings/update', 'settings/get'], false)
 			|| Boolean(settings),
+		timeline: hasTimelineCapability(ctx),
+		sessionAutoResume: hasGatewayMethod(gateway, ['sessionAutoResume/watch'], false)
+			|| Boolean(safeService(ctx, 'sessionAutoResume')),
 	}
 }
 
@@ -237,6 +241,7 @@ export function buildCompatSnapshot(bridge) {
 	const OPTIONAL_EXTENSION_FEATURES = new Set([
 		'readAloud', 'sideChat', 'codeReview',
 		'pluginManager', 'pluginMarket', 'pluginRegistryProbe', 'settings',
+		'timeline', 'sessionAutoResume',
 	])
 	const degradedFeatures = hostIncompatible
 		? ['core']

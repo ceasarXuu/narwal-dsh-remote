@@ -109,6 +109,8 @@ test('hello advertises variants and fidelity uploads only when their backends ex
 			pluginMarket: false,
 			pluginRegistryProbe: false,
 			settings: false,
+			timeline: false,
+			sessionAutoResume: false,
 		},
 	}
 	const bridge = uploads => ({

@@ -331,7 +331,7 @@ test('stageCodeReviewSession, trackCodeReview, postCodeReviewComment validate in
 	})
 	assert.deepEqual(seen, [
 		{ method: 'reviewStage', args: { sessionId: 'sess-1', url: 'https://github.com/acme/web/pull/1' } },
-		{ method: 'track', args: { session: 'sess-1', url: 'https://github.com/acme/web/pull/1' } },
+		{ method: 'track', args: { sessionId: 'sess-1', url: 'https://github.com/acme/web/pull/1' } },
 		{ method: 'reviewComment', args: { url: 'https://github.com/acme/web/pull/1', body: 'LGTM!' } },
 	])
 
