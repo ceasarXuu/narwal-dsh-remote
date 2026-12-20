@@ -1,3 +1,4 @@
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
 	detectHostRuntimeEnv,
@@ -30,6 +31,12 @@ import {
 	writeJsonAtomic,
 	writeShutdownMarker,
 } from './paths.js'
+import {
+	createPluginUpdater,
+	INITIAL_CHECK_DELAY_MS,
+	resolveInstalledPluginDir,
+	UPDATE_CHECK_INTERVAL_MS,
+} from './plugin-updater.js'
 import { createRelayStandby } from './relay-standby.js'
 import { createStandbyServer } from './standby-server.js'
 import { buildTrayModel } from './tray-model.js'
@@ -111,6 +118,7 @@ export class NarwalDaemon {
 			platform: this.platform,
 		})
 		this.trayFactory = options.trayFactory ?? startTrayAdapter
+		this.enableAutoUpdateCheck = options.enableAutoUpdateCheck ?? true
 		this.onQuit = typeof options.onQuit === 'function' ? options.onQuit : null
 		this.cliPath = options.cliPath ?? DEFAULT_CLI_PATH
 		this.nodePath = options.nodePath ?? process.execPath
@@ -129,6 +137,8 @@ export class NarwalDaemon {
 		this.launchInFlight = null
 		this.launchCooldownUntil = 0
 		this.timer = null
+		this.updateCheckTimer = null
+		this.updateCheckInterval = null
 		this.tickInFlight = false
 		this.started = false
 		this.stopping = false
@@ -136,6 +146,16 @@ export class NarwalDaemon {
 		this.autostartEnabled = false
 		this.lastAutostartRefreshAt = null
 		this.lastProbe = { dshRunning: false, dshPid: null, plugin: { healthy: false, deviceCount: 0, devices: [] } }
+		this.pluginUpdater = options.pluginUpdater ?? createPluginUpdater({
+			pluginDir: resolveInstalledPluginDir(),
+			stagingRoot: join(this.paths.daemonHome, 'staging'),
+			getDshVersion: () => this.lastProbe?.plugin?.dshVersion ?? null,
+			isDshRunning: () => Boolean(this.lastProbe?.dshRunning),
+			stopDsh: () => this.handleAction('stop-dsh'),
+			restartDsh: () => this.handleAction('restart-dsh'),
+			logger: this.logger,
+			clock: this.clock,
+		})
 	}
 
 	readEffectiveCleanMarker(expectedPid = null) {
@@ -193,6 +213,26 @@ export class NarwalDaemon {
 		this.timer.unref?.()
 	}
 
+	scheduleAutoUpdateChecks() {
+		if (!this.enableAutoUpdateCheck || this.stopping) return
+		if (this.updateCheckTimer || this.updateCheckInterval) return
+		this.updateCheckTimer = setTimeout(() => {
+			this.updateCheckTimer = null
+			if (this.stopping) return
+			void this.pluginUpdater.checkForUpdate({ force: false }).catch(error => {
+				this.logger.warn(`auto plugin update check failed: ${error?.message ?? error}`)
+			})
+		}, INITIAL_CHECK_DELAY_MS)
+		this.updateCheckTimer.unref?.()
+		this.updateCheckInterval = setInterval(() => {
+			if (this.stopping) return
+			void this.pluginUpdater.checkForUpdate({ force: false }).catch(error => {
+				this.logger.warn(`auto plugin update check failed: ${error?.message ?? error}`)
+			})
+		}, UPDATE_CHECK_INTERVAL_MS)
+		this.updateCheckInterval.unref?.()
+	}
+
 	async refreshAutostartStatus({ force = false } = {}) {
 		const now = this.clock()
 		if (!force && this.lastAutostartRefreshAt !== null && (now - this.lastAutostartRefreshAt) < this.autostartRefreshIntervalMs) {
@@ -239,6 +279,7 @@ export class NarwalDaemon {
 			dshRunning: this.lastProbe.dshRunning,
 			dshPid: this.lastProbe.dshPid ?? lifecycle.dshPid,
 			plugin: this.lastProbe.plugin,
+			pluginUpdate: this.pluginUpdater.snapshot(),
 			pairedDevices,
 			autostartEnabled: Boolean(this.autostartEnabled),
 			lifecycle,
@@ -413,6 +454,7 @@ export class NarwalDaemon {
 
 			this.persistState()
 			this.scheduleNextTick()
+			this.scheduleAutoUpdateChecks()
 			return this.snapshot()
 		} catch (error) {
 			try { await this.ipc?.close?.() } catch { /* ignore */ }
@@ -650,6 +692,25 @@ export class NarwalDaemon {
 			}
 		}
 
+		if (action === 'check-plugin-update') {
+			const status = await this.pluginUpdater.checkForUpdate({ force: true })
+			this.persistState()
+			return {
+				ok: status.state !== 'error',
+				...(status.state === 'error' ? { error: status.error ?? status.errorCode ?? 'check-failed', errorCode: status.errorCode } : {}),
+				pluginUpdate: status,
+			}
+		}
+
+		if (action === 'apply-plugin-update') {
+			const res = await this.pluginUpdater.applyUpdate()
+			this.persistState()
+			return {
+				...res,
+				pluginUpdate: this.pluginUpdater.snapshot(),
+			}
+		}
+
 		if (action === 'quit-daemon') {
 			// Delay teardown slightly so the HTTP IPC response flushes cleanly first.
 			setImmediate(() => {
@@ -670,6 +731,14 @@ export class NarwalDaemon {
 		if (this.timer) {
 			clearTimeout(this.timer)
 			this.timer = null
+		}
+		if (this.updateCheckTimer) {
+			clearTimeout(this.updateCheckTimer)
+			this.updateCheckTimer = null
+		}
+		if (this.updateCheckInterval) {
+			clearInterval(this.updateCheckInterval)
+			this.updateCheckInterval = null
 		}
 		if (writeMarker) {
 			writeShutdownMarker(this.paths.shutdownMarkerFile, { kind: 'daemon-stop', pid: process.pid, reason })

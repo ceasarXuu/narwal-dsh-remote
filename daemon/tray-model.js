@@ -10,6 +10,13 @@ const COPY = {
 		statusOffline: '离线',
 		launchAtLogin: '开机自启',
 		deviceFallback: '未命名设备',
+		checkPluginUpdate: '检查插件更新',
+		checkingUpdate: '正在检查更新…',
+		updateAvailable: (from, to) => `更新插件 (v${from} → v${to})`,
+		updatingPlugin: '正在更新插件…',
+		updatedTo: (to) => `已更新至 v${to}`,
+		updateFailedRetry: '更新失败（点击重试）',
+		checkFailedRetry: '检查失败（点击重试）',
 		summary: (total, online) => total > 0 ? `已配对 ${total} 台 · ${online} 台在线` : '暂无已配对设备',
 	},
 	'zh-Hant': {
@@ -21,6 +28,13 @@ const COPY = {
 		statusOffline: '離線',
 		launchAtLogin: '開機自動啟動',
 		deviceFallback: '未命名裝置',
+		checkPluginUpdate: '檢查外掛更新',
+		checkingUpdate: '正在檢查更新…',
+		updateAvailable: (from, to) => `更新外掛 (v${from} → v${to})`,
+		updatingPlugin: '正在更新外掛…',
+		updatedTo: (to) => `已更新至 v${to}`,
+		updateFailedRetry: '更新失敗（點擊重試）',
+		checkFailedRetry: '檢查失敗（點擊重試）',
 		summary: (total, online) => total > 0 ? `已配對 ${total} 台 · ${online} 台在線` : '尚無已配對裝置',
 	},
 	en: {
@@ -32,6 +46,13 @@ const COPY = {
 		statusOffline: 'Offline',
 		launchAtLogin: 'Launch at Login',
 		deviceFallback: 'Unnamed Device',
+		checkPluginUpdate: 'Check for Plugin Updates',
+		checkingUpdate: 'Checking for Updates…',
+		updateAvailable: (from, to) => `Update Plugin (v${from} → v${to})`,
+		updatingPlugin: 'Updating Plugin…',
+		updatedTo: (to) => `Updated to v${to}`,
+		updateFailedRetry: 'Update Failed (Retry)',
+		checkFailedRetry: 'Check Failed (Retry)',
 		summary: (total, online) => total > 0 ? `${total} paired · ${online} online` : 'No paired devices',
 	},
 	ja: {
@@ -43,6 +64,13 @@ const COPY = {
 		statusOffline: 'オフライン',
 		launchAtLogin: 'ログイン時に起動',
 		deviceFallback: '名称未設定デバイス',
+		checkPluginUpdate: 'プラグインの更新を確認',
+		checkingUpdate: '更新を確認中…',
+		updateAvailable: (from, to) => `プラグインを更新 (v${from} → v${to})`,
+		updatingPlugin: 'プラグインを更新中…',
+		updatedTo: (to) => `v${to} に更新済み`,
+		updateFailedRetry: '更新失敗（再試行）',
+		checkFailedRetry: '確認失敗（再試行）',
 		summary: (total, online) => total > 0 ? `${total} 台ペアリング済み · ${online} 台オンライン` : 'ペアリング済みデバイスなし',
 	},
 	ko: {
@@ -54,6 +82,13 @@ const COPY = {
 		statusOffline: '오프라인',
 		launchAtLogin: '로그인 시 자동 실행',
 		deviceFallback: '이름 없는 기기',
+		checkPluginUpdate: '플러그인 업데이트 확인',
+		checkingUpdate: '업데이트 확인 중…',
+		updateAvailable: (from, to) => `플러그인 업데이트 (v${from} → v${to})`,
+		updatingPlugin: '플러그인 업데이트 중…',
+		updatedTo: (to) => `v${to}(으)로 업데이트됨`,
+		updateFailedRetry: '업데이트 실패 (다시 시도)',
+		checkFailedRetry: '확인 실패 (다시 시도)',
 		summary: (total, online) => total > 0 ? `페어링됨 ${total}대 · 온라인 ${online}대` : '페어링된 기기 없음',
 	},
 	de: {
@@ -65,6 +100,13 @@ const COPY = {
 		statusOffline: 'Offline',
 		launchAtLogin: 'Bei Anmeldung starten',
 		deviceFallback: 'Unbenanntes Gerät',
+		checkPluginUpdate: 'Nach Plugin-Updates suchen',
+		checkingUpdate: 'Suche nach Updates…',
+		updateAvailable: (from, to) => `Plugin aktualisieren (v${from} → v${to})`,
+		updatingPlugin: 'Plugin wird aktualisiert…',
+		updatedTo: (to) => `Auf v${to} aktualisiert`,
+		updateFailedRetry: 'Update fehlgeschlagen (Erneut versuchen)',
+		checkFailedRetry: 'Prüfung fehlgeschlagen (Erneut versuchen)',
 		summary: (total, online) => total > 0 ? `${total} gekoppelt · ${online} online` : 'Keine gekoppelten Geräte',
 	},
 	es: {
@@ -76,6 +118,13 @@ const COPY = {
 		statusOffline: 'Desconectado',
 		launchAtLogin: 'Iniciar al iniciar sesión',
 		deviceFallback: 'Dispositivo sin nombre',
+		checkPluginUpdate: 'Buscar actualizaciones del plugin',
+		checkingUpdate: 'Buscando actualizaciones…',
+		updateAvailable: (from, to) => `Actualizar plugin (v${from} → v${to})`,
+		updatingPlugin: 'Actualizando plugin…',
+		updatedTo: (to) => `Actualizado a v${to}`,
+		updateFailedRetry: 'Error al actualizar (Reintentar)',
+		checkFailedRetry: 'Error al comprobar (Reintentar)',
 		summary: (total, online) => total > 0 ? `${total} vinculados · ${online} en línea` : 'Sin dispositivos vinculados',
 	},
 	fr: {
@@ -87,6 +136,13 @@ const COPY = {
 		statusOffline: 'Hors ligne',
 		launchAtLogin: 'Lancer à l’ouverture de session',
 		deviceFallback: 'Appareil sans nom',
+		checkPluginUpdate: 'Rechercher des mises à jour du plugin',
+		checkingUpdate: 'Recherche de mises à jour…',
+		updateAvailable: (from, to) => `Mettre à jour le plugin (v${from} → v${to})`,
+		updatingPlugin: 'Mise à jour du plugin…',
+		updatedTo: (to) => `Mis à jour vers v${to}`,
+		updateFailedRetry: 'Échec de la mise à jour (Réessayer)',
+		checkFailedRetry: 'Échec de la vérification (Réessayer)',
 		summary: (total, online) => total > 0 ? `${total} jumelés · ${online} en ligne` : 'Aucun appareil jumelé',
 	},
 	pt: {
@@ -98,6 +154,13 @@ const COPY = {
 		statusOffline: 'Offline',
 		launchAtLogin: 'Iniciar ao fazer login',
 		deviceFallback: 'Dispositivo sem nome',
+		checkPluginUpdate: 'Verificar atualizações do plugin',
+		checkingUpdate: 'Verificando atualizações…',
+		updateAvailable: (from, to) => `Atualizar plugin (v${from} → v${to})`,
+		updatingPlugin: 'Atualizando plugin…',
+		updatedTo: (to) => `Atualizado para v${to}`,
+		updateFailedRetry: 'Falha ao atualizar (Tentar novamente)',
+		checkFailedRetry: 'Falha ao verificar (Tentar novamente)',
 		summary: (total, online) => total > 0 ? `${total} emparelhados · ${online} online` : 'Nenhum dispositivo emparelhado',
 	},
 	ru: {
@@ -109,6 +172,13 @@ const COPY = {
 		statusOffline: 'Не в сети',
 		launchAtLogin: 'Запускать при входе',
 		deviceFallback: 'Устройство без имени',
+		checkPluginUpdate: 'Проверить обновления плагина',
+		checkingUpdate: 'Проверка обновлений…',
+		updateAvailable: (from, to) => `Обновить плагин (v${from} → v${to})`,
+		updatingPlugin: 'Обновление плагина…',
+		updatedTo: (to) => `Обновлено до v${to}`,
+		updateFailedRetry: 'Ошибка обновления (Повторить)',
+		checkFailedRetry: 'Ошибка проверки (Повторить)',
 		summary: (total, online) => total > 0 ? `Сопряжено: ${total} · в сети: ${online}` : 'Нет сопряжённых устройств',
 	},
 	it: {
@@ -120,6 +190,13 @@ const COPY = {
 		statusOffline: 'Offline',
 		launchAtLogin: 'Avvia all’accesso',
 		deviceFallback: 'Dispositivo senza nome',
+		checkPluginUpdate: 'Controlla aggiornamenti plugin',
+		checkingUpdate: 'Controllo aggiornamenti…',
+		updateAvailable: (from, to) => `Aggiorna plugin (v${from} → v${to})`,
+		updatingPlugin: 'Aggiornamento plugin…',
+		updatedTo: (to) => `Aggiornato a v${to}`,
+		updateFailedRetry: 'Aggiornamento non riuscito (Riprova)',
+		checkFailedRetry: 'Controllo non riuscito (Riprova)',
 		summary: (total, online) => total > 0 ? `${total} associati · ${online} online` : 'Nessun dispositivo associato',
 	},
 	nl: {
@@ -131,6 +208,13 @@ const COPY = {
 		statusOffline: 'Offline',
 		launchAtLogin: 'Starten bij inloggen',
 		deviceFallback: 'Naamloos apparaat',
+		checkPluginUpdate: 'Controleren op plug-inupdates',
+		checkingUpdate: 'Controleren op updates…',
+		updateAvailable: (from, to) => `Plug-in bijwerken (v${from} → v${to})`,
+		updatingPlugin: 'Plug-in bijwerken…',
+		updatedTo: (to) => `Bijgewerkt naar v${to}`,
+		updateFailedRetry: 'Update mislukt (Opnieuw proberen)',
+		checkFailedRetry: 'Controle mislukt (Opnieuw proberen)',
 		summary: (total, online) => total > 0 ? `${total} gekoppeld · ${online} online` : 'Geen gekoppelde apparaten',
 	},
 	ar: {
@@ -142,6 +226,13 @@ const COPY = {
 		statusOffline: 'غير متصل',
 		launchAtLogin: 'التشغيل عند تسجيل الدخول',
 		deviceFallback: 'جهاز بدون اسم',
+		checkPluginUpdate: 'التحقق من تحديثات الإضافة',
+		checkingUpdate: 'جارٍ التحقق من التحديثات…',
+		updateAvailable: (from, to) => `تحديث الإضافة (v${from} → v${to})`,
+		updatingPlugin: 'جارٍ تحديث الإضافة…',
+		updatedTo: (to) => `تم التحديث إلى v${to}`,
+		updateFailedRetry: 'فشل التحديث (إعادة المحاولة)',
+		checkFailedRetry: 'فشل التحقق (إعادة المحاولة)',
 		summary: (total, online) => total > 0 ? `${total} مقترن · ${online} متصل` : 'لا توجد أجهزة مقترنة',
 	},
 }
@@ -255,6 +346,7 @@ export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 	}
 
 	items.push({ id: 'sep-1', separator: true })
+	items.push(buildPluginUpdateItem(snapshot.pluginUpdate, t, state))
 	items.push({
 		id: 'toggle-autostart',
 		kind: 'switch',
@@ -273,6 +365,66 @@ export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 		pluginText: summaryText,
 		tooltip: `${t.appTitle} — ${summaryText}`,
 		items,
+	}
+}
+
+function buildPluginUpdateItem(pluginUpdate, t, daemonState) {
+	const u = pluginUpdate && typeof pluginUpdate === 'object' ? pluginUpdate : {}
+	const uState = typeof u.state === 'string' ? u.state : 'idle'
+	const isStopping = daemonState === DAEMON_STATES.STOPPING
+	const hasAvailableCandidate = Boolean(u.latestVersion && u.tarballUrl && u.compatible !== false)
+
+	if (uState === 'available') {
+		return {
+			id: 'plugin-update',
+			kind: 'action',
+			label: t.updateAvailable(u.currentVersion ?? '?', u.latestVersion ?? '?'),
+			action: 'apply-plugin-update',
+			enabled: !isStopping,
+		}
+	}
+	if (uState === 'updating') {
+		return {
+			id: 'plugin-update',
+			kind: 'action',
+			label: t.updatingPlugin,
+			action: null,
+			enabled: false,
+		}
+	}
+	if (uState === 'checking') {
+		return {
+			id: 'plugin-update',
+			kind: 'action',
+			label: t.checkingUpdate,
+			action: null,
+			enabled: false,
+		}
+	}
+	if (uState === 'updated') {
+		return {
+			id: 'plugin-update',
+			kind: 'action',
+			label: t.updatedTo(u.currentVersion ?? u.latestVersion ?? '?'),
+			action: 'check-plugin-update',
+			enabled: !isStopping,
+		}
+	}
+	if (uState === 'error') {
+		return {
+			id: 'plugin-update',
+			kind: 'action',
+			label: hasAvailableCandidate ? t.updateFailedRetry : t.checkFailedRetry,
+			action: hasAvailableCandidate ? 'apply-plugin-update' : 'check-plugin-update',
+			enabled: !isStopping,
+		}
+	}
+	return {
+		id: 'plugin-update',
+		kind: 'action',
+		label: t.checkPluginUpdate,
+		action: 'check-plugin-update',
+		enabled: !isStopping,
 	}
 }
 

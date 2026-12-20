@@ -203,6 +203,7 @@
     "daemon/dsh-launcher.js",
     "daemon/autostart.js",
     "daemon/ipc.js",
+    "daemon/plugin-updater.js",
     "daemon/standby-server.js",
     "daemon/relay-standby.js",
     "daemon/tray-model.js",
@@ -342,6 +343,7 @@
       "vendor/relay-access.mjs",
       "relay-access-transactions.js",
       "relay-access-revocations.js",
+      "daemon/plugin-updater.js",
       "daemon/standby-server.js",
       "daemon/relay-standby.js"
     ]

@@ -50,11 +50,16 @@ $notifyIcon.ContextMenuStrip = $contextMenu
 function Invoke-NarwalAction {
     param(
         [string]$Action,
-        [bool]$Enabled
+        [Nullable[bool]]$Enabled = $null
     )
     try {
-        $body = (@{ action = $Action; enabled = $Enabled } | ConvertTo-Json -Compress)
-        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+        $payload = @{ action = $Action }
+        if ($null -ne $Enabled) {
+            $payload.enabled = [bool]$Enabled
+        }
+        $timeout = if ($Action -eq 'apply-plugin-update') { 90 } else { 15 }
+        $body = ($payload | ConvertTo-Json -Compress)
+        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec $timeout
         if (-not $resp -or $resp.ok -ne $true) {
             $errText = if ($resp -and $resp.error) { [string]$resp.error } else { 'action-failed' }
             [Console]::Error.WriteLine("narwal-tray: action $Action failed: $errText")
@@ -98,6 +103,22 @@ function Update-NarwalMenu {
                 $statusSuffix = if ($item.statusText) { "  ($($item.statusText))" } else { '' }
                 $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem("$dot $($item.label)$statusSuffix")
                 $menuItem.Enabled = $false
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
+            }
+            if ($item.kind -eq 'action') {
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+                $actionName = if ($item.action) { [string]$item.action } else { '' }
+                $menuItem.Checked = $false
+                $menuItem.Enabled = ([bool]$item.enabled) -and (-not [string]::IsNullOrWhiteSpace($actionName))
+                if ($menuItem.Enabled) {
+                    $menuItem.Tag = $actionName
+                    $menuItem.Add_Click({
+                        param($sender, $e)
+                        $sender.Enabled = $false
+                        Invoke-NarwalAction -Action ([string]$sender.Tag)
+                    })
+                }
                 $null = $contextMenu.Items.Add($menuItem)
                 continue
             }

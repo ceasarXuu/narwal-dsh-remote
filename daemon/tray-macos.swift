@@ -163,6 +163,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var stateEpoch = 0
     private var menuIsOpen = false
     private var switchInFlight = false
+    private var actionInFlight = false
     private weak var activeSwitchControl: NSSwitch?
     private var activeSwitchAction: String?
     private var activeSwitchState: NSControl.StateValue = .off
@@ -337,6 +338,20 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    private func makeActionItem(_ model: TrayMenuItemModel) -> NSMenuItem {
+        let actionName = model.action ?? ""
+        let isClickable = !actionName.isEmpty && (model.enabled ?? true) && !actionInFlight
+        let item = NSMenuItem(
+            title: model.label ?? "",
+            action: isClickable ? #selector(handleActionItemClicked(_:)) : nil,
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.representedObject = actionName
+        item.isEnabled = isClickable
+        return item
+    }
+
     private func applyModel(_ model: TrayModel) {
         if let button = statusItem.button {
             let nextTooltip = model.tooltip ?? model.title ?? "Narwal"
@@ -350,8 +365,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // Avoid tearing down an open menu while the user is interacting with NSSwitch.
-        if menuIsOpen && switchInFlight {
+        // Avoid tearing down an open menu while the user is interacting with NSSwitch or an action.
+        if menuIsOpen && (switchInFlight || actionInFlight) {
             return
         }
         if menuIsOpen, let prev = lastAppliedModel, let prevItems = prev.items, let nextItems = model.items {
@@ -389,6 +404,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(makeDeviceItem(item))
             case "empty":
                 menu.addItem(makeEmptyItem(label: item.label ?? ""))
+            case "action":
+                menu.addItem(makeActionItem(item))
             case "switch":
                 menu.addItem(makeSwitchItem(item))
             default:
@@ -441,7 +458,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
-                if requestEpoch != self.stateEpoch || self.switchInFlight {
+                if requestEpoch != self.stateEpoch || self.switchInFlight || self.actionInFlight {
                     return
                 }
                 self.consecutiveFailures = 0
@@ -490,6 +507,43 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     sender.state = previousState
                 }
                 sender.isEnabled = true
+                self.pollStatus()
+            }
+        }.resume()
+    }
+
+    @objc private func handleActionItemClicked(_ sender: NSMenuItem) {
+        guard !actionInFlight,
+              let action = sender.representedObject as? String,
+              !action.isEmpty else {
+            return
+        }
+        actionInFlight = true
+        sender.isEnabled = false
+
+        var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = (action == "apply-plugin-update") ? 90.0 : 15.0
+        request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["action": action],
+            options: []
+        )
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let decoded = data.flatMap { try? JSONDecoder().decode(ActionEnvelope.self, from: $0) }
+            let actionOK = (error == nil) && (statusCode == 200) && (decoded?.ok ?? false)
+            if !actionOK {
+                let detail = error?.localizedDescription ?? decoded?.error ?? "http-\(statusCode)"
+                fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
+            }
+            DispatchQueue.main.async {
+                self.actionInFlight = false
+                self.stateEpoch += 1
+                self.lastAppliedModel = nil
                 self.pollStatus()
             }
         }.resume()
