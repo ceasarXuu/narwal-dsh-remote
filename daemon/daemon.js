@@ -10,10 +10,12 @@ import {
 import { createIpcServer } from './ipc.js'
 import { createLifecycleMachine, DAEMON_STATES } from './lifecycle.js'
 import {
+	acquireSingletonLock,
 	clearShutdownMarker,
 	createRotatingLogger,
 	ensureDir,
 	readShutdownMarker,
+	releaseSingletonLock,
 	removeFileSafe,
 	resolveDaemonPaths,
 	writeJsonAtomic,
@@ -33,7 +35,7 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 			port: bridgePort,
 			statusFile: paths.pluginStatusFile,
 		}),
-		launchDsh: ({ background = false } = {}) => launchDsh({ platform, background }),
+		launchDsh: ({ background = false, onError = null } = {}) => launchDsh({ platform, background, onError }),
 		openDsh: () => openDsh({ platform }),
 		stopDsh: ({ pid, reason = 'dsh-quit' } = {}) => stopDsh({
 			platform,
@@ -71,6 +73,7 @@ export class NarwalDaemon {
 		this.tickInFlight = false
 		this.started = false
 		this.stopping = false
+		this.lockHeld = false
 		this.lastProbe = { dshRunning: false, dshPid: null, plugin: { healthy: false, deviceCount: 0, devices: [] } }
 	}
 
@@ -78,8 +81,11 @@ export class NarwalDaemon {
 		const marker = readShutdownMarker(this.paths.shutdownMarkerFile)
 		if (!marker) return null
 		// If a plugin-dispose marker was written while DSH PID is still alive,
-		// it was a plugin reload rather than an intentional app quit.
+		// it was a plugin reload rather than an intentional app quit. Consume it
+		// immediately so a subsequent crash within the marker TTL is never masked.
 		if (marker.kind === 'plugin-dispose' && marker.pid && this.launcher.isPidAlive(marker.pid)) {
+			clearShutdownMarker(this.paths.shutdownMarkerFile)
+			this.logger.info(`cleared stale plugin-dispose marker for live DSH pid=${marker.pid} (hot-reload)`)
 			return null
 		}
 		if (expectedPid && marker.pid && marker.pid !== expectedPid) {
@@ -130,60 +136,95 @@ export class NarwalDaemon {
 	async start() {
 		if (this.started) return this.snapshot()
 		ensureDir(this.paths.daemonHome)
+		const lock = acquireSingletonLock(this.paths.lockFile, {
+			now: this.clock(),
+			isPidAlive: defaultIsPidAlive,
+		})
+		if (!lock.ok) {
+			throw Object.assign(
+				new Error(lock.existingPid
+					? `Narwal daemon is already running (pid ${lock.existingPid})`
+					: `Failed to acquire daemon lock: ${lock.error}`),
+				{ code: lock.error, existingPid: lock.existingPid ?? null },
+			)
+		}
+		this.lockHeld = true
 		this.stopping = false
 
-		this.ipc = await createIpcServer({
-			getStatus: () => this.snapshot(),
-			onAction: (action, body) => this.handleAction(action, body),
-		})
-		this.started = true
-		this.persistState()
-		this.logger.info(`daemon started (pid=${process.pid}, ipc=${this.ipc.url}, port=${this.bridgePort})`)
+		try {
+			this.ipc = await createIpcServer({
+				getStatus: () => this.snapshot(),
+				onAction: (action, body) => this.handleAction(action, body),
+			})
+			this.started = true
+			this.persistState()
+			this.logger.info(`daemon started (pid=${process.pid}, ipc=${this.ipc.url}, port=${this.bridgePort})`)
 
-		// Perform initial boot probe & decision
-		const now = this.clock()
-		const proc = await this.launcher.probeProcess({ expectedPid: null })
-		const plugin = proc.running
-			? await this.launcher.probeHealth()
-			: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
-		this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
+			// Perform initial boot probe & decision
+			const now = this.clock()
+			const proc = await this.launcher.probeProcess({ expectedPid: null })
+			const plugin = proc.running
+				? await this.launcher.probeHealth()
+				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
+			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
 
-		const cleanMarker = this.readEffectiveCleanMarker(proc.pid)
-		const decision = this.lifecycle.onBoot({
-			dshRunning: proc.running,
-			dshPid: proc.pid,
-			pluginHealthy: plugin.healthy,
-			cleanMarker,
-			launchOnBoot: this.launchOnBoot,
-			now,
-		})
-		this.logger.info(`boot decision: ${decision.action} (${decision.reason})`)
-		if (decision.action === 'launch-dsh') {
-			clearShutdownMarker(this.paths.shutdownMarkerFile)
-			try {
-				this.launcher.launchDsh({ background: false })
-			} catch (error) {
-				this.logger.error(`boot launch-dsh failed: ${error?.message ?? error}`)
+			const cleanMarker = this.readEffectiveCleanMarker(proc.pid)
+			const decision = this.lifecycle.onBoot({
+				dshRunning: proc.running,
+				dshPid: proc.pid,
+				pluginHealthy: plugin.healthy,
+				cleanMarker,
+				launchOnBoot: this.launchOnBoot,
+				now,
+			})
+			this.logger.info(`boot decision: ${decision.action} (${decision.reason})`)
+			if (decision.action === 'launch-dsh') {
+				clearShutdownMarker(this.paths.shutdownMarkerFile)
+				this.invokeLaunchDsh({ background: false, context: 'boot' })
+			}
+
+			this.tray = await this.trayFactory({
+				platform: this.platform,
+				binDir: this.paths.binDir,
+				ipcUrl: this.ipc.url,
+				ipcToken: this.ipc.token,
+				locale: this.locale,
+				enabled: this.enableTray,
+				logger: this.logger,
+			})
+
+			this.persistState()
+			this.timer = setInterval(() => {
+				void this.tick()
+			}, this.pollIntervalMs)
+			this.timer.unref?.()
+			return this.snapshot()
+		} catch (error) {
+			try { await this.ipc?.close?.() } catch { /* ignore */ }
+			this.ipc = null
+			releaseSingletonLock(this.paths.lockFile)
+			this.lockHeld = false
+			throw error
+		}
+	}
+
+	invokeLaunchDsh({ background = false, context = 'manual' } = {}) {
+		const onError = (error) => {
+			this.logger.error(`${context} launch-dsh spawn error: ${error?.message ?? error}`)
+			this.lifecycle.onExit({ code: 1, now: this.clock() })
+			this.persistState()
+		}
+		try {
+			const launched = this.launcher.launchDsh({ background, onError })
+			if (launched && launched.ok === false) {
+				this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
 				this.lifecycle.onExit({ code: 1, now: this.clock() })
 			}
+			return launched
+		} catch (error) {
+			onError(error)
+			return { ok: false, error: String(error?.code || error?.message || error) }
 		}
-
-		this.tray = await this.trayFactory({
-			platform: this.platform,
-			binDir: this.paths.binDir,
-			ipcUrl: this.ipc.url,
-			ipcToken: this.ipc.token,
-			locale: this.locale,
-			enabled: this.enableTray,
-			logger: this.logger,
-		})
-
-		this.persistState()
-		this.timer = setInterval(() => {
-			void this.tick()
-		}, this.pollIntervalMs)
-		this.timer.unref?.()
-		return this.snapshot()
 	}
 
 	async tick() {
@@ -198,7 +239,11 @@ export class NarwalDaemon {
 				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
 			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
 
-			const cleanMarker = proc.running ? null : this.readEffectiveCleanMarker(trackedPid)
+			// Consume any stale plugin-dispose marker while DSH is still running (hot-reload)
+			// so a subsequent real crash within the marker TTL triggers recovery.
+			const cleanMarker = proc.running
+				? (this.readEffectiveCleanMarker(proc.pid), null)
+				: this.readEffectiveCleanMarker(trackedPid)
 			const decision = this.lifecycle.onProbe({
 				dshRunning: proc.running,
 				dshPid: proc.pid,
@@ -221,12 +266,7 @@ export class NarwalDaemon {
 				this.logger.info('executing scheduled DSH crash restart')
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
 				this.lifecycle.markRestartLaunched(now)
-				try {
-					this.launcher.launchDsh({ background: true })
-				} catch (error) {
-					this.logger.error(`auto-restart launch failed: ${error?.message ?? error}`)
-					this.lifecycle.onExit({ code: 1, now: this.clock() })
-				}
+				this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
 			}
 
 			this.persistState()
@@ -246,25 +286,38 @@ export class NarwalDaemon {
 		if (action === 'start-dsh') {
 			clearShutdownMarker(this.paths.shutdownMarkerFile)
 			this.lifecycle.requestManualLaunch(now)
-			const launched = this.launcher.launchDsh({ background: false })
+			const launched = this.invokeLaunchDsh({ background: false, context: 'ipc-start' })
 			this.persistState()
-			return { ok: true, launched }
+			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}
 
 		if (action === 'open-dsh') {
-			const opened = this.launcher.openDsh()
-			if (!this.lastProbe.dshRunning) {
+			let opened
+			try {
+				opened = this.launcher.openDsh()
+			} catch (error) {
+				opened = { ok: false, error: String(error?.code || error?.message || error) }
+			}
+			if (opened?.ok !== false && !this.lastProbe.dshRunning) {
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
 				this.lifecycle.requestManualLaunch(now)
 			}
 			this.persistState()
-			return { ok: true, opened }
+			return { ok: opened?.ok !== false, ...(opened?.ok === false ? { error: opened.error } : {}), opened }
 		}
 
 		if (action === 'stop-dsh') {
 			const pid = this.lastProbe.dshPid ?? this.lifecycle.snapshot(now).dshPid
 			this.lifecycle.requestUserQuitDsh('ipc-stop-dsh')
 			const stopped = await this.launcher.stopDsh({ pid, reason: 'ipc-stop-dsh' })
+			if (stopped?.ok === false) {
+				// DSH did not terminate (e.g. timeout): keep state honest and do not record a clean exit.
+				this.lifecycle.cancelUserQuitRequest()
+				clearShutdownMarker(this.paths.shutdownMarkerFile)
+				this.logger.warn(`stop-dsh did not finish cleanly (${stopped.error ?? 'stop-failed'})`)
+				this.persistState()
+				return { ok: false, error: stopped.error ?? 'stop-failed', stopped }
+			}
 			this.lifecycle.onExit({ code: 0, pid, now: this.clock() })
 			this.lastProbe = {
 				dshRunning: false,
@@ -272,20 +325,27 @@ export class NarwalDaemon {
 				plugin: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] },
 			}
 			this.persistState()
-			return { ok: stopped?.ok !== false, stopped }
+			return { ok: true, stopped }
 		}
 
 		if (action === 'restart-dsh') {
 			const pid = this.lastProbe.dshPid ?? this.lifecycle.snapshot(now).dshPid
 			if (this.lastProbe.dshRunning || pid) {
 				this.lifecycle.requestUserQuitDsh('ipc-restart-dsh')
-				await this.launcher.stopDsh({ pid, reason: 'ipc-restart-dsh' })
+				const stopped = await this.launcher.stopDsh({ pid, reason: 'ipc-restart-dsh' })
+				if (stopped?.ok === false) {
+					this.lifecycle.cancelUserQuitRequest()
+					clearShutdownMarker(this.paths.shutdownMarkerFile)
+					this.logger.warn(`restart-dsh aborted because stop failed (${stopped.error ?? 'stop-failed'})`)
+					this.persistState()
+					return { ok: false, error: stopped.error ?? 'stop-failed', stopped }
+				}
 			}
 			clearShutdownMarker(this.paths.shutdownMarkerFile)
 			this.lifecycle.requestManualLaunch(this.clock())
-			const launched = this.launcher.launchDsh({ background: false })
+			const launched = this.invokeLaunchDsh({ background: false, context: 'ipc-restart' })
 			this.persistState()
-			return { ok: true, launched }
+			return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 		}
 
 		if (action === 'reset-breaker') {
@@ -323,6 +383,10 @@ export class NarwalDaemon {
 		try { await this.ipc?.close?.() } catch { /* ignore */ }
 		this.ipc = null
 		removeFileSafe(this.paths.stateFile)
+		if (this.lockHeld) {
+			releaseSingletonLock(this.paths.lockFile)
+			this.lockHeld = false
+		}
 		this.logger.info(`daemon stopped cleanly (${reason})`)
 	}
 }

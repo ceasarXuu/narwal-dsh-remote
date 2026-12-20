@@ -57,6 +57,7 @@ export function resolveDaemonPaths({ env = process.env, home = homedir() } = {})
 		pluginStatusFile: join(pluginStatusDir, 'status.json'),
 		daemonHome,
 		stateFile: join(daemonHome, 'daemon.json'),
+		lockFile: join(daemonHome, 'daemon.lock'),
 		shutdownMarkerFile: join(daemonHome, 'shutdown-marker.json'),
 		logFile: join(daemonHome, 'daemon.log'),
 		binDir: join(daemonHome, 'bin'),
@@ -96,6 +97,62 @@ export function removeFileSafe(filePath) {
 	try {
 		rmSync(filePath, { force: true })
 	} catch { /* ignore */ }
+}
+
+function defaultPidAlive(pid) {
+	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
+	try {
+		process.kill(pid, 0)
+		return true
+	} catch (error) {
+		return error?.code === 'EPERM'
+	}
+}
+
+/**
+ * Acquire an atomic singleton lock file for the daemon process.
+ * Recovers automatically from stale locks left by a dead process.
+ */
+export function acquireSingletonLock(lockFile, {
+	pid = process.pid,
+	now = Date.now(),
+	isPidAlive = defaultPidAlive,
+} = {}) {
+	ensureDir(dirname(lockFile))
+	for (let attempt = 0; attempt < 2; attempt += 1) {
+		try {
+			const fd = openSync(lockFile, 'wx', 0o600)
+			try {
+				writeFileSync(
+					fd,
+					`${JSON.stringify({ pid, at: new Date(now).toISOString(), atMs: now }, null, 2)}\n`,
+					'utf8',
+				)
+			} finally {
+				closeSync(fd)
+			}
+			return { ok: true, lockFile, pid }
+		} catch (error) {
+			if (error?.code !== 'EEXIST') {
+				return { ok: false, error: `lock-failed:${error?.code ?? error?.message ?? 'unknown'}` }
+			}
+			const existing = readJsonSafe(lockFile)
+			const existingPid = Number(existing?.pid)
+			if (Number.isInteger(existingPid) && existingPid > 0 && isPidAlive(existingPid)) {
+				return { ok: false, error: 'daemon-already-running', existingPid }
+			}
+			// Existing lock belongs to a dead process (or corrupted file): reclaim once.
+			removeFileSafe(lockFile)
+		}
+	}
+	return { ok: false, error: 'daemon-already-running' }
+}
+
+export function releaseSingletonLock(lockFile, { pid = process.pid } = {}) {
+	if (!lockFile) return
+	const existing = readJsonSafe(lockFile)
+	if (existing && Number(existing.pid) !== pid) return
+	removeFileSafe(lockFile)
 }
 
 /**

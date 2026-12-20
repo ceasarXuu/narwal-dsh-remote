@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, watch, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
@@ -59,6 +59,7 @@ export const Config = z.object({
 	port: z.union([z.number(), z.string()]).default(48317).disabled().volatile(),
 	/* 显式布尔即锁定面板：undefined 表示交给面板持久值，默认开。只影响自动**检查**。 */
 	autoUpdate: z.boolean().volatile().description('Check for Narwal updates automatically. It never installs anything; a set value overrides the settings panel.'),
+	daemonAutoStart: z.boolean().volatile().description('Register Narwal desktop daemon for OS login auto-start. Set false to opt out.'),
 	relayV2: z.object({
 		requireNative: z.boolean().description('Fail startup if encrypted transport is unavailable.'),
 		noiseDirectory: z.string().description('Path to the Narwal Noise Node runtime.'),
@@ -83,6 +84,43 @@ function writePluginDisposeMarker(reason = 'cordis-dispose') {
 			{ encoding: 'utf8', mode: 0o600 },
 		)
 	} catch { /* shutdown marker must not block plugin teardown */ }
+}
+
+/**
+ * Idempotently register the Narwal desktop daemon for OS login auto-start.
+ * Non-blocking and fail-open so missing OS tooling or opt-out flags never block plugin startup.
+ */
+function ensureDaemonAutostartInstalled(config, development, log) {
+	const explicitSetting = typeof config?.daemonAutoStart?.get === 'function'
+		? config.daemonAutoStart.get()
+		: config?.daemonAutoStart
+	const optedOut = explicitSetting === false
+		|| config?.daemon?.autoStart === false
+		|| process.env.NARWAL_DISABLE_DAEMON_AUTOSTART === '1'
+		|| process.env.CI === 'true'
+		|| process.env.NODE_ENV === 'test'
+		|| development
+	if (optedOut) return
+
+	const cliPath = fileURLToPath(new URL('./daemon/cli.js', import.meta.url))
+	if (!existsSync(cliPath)) return
+
+	const daemonHome = process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon')
+	void import('./daemon/autostart.js').then(async ({ getAutostartStatus, installAutostart }) => {
+		const current = await getAutostartStatus({ daemonHome })
+		if (current?.installed || current?.unsupported) return
+		const result = await installAutostart({
+			nodePath: process.execPath,
+			cliPath,
+			daemonHome,
+			load: true,
+		})
+		if (!result?.ok && result?.error !== 'unsupported-platform') {
+			log(`daemon auto-start registration skipped (${result?.error ?? 'unknown'})`)
+		}
+	}).catch(error => {
+		log('daemon auto-start registration failed', error)
+	})
 }
 
 /**
@@ -340,6 +378,7 @@ export async function apply(ctx, config) {
 		throw error
 	})
 	if (!hostManagedUpdates) scheduler.arm()
+	ensureDaemonAutostartInstalled(config, development, log)
 	ctx.on('loader/volatile-update', () => {
 		/*
 		 * volatile 变化意味着 Cordis 配置被重新读到：端口可能要换，自动检查的显式值

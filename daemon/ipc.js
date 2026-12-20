@@ -103,8 +103,14 @@ export async function createIpcServer({
 					return
 				}
 				const result = await onAction(action, body)
+				const ok = result?.ok !== false
 				// Respond cleanly before quitting daemon so the caller receives confirmation.
-				sendJson(res, { ok: result?.ok !== false, action, result: result ?? {} })
+				sendJson(res, {
+					ok,
+					...(ok ? {} : { error: result?.error ?? 'action-failed' }),
+					action,
+					result: result ?? {},
+				})
 				return
 			}
 

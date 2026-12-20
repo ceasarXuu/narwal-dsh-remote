@@ -212,6 +212,11 @@ export function createLifecycleMachine(userOptions = {}) {
 			return { action: 'stop-dsh', reason }
 		},
 
+		cancelUserQuitRequest() {
+			userQuitRequested = false
+			return { action: 'continue' }
+		},
+
 		requestDaemonStop(reason = 'daemon-stop') {
 			state = DAEMON_STATES.STOPPING
 			userQuitRequested = true

@@ -25,6 +25,7 @@ import { NarwalDaemon } from '../daemon/daemon.js'
 import {
 	buildLaunchCommand,
 	detectDshInstallation,
+	launchDsh,
 	probePluginHealth,
 	stopDsh,
 } from '../daemon/dsh-launcher.js'
@@ -36,12 +37,14 @@ import {
 	isCleanExit,
 } from '../daemon/lifecycle.js'
 import {
+	acquireSingletonLock,
 	readShutdownMarker,
+	releaseSingletonLock,
 	resolveDaemonPaths,
 	writeShutdownMarker,
 } from '../daemon/paths.js'
 import { buildTrayModel, renderTrayStatusText } from '../daemon/tray-model.js'
-import { buildTrayLaunchSpec, resolveTrayAssets } from '../daemon/tray.js'
+import { buildTrayLaunchSpec, resolveTrayAssets, startTrayAdapter } from '../daemon/tray.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../', import.meta.url))
 const CLI_PATH = join(REPO_ROOT, 'daemon', 'cli.js')
@@ -265,17 +268,107 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 		runExecFile: execStub,
 	})
 	assert.equal(installed.ok, true)
-	assert.ok(existsSync(installed.vbsPath))
+	assert.equal(installed.mode, 'task')
+	// Only one primary mechanism active when schtasks succeeds: no Startup VBS duplicate.
+	assert.equal(existsSync(installed.vbsPath), false)
 	assert.ok(existsSync(installed.ps1Path))
 	assert.equal(calls[0].cmd, 'schtasks.exe')
 
 	const status = await getWindowsAutostartStatus({ appData, daemonHome, runExecFile: execStub })
-	assert.equal(status.startupInstalled, true)
+	assert.equal(status.startupInstalled, false)
 	assert.equal(status.taskInstalled, true)
+
+	// When schtasks fails, falls back to Startup folder VBS cleanly (still single active mechanism).
+	const failExec = mockExecFile([], () => new Error('schtasks denied'))
+	const fallback = await installWindowsAutostart({
+		appData,
+		daemonHome,
+		cliPath,
+		runExecFile: failExec,
+	})
+	assert.equal(fallback.ok, true)
+	assert.equal(fallback.mode, 'startup-fallback')
+	assert.ok(existsSync(fallback.vbsPath))
+
+	// Re-installing with working schtasks removes the stale Startup VBS.
+	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	assert.equal(existsSync(fallback.vbsPath), false)
 
 	await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: execStub })
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
+})
+
+test('dsh-launcher: missing executable and async spawn error return structured failure safely', () => {
+	const missingMac = launchDsh({
+		platform: 'darwin',
+		appPath: '/Applications/DoesNotExist.app',
+		exists: () => false,
+	})
+	assert.equal(missingMac.ok, false)
+	assert.equal(missingMac.error, 'executable-not-found')
+
+	const missingWin = launchDsh({
+		platform: 'win32',
+		appPath: 'C:\\Missing\\DeepSeek Harness.exe',
+		exists: () => false,
+	})
+	assert.equal(missingWin.ok, false)
+	assert.equal(missingWin.error, 'executable-not-found')
+
+	// Simulated child emitting async ENOENT error must be caught by listener.
+	let captured = null
+	let errorHandler = null
+	const asyncErrRes = launchDsh({
+		platform: 'linux',
+		appPath: '/usr/bin/fake-dsh',
+		exists: () => true,
+		onError: err => { captured = err },
+		spawnImpl: () => ({
+			pid: undefined,
+			on(ev, fn) { if (ev === 'error') errorHandler = fn },
+			unref() {},
+		}),
+	})
+	assert.equal(asyncErrRes.ok, true)
+	assert.equal(typeof errorHandler, 'function')
+	errorHandler(Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }))
+	assert.equal(captured?.code, 'ENOENT')
+})
+
+test('tray: macOS missing swiftc logs actionable warning and degrades headless', async t => {
+	const dir = makeTempDir(t, 'narwal-tray-noswift-')
+	const warnings = []
+	const handle = await startTrayAdapter({
+		platform: 'darwin',
+		binDir: dir,
+		ipcUrl: 'http://127.0.0.1:49999',
+		ipcToken: 'tok',
+		runExecFile: mockExecFile([], () => new Error('swiftc: command not found')),
+		logger: { info() {}, warn: m => warnings.push(m), error() {} },
+	})
+	assert.equal(handle.active, false)
+	assert.equal(handle.reason, 'swiftc-failed')
+	assert.ok(warnings.some(w => /xcode-select --install/.test(w)))
+})
+
+test('paths: singleton lock blocks live duplicate daemon and reclaims stale lock', t => {
+	const dir = makeTempDir(t, 'narwal-lock-')
+	const lockFile = join(dir, 'daemon.lock')
+	const first = acquireSingletonLock(lockFile, { pid: 1001, isPidAlive: p => p === 1001 })
+	assert.equal(first.ok, true)
+
+	const dup = acquireSingletonLock(lockFile, { pid: 1002, isPidAlive: p => p === 1001 })
+	assert.equal(dup.ok, false)
+	assert.equal(dup.error, 'daemon-already-running')
+	assert.equal(dup.existingPid, 1001)
+
+	// Dead PID lock is reclaimed automatically.
+	const reclaimed = acquireSingletonLock(lockFile, { pid: 1002, isPidAlive: () => false })
+	assert.equal(reclaimed.ok, true)
+
+	releaseSingletonLock(lockFile, { pid: 1002 })
+	assert.equal(existsSync(lockFile), false)
 })
 
 /* ---------------- DSH Launcher & Health Probe ---------------- */
@@ -459,19 +552,22 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 	assert.equal(bootStatus.status.lifecycle.state, DAEMON_STATES.STARTING_DSH)
 	assert.equal((await client.sendAction('bogus-action')).ok, false)
 
-	// Plugin dispose while PID is STILL alive must be ignored (plugin hot-reload).
+	// Plugin dispose while PID is STILL alive must be ignored AND consumed from disk
+	// so a subsequent real crash within marker TTL is never masked!
 	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
 	assert.equal(daemon.readEffectiveCleanMarker(dshPid), null)
+	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'stale hot-reload marker must be deleted')
 
-	// Confirm running state on next monitor tick.
+	// Confirm running state on next monitor tick. Also write another plugin-dispose
+	// marker while DSH stays alive to verify tick() itself consumes it.
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: dshPid, now: clockMs })
 	await daemon.tick()
 	const status1 = await client.getStatus()
 	assert.equal(status1.status.dshRunning, true)
 	assert.equal(status1.status.lifecycle.state, DAEMON_STATES.RUNNING)
+	assert.equal(existsSync(paths.shutdownMarkerFile), false, 'tick() must consume live hot-reload marker')
 
-	// Simulate unexpected crash (no marker) -> backoff -> auto-restart.
-	const deadMarker = join(paths.daemonHome, 'shutdown-marker.json')
-	rmSync(deadMarker, { force: true })
+	// Simulate unexpected crash WITHOUT manually deleting marker -> backoff -> auto-restart.
 	dshRunning = false
 	pluginHealthy = false
 	const crashDecision = await daemon.tick()
@@ -486,6 +582,10 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 	// Confirm running after auto-restart.
 	await daemon.tick()
 	assert.equal((await client.getStatus()).status.lifecycle.state, DAEMON_STATES.RUNNING)
+
+	// Second daemon instance cannot start while singleton lock is held.
+	const secondDaemon = new NarwalDaemon({ paths, enableTray: false, pollIntervalMs: 60_000 })
+	await assert.rejects(() => secondDaemon.start(), err => err?.code === 'daemon-already-running')
 
 	// Clean stop via IPC must NOT trigger crash recovery.
 	const stopResp = await client.sendAction('stop-dsh')
@@ -502,7 +602,44 @@ test('NarwalDaemon integrates IPC auth, crash auto-restart, hot-reload ignore, a
 	await new Promise(resolve => setTimeout(resolve, 40))
 	assert.equal(quitCode, 0)
 	assert.equal(existsSync(paths.stateFile), false)
+	assert.equal(existsSync(paths.lockFile), false)
 	assert.equal(readShutdownMarker(paths.shutdownMarkerFile)?.kind, 'daemon-stop')
+})
+
+test('NarwalDaemon: stop-dsh and restart-dsh stay honest when stop times out', async t => {
+	const dir = makeTempDir(t, 'narwal-stop-timeout-')
+	const paths = makePaths(dir)
+	let launches = 0
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'darwin',
+		pollIntervalMs: 60_000,
+		enableTray: false,
+		launcher: {
+			probeProcess: async () => ({ running: true, pid: 777, source: 'mock' }),
+			probeHealth: async () => ({ healthy: true, version: '0.6.11', deviceCount: 0, devices: [] }),
+			launchDsh: () => { launches += 1; return { ok: true, pid: 778 } },
+			openDsh: () => ({ ok: true }),
+			stopDsh: async () => ({ ok: false, waited: true, clean: false, error: 'stop-timeout' }),
+			isPidAlive: pid => pid === 777,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+	await daemon.start()
+
+	const client = createIpcClient({ stateFile: paths.stateFile })
+	const stopResp = await client.sendAction('stop-dsh')
+	assert.equal(stopResp.ok, false)
+	assert.equal(stopResp.error, 'stop-timeout')
+	const afterStop = await client.getStatus()
+	assert.equal(afterStop.status.dshRunning, true)
+	assert.equal(afterStop.status.lifecycle.state, DAEMON_STATES.RUNNING)
+	assert.equal(afterStop.status.lifecycle.userQuitRequested, false)
+
+	const restartResp = await client.sendAction('restart-dsh')
+	assert.equal(restartResp.ok, false)
+	assert.equal(restartResp.error, 'stop-timeout')
+	assert.equal(launches, 0, 'restart-dsh must not spawn a duplicate DSH when stop times out')
 })
 
 /* ---------------- CLI Smoke Test ---------------- */
@@ -515,9 +652,22 @@ test('CLI smoke: help, dry-run install, and tray --print work cleanly', t => {
 	assert.match(help, /launch-dsh/)
 	assert.match(help, /tray/)
 
-	const dry = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'install', '--dry-run', '--json'], { env, encoding: 'utf8' }))
-	assert.equal(dry.ok, true)
-	assert.equal(dry.dryRun, true)
+	if (process.platform === 'darwin' || process.platform === 'win32') {
+		const dry = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'install', '--dry-run', '--json'], { env, encoding: 'utf8' }))
+		assert.equal(dry.ok, true)
+		assert.equal(dry.dryRun, true)
+	} else {
+		let stdout = ''
+		try {
+			execFileSync(process.execPath, [CLI_PATH, 'install', '--dry-run', '--json'], { env, encoding: 'utf8' })
+			assert.fail('expected non-zero exit on unsupported platform')
+		} catch (error) {
+			stdout = String(error?.stdout ?? '')
+		}
+		const dry = JSON.parse(stdout)
+		assert.equal(dry.ok, false)
+		assert.equal(dry.error, 'unsupported-platform')
+	}
 
 	const tray = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'tray', '--json', '--locale', 'en'], { env, encoding: 'utf8' }))
 	assert.equal(tray.locale, 'en')

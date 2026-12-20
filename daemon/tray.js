@@ -136,7 +136,10 @@ export async function startTrayAdapter({
 	if (platform === 'darwin') {
 		const compiled = await ensureMacTrayBinary({ binDir, sourcePath: assets.macHelperSource, runExecFile })
 		if (!compiled.ok) {
-			logger?.warn(`tray helper unavailable (${compiled.error}); continuing headless`)
+			const hint = compiled.error === 'swiftc-failed'
+				? ' (install Xcode Command Line Tools via `xcode-select --install` to enable the macOS menu bar icon)'
+				: ''
+			logger?.warn(`tray helper unavailable (${compiled.error})${hint}; continuing headless`)
 			return noop(compiled.error)
 		}
 		macBinaryPath = compiled.binaryPath

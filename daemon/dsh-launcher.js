@@ -237,20 +237,55 @@ export function launchDsh({
 	bundleId = MAC_DSH_BUNDLE_ID,
 	background = false,
 	spawnImpl = spawn,
+	exists = existsSync,
+	onError = null,
 } = {}) {
-	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform })
+	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, exists })
 	const { command, args } = buildLaunchCommand({
 		platform,
 		appPath: install.appPath,
 		bundleId: install.bundleId ?? bundleId,
 		background,
 	})
-	const child = spawnImpl(command, args, {
-		detached: true,
-		stdio: 'ignore',
-		windowsHide: false,
+
+	// Fail fast with structured error when a concrete executable/bundle path is missing.
+	if (platform === 'darwin' && install.appPath && !exists(install.appPath)) {
+		return { ok: false, error: 'executable-not-found', command, args, appPath: install.appPath, pid: null }
+	}
+	if (platform !== 'darwin' && command && (command.includes('/') || command.includes('\\')) && !exists(command)) {
+		return { ok: false, error: 'executable-not-found', command, args, appPath: install.appPath, pid: null }
+	}
+
+	let child
+	try {
+		child = spawnImpl(command, args, {
+			detached: true,
+			stdio: 'ignore',
+			windowsHide: false,
+		})
+	} catch (error) {
+		const message = String(error?.code || error?.message || error)
+		onError?.(error)
+		return { ok: false, error: message, command, args, pid: null }
+	}
+
+	// Always attach an error listener so async ENOENT/EACCES never crashes the daemon.
+	let spawnError = null
+	child?.on?.('error', error => {
+		spawnError = error
+		onError?.(error)
 	})
 	child?.unref?.()
+
+	if (spawnError) {
+		return {
+			ok: false,
+			error: String(spawnError?.code || spawnError?.message || spawnError),
+			command,
+			args,
+			pid: null,
+		}
+	}
 	return { ok: true, command, args, pid: typeof child?.pid === 'number' ? child.pid : null }
 }
 

@@ -263,7 +263,7 @@ export async function installWindowsAutostart({
 	daemonHome = '',
 	nodePath = 'node.exe',
 	cliPath,
-	mode = 'both',
+	mode = 'auto',
 	taskName = WIN_TASK_NAME,
 	dryRun = false,
 	runExecFile = execFile,
@@ -276,35 +276,81 @@ export async function installWindowsAutostart({
 		daemonHome,
 		logPath: daemonHome ? join(daemonHome, 'daemon-stderr.log') : '',
 	})
-	const schtasksArgs = generateWindowsSchtasksArgs({ action: 'create', taskName, launcherPath: paths.vbsPath })
+	// Primary mechanism: Scheduled Task pointing at PowerShell launcher (single active entry).
+	// Fallback mechanism: Startup folder VBS launcher only when schtasks fails/is unavailable.
+	const taskLauncherPath = mode === 'startup' ? paths.vbsPath : paths.ps1Path
+	const schtasksArgs = generateWindowsSchtasksArgs({ action: 'create', taskName, launcherPath: taskLauncherPath })
 
 	if (dryRun) {
 		return {
 			ok: true,
 			platform: 'win32',
 			dryRun: true,
+			mode: mode === 'auto' ? 'task' : mode,
 			taskName,
 			vbsPath: paths.vbsPath,
 			ps1Path: paths.ps1Path,
 			vbsContent,
 			ps1Content,
-			commands: [['schtasks.exe', ...schtasksArgs]],
+			commands: mode === 'startup' ? [] : [['schtasks.exe', ...schtasksArgs]],
 		}
 	}
 
-	if (mode === 'startup' || mode === 'both') {
+	const commands = []
+	if (mode === 'startup') {
 		mkdirSync(dirname(paths.vbsPath), { recursive: true })
 		writeFileSync(paths.vbsPath, vbsContent, 'utf8')
+		try {
+			await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'delete', taskName }))
+		} catch { /* ignore when task does not exist */ }
+		return {
+			ok: true,
+			platform: 'win32',
+			mode: 'startup',
+			taskName,
+			vbsPath: paths.vbsPath,
+			ps1Path: paths.ps1Path,
+			commands,
+		}
 	}
+
 	mkdirSync(dirname(paths.ps1Path), { recursive: true })
 	writeFileSync(paths.ps1Path, ps1Content, 'utf8')
 
-	const commands = []
-	if (mode === 'task' || mode === 'both') {
-		await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
-		commands.push(['schtasks.exe', ...schtasksArgs])
+	if (mode === 'task' || mode === 'auto') {
+		try {
+			await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
+			commands.push(['schtasks.exe', ...schtasksArgs])
+			// Ensure no duplicate Startup folder launcher remains active.
+			if (existsSync(paths.vbsPath)) rmSync(paths.vbsPath, { force: true })
+			return {
+				ok: true,
+				platform: 'win32',
+				mode: 'task',
+				taskName,
+				vbsPath: paths.vbsPath,
+				ps1Path: paths.ps1Path,
+				commands,
+			}
+		} catch (error) {
+			if (mode === 'task') throw error
+			// Fall back to Startup folder VBS when Task Scheduler is blocked/unavailable.
+			mkdirSync(dirname(paths.vbsPath), { recursive: true })
+			writeFileSync(paths.vbsPath, vbsContent, 'utf8')
+			return {
+				ok: true,
+				platform: 'win32',
+				mode: 'startup-fallback',
+				fallbackReason: String(error?.message ?? error),
+				taskName,
+				vbsPath: paths.vbsPath,
+				ps1Path: paths.ps1Path,
+				commands,
+			}
+		}
 	}
-	return { ok: true, platform: 'win32', taskName, vbsPath: paths.vbsPath, ps1Path: paths.ps1Path, commands }
+
+	throw new Error(`Unsupported Windows autostart mode: ${mode}`)
 }
 
 export async function uninstallWindowsAutostart({
