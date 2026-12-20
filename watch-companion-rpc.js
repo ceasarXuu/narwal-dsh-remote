@@ -152,14 +152,14 @@ function collectSessionQuestions(item) {
 }
 
 async function resolveQuestionCallId(bridge, peer, sessionId, questionId) {
-	if (!bridge?.deps?.invoke || !peer || !sessionId || !questionId) return questionId
+	if (!bridge?.deps?.invoke || !peer || !sessionId || !questionId) return null
 	try {
 		const list = await bridge.deps.invoke({ namespace: 'session', method: 'list', args: { _request: {} }, peer })
 		const item = (Array.isArray(list?.items) ? list.items : []).find(s => s?.sessionId === sessionId)
-		if (!item) return questionId
+		if (!item) return null
 		const match = collectSessionQuestions(item).find(q => q.id === questionId || q.callId === questionId)
-		return match?.callId ?? questionId
-	} catch { return questionId }
+		return match?.callId ?? null
+	} catch { return null }
 }
 
 export function buildWatchReplyPayload(request, reqId, resolvedCallId) {
@@ -284,9 +284,12 @@ export async function handleWatchAction({
 	}
 
 	let resolvedCallId
-	if (request.kind === 'question' && !request.eventId && !request.callId && request.sessionId && request.questionId) {
+	if (request.kind === 'question' && !request.eventId && !request.callId) {
 		const { peer, dispose } = acquirePeer(bridge, pairId)
 		try { resolvedCallId = await resolveQuestionCallId(bridge, peer, request.sessionId, request.questionId) } finally { dispose?.() }
+		if (!resolvedCallId) {
+			return { action, ok: false, error: 'question_not_found', ...reqTag }
+		}
 	}
 	const replyPayload = buildWatchReplyPayload(request, reqId, resolvedCallId)
 	const handler = quickReplyHandler ?? new QuickReplyHandler(bridge, { now })
