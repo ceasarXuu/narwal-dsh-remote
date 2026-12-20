@@ -197,11 +197,7 @@ test('createPluginUpdater: registry fallback cancels non-OK body and reports ava
 					json: async () => { throw new Error('must not parse non-OK body') },
 				}
 			}
-			return {
-				ok: true,
-				status: 200,
-				json: async () => mirrorPayload,
-			}
+			return streamResponse(Buffer.from(JSON.stringify(mirrorPayload), 'utf8'))
 		},
 	})
 
@@ -248,17 +244,13 @@ test('createPluginUpdater: coalesces concurrent checkForUpdate calls (single-fli
 		fetchImpl: async () => {
 			fetchCalls += 1
 			await gate
-			return {
-				ok: true,
-				status: 200,
-				json: async () => ({
+			return streamResponse(Buffer.from(JSON.stringify({
 					version: '0.6.12',
 					dist: {
 						tarball: 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
 						shasum: 'a'.repeat(40),
 					},
-				}),
-			}
+				}), 'utf8'))
 		},
 	})
 
@@ -309,18 +301,14 @@ test('createPluginUpdater: end-to-end atomic swap with real tgz, integrity check
 		restartDsh: async () => { events.push('restart-dsh'); return { ok: true } },
 		fetchImpl: async (url) => {
 			if (url.endsWith('/latest')) {
-				return {
-					ok: true,
-					status: 200,
-					json: async () => ({
+				return streamResponse(Buffer.from(JSON.stringify({
 						version: '0.6.12',
 						engines: { dsh: '>=0.2.1-rc.1 <0.4.0-0' },
 						dist: {
 							tarball: 'https://registry.npmmirror.com/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
 							integrity,
 						},
-					}),
-				}
+					}), 'utf8'))
 			}
 			downloadCount += 1
 			if (url.includes('registry.npmmirror.com')) {
@@ -371,17 +359,13 @@ test('createPluginUpdater: rolls back cleanly when second rename fails during sw
 		},
 		fetchImpl: async (url) => {
 			if (url.endsWith('/latest')) {
-				return {
-					ok: true,
-					status: 200,
-					json: async () => ({
+				return streamResponse(Buffer.from(JSON.stringify({
 						version: '0.6.12',
 						dist: {
 							tarball: 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
 							shasum,
 						},
-					}),
-				}
+					}), 'utf8'))
 			}
 			return streamResponse(bytes)
 		},
@@ -407,17 +391,13 @@ test('createPluginUpdater: rejects bad integrity and unsafe tar paths before ext
 		pluginDir,
 		fetchImpl: async (url) => {
 			if (url.endsWith('/latest')) {
-				return {
-					ok: true,
-					status: 200,
-					json: async () => ({
+				return streamResponse(Buffer.from(JSON.stringify({
 						version: '0.6.12',
 						dist: {
 							tarball: 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
 							shasum: '0'.repeat(40),
 						},
-					}),
-				}
+					}), 'utf8'))
 			}
 			return streamResponse(bytes)
 		},
@@ -448,17 +428,13 @@ test('createPluginUpdater: win32 stops DSH before swapping plugin directory', as
 		},
 		fetchImpl: async (url) => {
 			if (url.endsWith('/latest')) {
-				return {
-					ok: true,
-					status: 200,
-					json: async () => ({
+				return streamResponse(Buffer.from(JSON.stringify({
 						version: '0.6.12',
 						dist: {
 							tarball: 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
 							integrity,
 						},
-					}),
-				}
+					}), 'utf8'))
 			}
 			return streamResponse(bytes)
 		},

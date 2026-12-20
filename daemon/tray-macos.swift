@@ -523,7 +523,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
         request.httpMethod = "POST"
-        request.timeoutInterval = (action == "apply-plugin-update") ? 90.0 : 15.0
+        request.timeoutInterval = (action == "apply-plugin-update") ? 90.0 : 25.0
         request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(

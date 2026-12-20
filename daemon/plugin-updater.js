@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { newerVersion } from '../runtime-updates.js'
 import { comparePolicySemver, PACKAGE } from '../update-policy.js'
+import { acquireSingletonLock, releaseSingletonLock } from './paths.js'
 
 export const DEFAULT_REGISTRIES = Object.freeze([
 	'https://registry.npmjs.org',
@@ -25,6 +26,7 @@ export const INITIAL_CHECK_DELAY_MS = 60_000
 const CHECK_TIMEOUT_MS = 8_000
 const DOWNLOAD_TIMEOUT_MS = 60_000
 const MAX_REDIRECTS = 3
+const MAX_METADATA_BYTES = 1_048_576
 const TAR_LIST_MAX_BUFFER = 16 * 1024 * 1024
 
 const SRI_SHA512_RE = /^sha512-([A-Za-z0-9+/=]+)$/
@@ -271,7 +273,14 @@ export function createPluginUpdater({
 					await cancelBodySafely(response)
 					continue
 				}
-				const payload = await response.json()
+				const rawMeta = await readBoundedStream(response, MAX_METADATA_BYTES)
+				let payload
+				try {
+					payload = JSON.parse(rawMeta.toString('utf8'))
+				} catch {
+					lastError = `${base}: invalid JSON metadata`
+					continue
+				}
 				if (!payload || typeof payload !== 'object' || typeof payload.version !== 'string' || !payload.version.trim()) {
 					lastError = `${base}: invalid metadata payload`
 					continue
@@ -532,6 +541,18 @@ export function createPluginUpdater({
 
 			const previousVersion = meta.version
 			const targetVersion = candidate.latestVersion
+			const lockPath = join(dirname(resolvedDir), '.narwal-plugin-update.lock')
+			const lock = acquireSingletonLock(lockPath, { now: clock() })
+			if (!lock.ok) {
+				return {
+					ok: false,
+					errorCode: 'update-in-progress',
+					error: lock.existingPid
+						? `Another plugin update is already running (pid ${lock.existingPid})`
+						: `Unable to acquire update lock (${lock.error ?? 'locked'})`,
+				}
+			}
+
 			const runId = randomBytes(6).toString('hex')
 			const stageDir = stagingRoot
 				? join(resolve(stagingRoot), `.narwal-plugin-update-${runId}`)
@@ -542,6 +563,7 @@ export function createPluginUpdater({
 			let stoppedForSwap = false
 			let movedOld = false
 			let movedNew = false
+			let rollbackFailed = false
 
 			setState({
 				state: 'updating',
@@ -563,6 +585,18 @@ export function createPluginUpdater({
 
 				await mkdir(extractDir, { recursive: true, mode: 0o700 })
 				await writeFile(tgzPath, bytes, { mode: 0o600 })
+
+				// Validate entry types via verbose listing: allow ONLY regular files ('-') and directories ('d').
+				const { stdout: verboseStdout } = await defaultRunExecFile(
+					execFileImpl,
+					'tar',
+					['-tvzf', tgzPath],
+					{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
+				)
+				const verboseLines = String(verboseStdout ?? '').split(/\r?\n/).filter(Boolean)
+				if (verboseLines.length === 0 || verboseLines.some(line => line[0] !== '-' && line[0] !== 'd')) {
+					throw Object.assign(new Error('Tarball contains disallowed non-regular entry types (symlinks/hardlinks/devices)'), { code: 'tar-entry-type-unsafe' })
+				}
 
 				const { stdout: listStdout } = await defaultRunExecFile(
 					execFileImpl,
@@ -615,7 +649,12 @@ export function createPluginUpdater({
 							await rename(backupDir, resolvedDir)
 							movedOld = false
 						} catch (rollbackError) {
-							logSafely(logger, 'error', `CRITICAL: plugin rollback failed: ${rollbackError?.message ?? rollbackError}`)
+							rollbackFailed = true
+							logSafely(logger, 'error', `CRITICAL: plugin rollback failed: ${rollbackError?.message ?? rollbackError}; backup preserved at ${backupDir}`)
+							throw Object.assign(
+								new Error(`Plugin swap and rollback failed; backup preserved at ${backupDir}: ${rollbackError?.message ?? rollbackError}`),
+								{ code: 'rollback-failed', backupPath: backupDir, cause: rollbackError },
+							)
 						}
 					}
 					throw Object.assign(
@@ -624,18 +663,46 @@ export function createPluginUpdater({
 					)
 				}
 
+				let restartErrorMessage = null
 				if (wasRunning) {
 					try {
 						const restartRes = await restartDsh()
 						if (restartRes?.ok === false) {
-							logSafely(logger, 'warn', `DSH restart after plugin update failed: ${restartRes.error ?? 'unknown'}`)
+							restartErrorMessage = restartRes.error ?? 'unknown'
+							logSafely(logger, 'warn', `DSH restart after plugin update failed: ${restartErrorMessage}`)
 						}
 					} catch (restartError) {
-						logSafely(logger, 'warn', `DSH restart after plugin update threw: ${restartError?.message ?? restartError}`)
+						restartErrorMessage = String(restartError?.message ?? restartError)
+						logSafely(logger, 'warn', `DSH restart after plugin update threw: ${restartErrorMessage}`)
 					}
 				}
 
 				const updatedAt = clock()
+				if (restartErrorMessage) {
+					setState({
+						state: 'error',
+						currentVersion: targetVersion,
+						latestVersion: targetVersion,
+						compatible: true,
+						tarballUrl: null,
+						integrity: null,
+						shasum: null,
+						updatedAt,
+						errorCode: 'restart-failed',
+						error: `Updated to v${targetVersion}, but DSH restart failed: ${restartErrorMessage}`,
+						isGitCheckout: false,
+					})
+					return {
+						ok: false,
+						updated: true,
+						restarted: false,
+						from: previousVersion,
+						to: targetVersion,
+						errorCode: 'restart-failed',
+						error: state.error,
+					}
+				}
+
 				setState({
 					state: 'updated',
 					currentVersion: targetVersion,
@@ -652,11 +719,12 @@ export function createPluginUpdater({
 				return {
 					ok: true,
 					updated: true,
+					restarted: wasRunning ? true : undefined,
 					from: previousVersion,
 					to: targetVersion,
 				}
 			} catch (error) {
-				if (stoppedForSwap && !movedNew) {
+				if (stoppedForSwap && !movedNew && !rollbackFailed) {
 					try { await restartDsh() } catch { /* best-effort restore */ }
 				}
 				const errorCode = typeof error?.code === 'string' && error.code ? error.code : 'apply-failed'
@@ -668,11 +736,18 @@ export function createPluginUpdater({
 					currentVersion: previousVersion,
 					latestVersion: targetVersion,
 					...(clearCandidate ? { tarballUrl: null, integrity: null, shasum: null } : {}),
+					...(error?.backupPath ? { backupPath: error.backupPath } : {}),
 					errorCode,
 					error: message,
 				})
-				return { ok: false, errorCode, error: message }
+				return {
+					ok: false,
+					errorCode,
+					error: message,
+					...(error?.backupPath ? { backupPath: error.backupPath } : {}),
+				}
 			} finally {
+				releaseSingletonLock(lockPath)
 				await rm(stageDir, { recursive: true, force: true }).catch(() => {})
 				if (movedNew || (!movedOld && existsSync(backupDir))) {
 					await rm(backupDir, { recursive: true, force: true }).catch(() => {})

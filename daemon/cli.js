@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
 	getAutostartStatus,
@@ -16,6 +15,7 @@ import {
 	probeDshProcess,
 	probePluginHealth,
 	readPersistedPairedDevices,
+	stopDsh,
 } from './dsh-launcher.js'
 import { createIpcClient } from './ipc.js'
 import { DAEMON_STATES } from './lifecycle.js'
@@ -289,7 +289,6 @@ async function cmdCheckUpdate(flags, paths) {
 
 	const updater = createPluginUpdater({
 		pluginDir: resolveInstalledPluginDir(),
-		stagingRoot: join(paths.daemonHome, 'staging'),
 	})
 	const status = await updater.checkForUpdate({ force: true })
 	if (flags.get('json')) printJson(status)
@@ -321,7 +320,12 @@ async function cmdUpdatePlugin(flags, paths) {
 
 	const updater = createPluginUpdater({
 		pluginDir: resolveInstalledPluginDir(),
-		stagingRoot: join(paths.daemonHome, 'staging'),
+		isDshRunning: async () => (await probeDshProcess({ statusFile: paths.pluginStatusFile })).running,
+		stopDsh: async () => {
+			const proc = await probeDshProcess({ statusFile: paths.pluginStatusFile })
+			return stopDsh({ pid: proc.pid, markerFile: paths.shutdownMarkerFile, reason: 'cli-plugin-update' })
+		},
+		restartDsh: async () => launchDsh({ background: true }),
 	})
 	const result = await updater.applyUpdate()
 	if (flags.get('json')) printJson(result)

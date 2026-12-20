@@ -148,7 +148,6 @@ export class NarwalDaemon {
 		this.lastProbe = { dshRunning: false, dshPid: null, plugin: { healthy: false, deviceCount: 0, devices: [] } }
 		this.pluginUpdater = options.pluginUpdater ?? createPluginUpdater({
 			pluginDir: resolveInstalledPluginDir(),
-			stagingRoot: join(this.paths.daemonHome, 'staging'),
 			getDshVersion: () => this.lastProbe?.plugin?.dshVersion ?? null,
 			isDshRunning: () => Boolean(this.lastProbe?.dshRunning),
 			stopDsh: () => this.handleAction('stop-dsh'),
