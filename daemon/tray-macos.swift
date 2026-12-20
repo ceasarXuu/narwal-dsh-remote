@@ -222,6 +222,38 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(connectingItem)
     }
 
+    private func makeHintItem(label: String) -> NSMenuItem {
+        let horizontalInset: CGFloat = 14.0
+        let verticalInset: CGFloat = 6.0
+        let labelWidth = menuWidth - horizontalInset * 2.0
+
+        let field = NSTextField(wrappingLabelWithString: label)
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        field.textColor = .secondaryLabelColor
+        field.preferredMaxLayoutWidth = labelWidth
+        field.isSelectable = false
+
+        let fitted = field.fittingSize
+        let rowHeight = max(24.0, ceil(fitted.height) + verticalInset * 2.0)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: menuWidth, height: rowHeight))
+        container.autoresizingMask = [.width]
+        container.addSubview(field)
+
+        NSLayoutConstraint.activate([
+            container.heightAnchor.constraint(equalToConstant: rowHeight),
+            field.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: horizontalInset),
+            field.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -horizontalInset),
+            field.topAnchor.constraint(equalTo: container.topAnchor, constant: verticalInset),
+            field.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -verticalInset),
+        ])
+
+        let item = NSMenuItem()
+        item.isEnabled = false
+        item.view = container
+        return item
+    }
+
     private func makeHeaderItem(label: String) -> NSMenuItem {
         let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
         item.isEnabled = false
@@ -398,6 +430,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 continue
             }
             switch item.kind {
+            case "hint":
+                menu.addItem(makeHintItem(label: item.label ?? ""))
             case "header":
                 menu.addItem(makeHeaderItem(label: item.label ?? ""))
             case "device":

@@ -3,6 +3,7 @@ import { DAEMON_STATES } from './lifecycle.js'
 const COPY = {
 	zh: {
 		appTitle: 'Narwal',
+		purposeHint: '可在手机端远程唤起已退出的 DeepSeek Harness',
 		pairedDevicesHeader: '已配对设备',
 		noDevices: '暂无已配对设备',
 		statusLan: '已连接',
@@ -21,6 +22,7 @@ const COPY = {
 	},
 	'zh-Hant': {
 		appTitle: 'Narwal',
+		purposeHint: '可在手機端遠端喚起已退出的 DeepSeek Harness',
 		pairedDevicesHeader: '已配對裝置',
 		noDevices: '尚無已配對裝置',
 		statusLan: '已連線',
@@ -39,6 +41,7 @@ const COPY = {
 	},
 	en: {
 		appTitle: 'Narwal',
+		purposeHint: 'Remotely wake DeepSeek Harness from your phone when closed',
 		pairedDevicesHeader: 'Paired Devices',
 		noDevices: 'No paired devices',
 		statusLan: 'Connected',
@@ -57,6 +60,7 @@ const COPY = {
 	},
 	ja: {
 		appTitle: 'Narwal',
+		purposeHint: '終了した DeepSeek Harness をスマホから遠隔起動できます',
 		pairedDevicesHeader: 'ペアリング済みデバイス',
 		noDevices: 'ペアリング済みデバイスなし',
 		statusLan: '接続中',
@@ -75,6 +79,7 @@ const COPY = {
 	},
 	ko: {
 		appTitle: 'Narwal',
+		purposeHint: '종료된 DeepSeek Harness를 휴대폰에서 원격으로 켤 수 있습니다',
 		pairedDevicesHeader: '페어링된 기기',
 		noDevices: '페어링된 기기 없음',
 		statusLan: '연결됨',
@@ -93,6 +98,7 @@ const COPY = {
 	},
 	de: {
 		appTitle: 'Narwal',
+		purposeHint: 'DeepSeek Harness bei Bedarf per Handy aus der Ferne starten',
 		pairedDevicesHeader: 'Gekoppelte Geräte',
 		noDevices: 'Keine gekoppelten Geräte',
 		statusLan: 'Verbunden',
@@ -111,6 +117,7 @@ const COPY = {
 	},
 	es: {
 		appTitle: 'Narwal',
+		purposeHint: 'Inicia DeepSeek Harness desde tu teléfono cuando esté cerrado',
 		pairedDevicesHeader: 'Dispositivos vinculados',
 		noDevices: 'Sin dispositivos vinculados',
 		statusLan: 'Conectado',
@@ -129,6 +136,7 @@ const COPY = {
 	},
 	fr: {
 		appTitle: 'Narwal',
+		purposeHint: 'Réveille DeepSeek Harness à distance depuis votre téléphone',
 		pairedDevicesHeader: 'Appareils jumelés',
 		noDevices: 'Aucun appareil jumelé',
 		statusLan: 'Connecté',
@@ -147,6 +155,7 @@ const COPY = {
 	},
 	pt: {
 		appTitle: 'Narwal',
+		purposeHint: 'Ative o DeepSeek Harness pelo celular mesmo quando fechado',
 		pairedDevicesHeader: 'Dispositivos emparelhados',
 		noDevices: 'Nenhum dispositivo emparelhado',
 		statusLan: 'Conectado',
@@ -165,6 +174,7 @@ const COPY = {
 	},
 	ru: {
 		appTitle: 'Narwal',
+		purposeHint: 'Удалённо запускает закрытый DeepSeek Harness с телефона',
 		pairedDevicesHeader: 'Сопряжённые устройства',
 		noDevices: 'Нет сопряжённых устройств',
 		statusLan: 'Подключено',
@@ -183,6 +193,7 @@ const COPY = {
 	},
 	it: {
 		appTitle: 'Narwal',
+		purposeHint: 'Avvia da remoto DeepSeek Harness dal telefono quando è chiuso',
 		pairedDevicesHeader: 'Dispositivi associati',
 		noDevices: 'Nessun dispositivo associato',
 		statusLan: 'Connesso',
@@ -201,6 +212,7 @@ const COPY = {
 	},
 	nl: {
 		appTitle: 'Narwal',
+		purposeHint: 'Start gesloten DeepSeek Harness op afstand vanaf je telefoon',
 		pairedDevicesHeader: 'Gekoppelde apparaten',
 		noDevices: 'Geen gekoppelde apparaten',
 		statusLan: 'Verbonden',
@@ -219,6 +231,7 @@ const COPY = {
 	},
 	ar: {
 		appTitle: 'Narwal',
+		purposeHint: 'يوقظ DeepSeek Harness عن بُعد من هاتفك عند إغلاقه',
 		pairedDevicesHeader: 'الأجهزة المقترنة',
 		noDevices: 'لا توجد أجهزة مقترنة',
 		statusLan: 'متصل',
@@ -323,6 +336,8 @@ export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 
 	const summaryText = t.summary(pairedDevices.length, onlineCount)
 	const items = [
+		{ id: 'purpose-hint', kind: 'hint', label: t.purposeHint, enabled: false },
+		{ id: 'sep-0', separator: true },
 		{ id: 'paired-devices-header', kind: 'header', label: t.pairedDevicesHeader, enabled: false },
 	]
 

@@ -94,6 +94,13 @@ function Update-NarwalMenu {
                 $null = $contextMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
                 continue
             }
+            if ($item.kind -eq 'hint') {
+                $menuItem = New-Object System.Windows.Forms.ToolStripMenuItem([string]$item.label)
+                $menuItem.Enabled = $false
+                $menuItem.ForeColor = [System.Drawing.SystemColors]::GrayText
+                $null = $contextMenu.Items.Add($menuItem)
+                continue
+            }
             if ($item.kind -eq 'device') {
                 $dot = switch ([string]$item.connectionMode) {
                     'lan' { [char]0x25CF }

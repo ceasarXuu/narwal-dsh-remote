@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -128,7 +129,13 @@ test('tray-model: supports all 13 Narwal locales with zero DSH controls and exac
 		}, { locale })
 		assert.equal(model.locale, locale)
 
-		const header = model.items[0]
+		const hint = model.items[0]
+		assert.equal(hint.id, 'purpose-hint')
+		assert.equal(hint.kind, 'hint')
+		assert.equal(hint.enabled, false)
+		assert.equal(model.items[1].separator, true)
+
+		const header = model.items[2]
 		assert.equal(header.kind, 'header')
 		assert.equal(header.enabled, false)
 
@@ -784,4 +791,28 @@ test('NarwalDaemon: coalesces concurrent handleWake/invokeLaunchDsh and suppress
 	assert.equal(launchCalls, 1)
 	assert.equal(daemon.launching, false)
 	assert.equal(standbyStarts, 1)
+})
+
+test('tray model includes localized purpose hint across all supported locales and tray-windows.ps1 handles it', () => {
+	for (const locale of SUPPORTED_TRAY_LOCALES) {
+		const model = buildTrayModel({ dshRunning: false, pairedDevices: [], autostartEnabled: false }, { locale })
+		assert.equal(model.items[0]?.id, 'purpose-hint', `expected purpose-hint first for ${locale}`)
+		assert.equal(model.items[0]?.kind, 'hint')
+		assert.equal(model.items[0]?.enabled, false)
+		assert.ok(model.items[0]?.label?.includes('DeepSeek Harness'), `hint should mention DeepSeek Harness for ${locale}`)
+		assert.equal(model.items[1]?.separator, true)
+	}
+})
+
+test('tray-windows.ps1 parses with zero syntax errors under Windows PowerShell', { skip: process.platform !== 'win32' }, () => {
+	const psPath = join(process.cwd(), 'daemon', 'tray-windows.ps1')
+	const script = [
+		'$errors = $null',
+		'$tokens = $null',
+		`[void][System.Management.Automation.Language.Parser]::ParseFile('${psPath.replace(/'/g, "''")}', [ref]$tokens, [ref]$errors)`,
+		'if ($errors -and $errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }',
+		'Write-Output "PS1_PARSE_OK"',
+	].join('; ')
+	const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' })
+	assert.match(output, /PS1_PARSE_OK/)
 })

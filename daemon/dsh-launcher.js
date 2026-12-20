@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { readJsonSafe, writeShutdownMarker } from './paths.js'
 
 export const DEFAULT_BRIDGE_PORT = 48317
@@ -44,8 +44,8 @@ export function detectDshInstallation({
 
 	if (platform === 'darwin') {
 		const candidates = [
-			join('/Applications', `${MAC_DSH_APP_NAME}.app`),
-			join(home, 'Applications', `${MAC_DSH_APP_NAME}.app`),
+			posix.join('/Applications', `${MAC_DSH_APP_NAME}.app`),
+			posix.join(home, 'Applications', `${MAC_DSH_APP_NAME}.app`),
 		]
 		for (const candidate of candidates) {
 			if (exists(candidate)) {
@@ -56,11 +56,11 @@ export function detectDshInstallation({
 	}
 
 	if (platform === 'win32') {
-		const localAppData = env.LOCALAPPDATA || join(home, 'AppData', 'Local')
+		const localAppData = env.LOCALAPPDATA || win32.join(home, 'AppData', 'Local')
 		const programFiles = env.ProgramFiles || 'C:\\Program Files'
 		const candidates = [
-			join(localAppData, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
-			join(programFiles, 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+			win32.join(localAppData, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+			win32.join(programFiles, 'DeepSeek Harness', 'DeepSeek Harness.exe'),
 		]
 		for (const candidate of candidates) {
 			if (exists(candidate)) {
@@ -71,7 +71,7 @@ export function detectDshInstallation({
 	}
 
 	const linuxCandidates = [
-		join(home, '.local', 'bin', 'dsh'),
+		posix.join(home, '.local', 'bin', 'dsh'),
 		'/usr/local/bin/dsh',
 		'/usr/bin/dsh',
 	]
