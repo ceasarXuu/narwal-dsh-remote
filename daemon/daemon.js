@@ -12,6 +12,7 @@ import {
 	openDsh,
 	probeDshProcess,
 	probePluginHealth,
+	readPersistedPairedDevices,
 	stopDsh,
 } from './dsh-launcher.js'
 import { createIpcServer } from './ipc.js'
@@ -21,6 +22,7 @@ import {
 	clearShutdownMarker,
 	createRotatingLogger,
 	ensureDir,
+	readJsonSafe,
 	readShutdownMarker,
 	releaseSingletonLock,
 	removeFileSafe,
@@ -28,6 +30,8 @@ import {
 	writeJsonAtomic,
 	writeShutdownMarker,
 } from './paths.js'
+import { createRelayStandby } from './relay-standby.js'
+import { createStandbyServer } from './standby-server.js'
 import { buildTrayModel } from './tray-model.js'
 import { detectDefaultLocale, startTrayAdapter } from './tray.js'
 
@@ -62,6 +66,7 @@ export const POLL_INTERVAL_ACTIVE_MS = 3_000
 export const POLL_INTERVAL_RUNNING_MS = 15_000
 export const POLL_INTERVAL_IDLE_MS = 30_000
 const DEFAULT_CLI_PATH = fileURLToPath(new URL('./cli.js', import.meta.url))
+const PACKAGE_VERSION = readJsonSafe(fileURLToPath(new URL('../package.json', import.meta.url)))?.version ?? 'unknown'
 
 export function computeAdaptivePollIntervalMs({ state, dshRunning = false, pluginHealthy = false } = {}) {
 	if (state === DAEMON_STATES.STARTING_DSH || state === DAEMON_STATES.CRASHED_BACKOFF) {
@@ -91,6 +96,11 @@ export class NarwalDaemon {
 		this.autostartRefreshIntervalMs = Number(options.autostartRefreshIntervalMs) || AUTOSTART_REFRESH_INTERVAL_MS
 		this.launchOnBoot = options.launchOnBoot ?? true
 		this.enableTray = options.enableTray ?? true
+		this.enableStandby = options.enableStandby ?? true
+		this.standbyHost = options.standbyHost ?? '0.0.0.0'
+		this.standbyFactory = options.standbyFactory ?? createStandbyServer
+		this.relayStandbyFactory = options.relayStandbyFactory ?? createRelayStandby
+		this.version = options.version ?? PACKAGE_VERSION
 		this.locale = options.locale ?? detectDefaultLocale()
 		this.clock = typeof options.clock === 'function' ? options.clock : () => Date.now()
 		this.logger = options.logger ?? createRotatingLogger(this.paths.logFile, { echo: Boolean(options.echoLogs) })
@@ -112,6 +122,9 @@ export class NarwalDaemon {
 
 		this.ipc = null
 		this.tray = null
+		this.standbyServer = null
+		this.relayStandby = null
+		this.standbyTransition = Promise.resolve()
 		this.timer = null
 		this.tickInFlight = false
 		this.started = false
@@ -209,9 +222,13 @@ export class NarwalDaemon {
 		})
 	}
 
-	snapshot() {
+	snapshot({ locale } = {}) {
 		const now = this.clock()
 		const lifecycle = this.lifecycle.snapshot(now)
+		const effectiveLocale = locale ?? this.locale
+		const pairedDevices = (this.lastProbe.dshRunning && this.lastProbe.plugin?.healthy)
+			? (Array.isArray(this.lastProbe.plugin?.pairedDevices) ? this.lastProbe.plugin.pairedDevices : [])
+			: readPersistedPairedDevices(this.paths.profileHome)
 		const base = {
 			daemonPid: process.pid,
 			platform: this.platform,
@@ -219,8 +236,13 @@ export class NarwalDaemon {
 			dshRunning: this.lastProbe.dshRunning,
 			dshPid: this.lastProbe.dshPid ?? lifecycle.dshPid,
 			plugin: this.lastProbe.plugin,
+			pairedDevices,
 			autostartEnabled: Boolean(this.autostartEnabled),
 			lifecycle,
+			standby: {
+				lanActive: Boolean(this.standbyServer && !this.standbyServer.closed),
+				relayActive: Boolean(this.relayStandby?.active),
+			},
 			tray: null,
 			trayHelper: {
 				active: Boolean(this.tray?.active),
@@ -229,8 +251,94 @@ export class NarwalDaemon {
 			},
 			updatedAt: new Date(now).toISOString(),
 		}
-		base.tray = buildTrayModel(base, { locale: this.locale, now })
+		base.tray = buildTrayModel(base, { locale: effectiveLocale, now })
 		return base
+	}
+
+	#serializeStandby(fn) {
+		const next = this.standbyTransition.then(fn, fn)
+		this.standbyTransition = next.catch(() => {})
+		return next
+	}
+
+	async #stopStandbyUnlocked() {
+		const lan = this.standbyServer
+		const relay = this.relayStandby
+		this.standbyServer = null
+		this.relayStandby = null
+		await Promise.all([
+			lan ? Promise.resolve(lan.close?.()).catch(error => {
+				this.logger.warn(`failed to close standby server: ${error?.message ?? error}`)
+			}) : Promise.resolve(),
+			relay ? Promise.resolve(relay.stop?.()).catch(error => {
+				this.logger.warn(`failed to stop relay standby: ${error?.message ?? error}`)
+			}) : Promise.resolve(),
+		])
+	}
+
+	async #startStandbyUnlocked() {
+		if (!this.enableStandby || this.stopping || this.lastProbe.dshRunning) return
+		if (!this.standbyServer) {
+			try {
+				this.standbyServer = await this.standbyFactory({
+					profileDir: this.paths.profileHome,
+					host: this.standbyHost,
+					port: this.bridgePort,
+					version: this.version,
+					clock: this.clock,
+					onWake: meta => this.handleWake(meta),
+					logger: this.logger,
+				})
+			} catch (error) {
+				this.standbyServer = null
+				const code = error?.code ?? error?.message ?? 'unknown'
+				this.logger.warn(`standby server failed to bind ${this.standbyHost}:${this.bridgePort} (${code})`)
+			}
+		}
+		if (!this.relayStandby) {
+			try {
+				const handle = this.relayStandbyFactory({
+					profileDir: this.paths.profileHome,
+					clock: this.clock,
+					onWake: meta => this.handleWake(meta),
+					logger: this.logger,
+				})
+				this.relayStandby = handle?.active ? handle : null
+			} catch (error) {
+				this.relayStandby = null
+				this.logger.warn(`relay standby failed to start: ${error?.message ?? error}`)
+			}
+		}
+	}
+
+	stopStandby() {
+		return this.#serializeStandby(() => this.#stopStandbyUnlocked())
+	}
+
+	syncStandby() {
+		return this.#serializeStandby(async () => {
+			if (!this.enableStandby || this.stopping || this.lastProbe.dshRunning) {
+				await this.#stopStandbyUnlocked()
+			} else {
+				await this.#startStandbyUnlocked()
+			}
+		})
+	}
+
+	async handleWake(meta = {}) {
+		if (this.stopping || this.lastProbe.dshRunning) {
+			return { ok: true, skipped: true }
+		}
+		const now = this.clock()
+		this.logger.info(`remote wake requested (${meta?.source ?? 'unknown'})`)
+		await this.stopStandby()
+		clearShutdownMarker(this.paths.shutdownMarkerFile)
+		this.lifecycle.resetCircuitBreaker(now)
+		this.lifecycle.requestManualLaunch(now)
+		const launched = await this.invokeLaunchDsh({ background: true, context: `wake:${meta?.source ?? 'remote'}` })
+		this.persistState()
+		if (this.started && !this.stopping) this.scheduleNextTick()
+		return { ok: launched?.ok !== false, ...(launched?.ok === false ? { error: launched.error } : {}), launched }
 	}
 
 	async start() {
@@ -253,7 +361,7 @@ export class NarwalDaemon {
 
 		try {
 			this.ipc = await createIpcServer({
-				getStatus: () => this.snapshot(),
+				getStatus: (opts) => this.snapshot(opts),
 				onAction: (action, body) => this.handleAction(action, body),
 			})
 			this.started = true
@@ -283,6 +391,7 @@ export class NarwalDaemon {
 				clearShutdownMarker(this.paths.shutdownMarkerFile)
 				await this.invokeLaunchDsh({ background: false, context: 'boot' })
 			}
+			await this.syncStandby()
 
 			this.tray = await this.trayFactory({
 				platform: this.platform,
@@ -307,6 +416,9 @@ export class NarwalDaemon {
 	}
 
 	async invokeLaunchDsh({ background = false, context = 'manual' } = {}) {
+		// Always release standby HTTP listener & relay long-poll BEFORE launching DSH
+		// so DSH can bind bridgePort cleanly without EADDRINUSE.
+		await this.stopStandby()
 		const onError = (error) => {
 			this.logger.error(`${context} launch-dsh spawn error: ${error?.message ?? error}`)
 		}
@@ -315,11 +427,13 @@ export class NarwalDaemon {
 			if (launched && launched.ok === false) {
 				this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
 				this.lifecycle.onExit({ code: 1, now: this.clock() })
+				await this.syncStandby()
 			}
 			return launched
 		} catch (error) {
 			onError(error)
 			this.lifecycle.onExit({ code: 1, now: this.clock() })
+			await this.syncStandby()
 			return { ok: false, error: String(error?.code || error?.message || error) }
 		}
 	}
@@ -366,6 +480,7 @@ export class NarwalDaemon {
 				await this.invokeLaunchDsh({ background: true, context: 'auto-restart' })
 			}
 
+			await this.syncStandby()
 			await this.refreshAutostartStatus({ force: false })
 			this.persistState()
 			return decision
@@ -391,6 +506,7 @@ export class NarwalDaemon {
 		}
 
 		if (action === 'open-dsh') {
+			if (!this.lastProbe.dshRunning) await this.stopStandby()
 			let opened
 			try {
 				opened = await this.launcher.openDsh()
@@ -424,6 +540,7 @@ export class NarwalDaemon {
 				dshPid: null,
 				plugin: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] },
 			}
+			await this.syncStandby()
 			this.persistState()
 			if (this.started && !this.stopping) this.scheduleNextTick()
 			return { ok: true, stopped }
@@ -526,6 +643,7 @@ export class NarwalDaemon {
 		if (writeMarker) {
 			writeShutdownMarker(this.paths.shutdownMarkerFile, { kind: 'daemon-stop', pid: process.pid, reason })
 		}
+		try { await this.stopStandby() } catch { /* ignore */ }
 		try { await this.tray?.stop?.() } catch { /* ignore */ }
 		this.tray = null
 		try { await this.ipc?.close?.() } catch { /* ignore */ }

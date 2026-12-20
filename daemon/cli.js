@@ -14,6 +14,7 @@ import {
 	openDsh,
 	probeDshProcess,
 	probePluginHealth,
+	readPersistedPairedDevices,
 } from './dsh-launcher.js'
 import { createIpcClient } from './ipc.js'
 import { DAEMON_STATES } from './lifecycle.js'
@@ -146,7 +147,10 @@ async function collectFallbackStatus(paths, port, locale) {
 	const proc = await probeDshProcess({ statusFile: paths.pluginStatusFile })
 	const plugin = proc.running
 		? await probePluginHealth({ port, statusFile: paths.pluginStatusFile })
-		: { healthy: false, reachable: false, port, deviceCount: 0, devices: [] }
+		: { healthy: false, reachable: false, port, deviceCount: 0, devices: [], pairedDevices: [] }
+	const pairedDevices = (proc.running && plugin.healthy)
+		? (Array.isArray(plugin.pairedDevices) ? plugin.pairedDevices : [])
+		: readPersistedPairedDevices(paths.profileHome)
 	const autostart = await getAutostartStatus()
 	const installation = detectDshInstallation()
 	const snapshot = {
@@ -155,6 +159,7 @@ async function collectFallbackStatus(paths, port, locale) {
 		dshRunning: proc.running,
 		dshPid: proc.pid,
 		plugin,
+		pairedDevices,
 		lifecycle: {
 			state: proc.running ? DAEMON_STATES.RUNNING : DAEMON_STATES.DSH_STOPPED_CLEAN,
 			crashesInWindow: 0,

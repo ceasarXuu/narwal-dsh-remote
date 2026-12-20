@@ -1,0 +1,240 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { hostname } from 'node:os'
+import { join } from 'node:path'
+import { DEFAULT_BRIDGE_PORT } from './dsh-launcher.js'
+import { readJsonSafe } from './paths.js'
+
+export const STANDBY_MAX_SKEW_MS = 60_000
+
+function safeEqualBytes(a, b) {
+	if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) return false
+	if (a.length === 0 || a.length !== b.length) return false
+	return timingSafeEqual(a, b)
+}
+
+function decodeSecret(secret) {
+	if (typeof secret !== 'string') return null
+	const trimmed = secret.trim()
+	if (!trimmed) return null
+	if (/^[0-9a-f]{2,}$/i.test(trimmed) && trimmed.length % 2 === 0) {
+		return Buffer.from(trimmed, 'hex')
+	}
+	if (/^[A-Za-z0-9_-]+={0,2}$/.test(trimmed) && trimmed.length >= 4 && trimmed.length % 4 !== 1) {
+		const buf = Buffer.from(trimmed, 'base64url')
+		return buf.length > 0 ? buf : null
+	}
+	if (/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed) && trimmed.length % 4 === 0) {
+		const buf = Buffer.from(trimmed, 'base64')
+		return buf.length > 0 ? buf : null
+	}
+	return Buffer.from(trimmed, 'utf8')
+}
+
+function parseTimestampMs(rawTs) {
+	if (typeof rawTs !== 'string') return null
+	const trimmed = rawTs.trim()
+	if (!/^\d+$/.test(trimmed)) return null
+	const value = Number(trimmed)
+	if (!Number.isSafeInteger(value) || value <= 0) return null
+	return value < 1e12 ? value * 1000 : value
+}
+
+function verifyV2Hmac({ headers, method, path, profileDir, now }) {
+	const pairId = typeof headers['x-narwal-pair-id'] === 'string' ? headers['x-narwal-pair-id'].trim() : ''
+	const rawTs = typeof headers['x-narwal-ts'] === 'string' ? headers['x-narwal-ts'].trim() : ''
+	const sig = typeof headers['x-narwal-sig'] === 'string' ? headers['x-narwal-sig'].trim() : ''
+	if (!pairId || !rawTs || !sig) return { attempted: false, ok: false }
+
+	const tsMs = parseTimestampMs(rawTs)
+	if (tsMs === null || Math.abs(now - tsMs) > STANDBY_MAX_SKEW_MS) {
+		return { attempted: true, ok: false, reason: 'timestamp-expired' }
+	}
+	if (!/^[0-9a-f]{64}$/i.test(sig)) {
+		return { attempted: true, ok: false, reason: 'invalid-signature' }
+	}
+
+	const pairings = readJsonSafe(join(profileDir, 'relay-v2', 'pairings.json'))
+	const records = Array.isArray(pairings?.records) ? pairings.records : []
+	const record = records.find(item => item && typeof item.id === 'string' && item.id === pairId)
+	if (!record) {
+		return { attempted: true, ok: false, reason: 'unknown-pair-id' }
+	}
+	if (!record.phoneKey && Number.isFinite(record.expiresAt) && record.expiresAt <= now) {
+		return { attempted: true, ok: false, reason: 'pairing-expired' }
+	}
+	const secretBuf = decodeSecret(record.secret)
+	if (!secretBuf) {
+		return { attempted: true, ok: false, reason: 'secret-unavailable' }
+	}
+
+	const message = `${pairId}\n${rawTs}\n${String(method || 'POST').toUpperCase()}\n${path}`
+	const expectedBuf = createHmac('sha256', secretBuf).update(message).digest()
+	const actualBuf = Buffer.from(sig, 'hex')
+	if (!safeEqualBytes(actualBuf, expectedBuf)) {
+		return { attempted: true, ok: false, reason: 'signature-mismatch' }
+	}
+	return { attempted: true, ok: true, auth: 'v2-hmac', pairId }
+}
+
+function verifyV1Bearer({ headers, profileDir, now }) {
+	const header = typeof headers.authorization === 'string' ? headers.authorization.trim() : ''
+	const match = header.match(/^Bearer\s+([^\s]+)$/)
+	if (!match) return { attempted: false, ok: false }
+	const providedBuf = Buffer.from(match[1], 'utf8')
+	if (providedBuf.length === 0) return { attempted: true, ok: false, reason: 'empty-token' }
+
+	const data = readJsonSafe(join(profileDir, 'narwal-server', 'tokens.json'))
+	const tokens = Array.isArray(data?.tokens) ? data.tokens : []
+	for (const entry of tokens) {
+		if (!entry || typeof entry.secret !== 'string' || !entry.secret) continue
+		if (!entry.deviceId && entry.expiresAt !== undefined) {
+			const expiresMs = Date.parse(entry.expiresAt)
+			if (!Number.isFinite(expiresMs) || expiresMs <= now) continue
+		}
+		const expectedBuf = Buffer.from(entry.secret, 'utf8')
+		if (safeEqualBytes(providedBuf, expectedBuf)) {
+			return { attempted: true, ok: true, auth: 'v1-bearer', tokenId: entry.id ?? null }
+		}
+	}
+	return { attempted: true, ok: false, reason: 'invalid-token' }
+}
+
+export function verifyStandbyWakeAuth({ headers = {}, method = 'POST', path = '/daemon/wake', profileDir, now = Date.now() } = {}) {
+	if (!profileDir || typeof profileDir !== 'string') {
+		return { ok: false, error: 'missing-profile-dir' }
+	}
+	const v2 = verifyV2Hmac({ headers, method, path, profileDir, now })
+	if (v2.ok) return v2
+	if (v2.attempted) return { ok: false, error: v2.reason ?? 'unauthorized' }
+
+	const v1 = verifyV1Bearer({ headers, profileDir, now })
+	if (v1.ok) return v1
+	return { ok: false, error: v1.reason ?? 'unauthorized' }
+}
+
+function sendJson(res, payload, status = 200, onFlushed = null) {
+	const body = JSON.stringify(payload)
+	res.writeHead(status, {
+		'content-type': 'application/json; charset=utf-8',
+		'content-length': Buffer.byteLength(body),
+		'cache-control': 'no-store',
+		connection: 'close',
+	})
+	if (onFlushed) res.end(body, onFlushed)
+	else res.end(body)
+}
+
+/**
+ * Lightweight LAN standby HTTP server that binds the bridge port only while DSH
+ * is stopped. Must be closed and awaited BEFORE launching DSH to avoid EADDRINUSE.
+ */
+export async function createStandbyServer({
+	profileDir,
+	host = '0.0.0.0',
+	port = DEFAULT_BRIDGE_PORT,
+	version = 'unknown',
+	clock = () => Date.now(),
+	onWake,
+	logger = null,
+} = {}) {
+	if (typeof onWake !== 'function') throw new Error('onWake handler is required')
+
+	const sockets = new Set()
+	let closed = false
+	let closePromise = null
+	let waking = false
+
+	const server = createServer((req, res) => {
+		try {
+			const parsed = new URL(req.url || '/', 'http://127.0.0.1')
+			const pathname = parsed.pathname
+			const method = String(req.method || 'GET').toUpperCase()
+
+			if (method === 'GET' && pathname === '/daemon/status') {
+				sendJson(res, {
+					ok: true,
+					state: 'standby',
+					dshRunning: false,
+					host: hostname(),
+					version,
+				})
+				return
+			}
+
+			if (method === 'POST' && pathname === '/daemon/wake') {
+				const auth = verifyStandbyWakeAuth({
+					headers: req.headers,
+					method,
+					path: pathname,
+					profileDir,
+					now: clock(),
+				})
+				if (!auth.ok) {
+					logger?.warn(`standby wake rejected (${auth.error ?? 'unauthorized'})`)
+					sendJson(res, { ok: false, error: 'unauthorized' }, 401)
+					return
+				}
+				const meta = {
+					source: 'lan',
+					auth: auth.auth,
+					...(auth.pairId ? { pairId: auth.pairId } : {}),
+					...(auth.tokenId ? { tokenId: auth.tokenId } : {}),
+				}
+				const shouldTrigger = !waking
+				waking = true
+				sendJson(res, { ok: true, waking: true }, 200, () => {
+					if (shouldTrigger) {
+						setImmediate(() => {
+							void Promise.resolve(onWake(meta)).catch(error => {
+								logger?.error(`standby onWake failed: ${error?.message ?? error}`)
+							})
+						})
+					}
+				})
+				return
+			}
+
+			sendJson(res, { ok: false, error: 'not-found' }, 404)
+		} catch (error) {
+			if (!res.headersSent) {
+				sendJson(res, { ok: false, error: error?.message ?? 'internal-error' }, 500)
+			}
+		}
+	})
+
+	server.on('connection', socket => {
+		sockets.add(socket)
+		socket.on('close', () => sockets.delete(socket))
+	})
+
+	server.listen(port, host)
+	await once(server, 'listening')
+	const address = server.address()
+	const boundPort = typeof address === 'object' && address ? address.port : port
+	logger?.info(`standby server listening on ${host}:${boundPort}`)
+
+	const close = () => {
+		if (closePromise) return closePromise
+		closed = true
+		closePromise = new Promise(resolve => {
+			for (const socket of sockets) {
+				try { socket.destroy() } catch { /* ignore */ }
+			}
+			sockets.clear()
+			server.close(() => {
+				logger?.info(`standby server closed (port=${boundPort})`)
+				resolve()
+			})
+		})
+		return closePromise
+	}
+
+	return {
+		host,
+		port: boundPort,
+		get closed() { return closed },
+		close,
+	}
+}

@@ -203,6 +203,8 @@
     "daemon/dsh-launcher.js",
     "daemon/autostart.js",
     "daemon/ipc.js",
+    "daemon/standby-server.js",
+    "daemon/relay-standby.js",
     "daemon/tray-model.js",
     "daemon/tray.js",
     "daemon/tray-macos.swift",
@@ -210,6 +212,7 @@
     "daemon/bin/narwal-tray-darwin-universal",
     "daemon/daemon.js",
     "daemon/cli.js",
+    "daemon/assets/narwal-tray-template.svg",
     "daemon/assets/narwal-tray-16.png",
     "daemon/assets/narwal-tray-32.png",
     "daemon/assets/narwal-tray-48.png",
@@ -338,7 +341,9 @@
       "relay-access-upgrade.js",
       "vendor/relay-access.mjs",
       "relay-access-transactions.js",
-      "relay-access-revocations.js"
+      "relay-access-revocations.js",
+      "daemon/standby-server.js",
+      "daemon/relay-standby.js"
     ]
   },
   "devDependencies": {

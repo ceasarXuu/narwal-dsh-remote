@@ -222,6 +222,66 @@ export async function probeDshProcess({
 	return { running: false, pid: null, source: 'none' }
 }
 
+function sanitizePairedDevice(entry) {
+	if (!entry || typeof entry !== 'object') return null
+	const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+	if (!id) return null
+	const connected = Boolean(entry.connected)
+	const connectionMode = !connected
+		? 'offline'
+		: (entry.connectionMode === 'relay' ? 'relay' : 'lan')
+	const label = typeof entry.label === 'string' && entry.label.trim()
+		? entry.label.trim().slice(0, 80)
+		: id
+	const connectedAt = connected && Number.isFinite(entry.connectedAt) ? entry.connectedAt : null
+	return { id, label, connected, connectionMode, connectedAt }
+}
+
+/**
+ * Read-only fallback that lists paired mobile devices from v2 pairings.json and
+ * v1 tokens.json when DSH is stopped. Never returns secrets, tokens, or deviceIds.
+ */
+export function readPersistedPairedDevices(profileDir) {
+	if (typeof profileDir !== 'string' || !profileDir) return []
+	const seen = new Set()
+	const devices = []
+	const pushOffline = (id, label) => {
+		const cleanId = typeof id === 'string' ? id.trim() : ''
+		if (!cleanId || seen.has(cleanId)) return
+		seen.add(cleanId)
+		const cleanLabel = typeof label === 'string' && label.trim()
+			? label.trim().slice(0, 80)
+			: cleanId
+		devices.push({
+			id: cleanId,
+			label: cleanLabel,
+			connected: false,
+			connectionMode: 'offline',
+			connectedAt: null,
+		})
+	}
+
+	const pairings = readJsonSafe(join(profileDir, 'relay-v2', 'pairings.json'))
+	if (Array.isArray(pairings?.records)) {
+		for (const record of pairings.records) {
+			if (!record || typeof record !== 'object') continue
+			if (!record.phoneKey && Number.isFinite(record.expiresAt)) continue
+			pushOffline(record.id, record.label)
+		}
+	}
+
+	const tokenData = readJsonSafe(join(profileDir, 'narwal-server', 'tokens.json'))
+	if (Array.isArray(tokenData?.tokens)) {
+		for (const token of tokenData.tokens) {
+			if (!token || typeof token !== 'object') continue
+			if (!token.deviceId && token.expiresAt !== undefined) continue
+			pushOffline(token.id, token.label)
+		}
+	}
+
+	return devices
+}
+
 export async function probePluginHealth({
 	port = DEFAULT_BRIDGE_PORT,
 	statusFile = null,
@@ -238,6 +298,7 @@ export async function probePluginHealth({
 			deviceName: null,
 			deviceCount: 0,
 			devices: [],
+			pairedDevices: [],
 			encryptedPairing: null,
 			dshVersion: null,
 			update: status?.update ?? null,
@@ -262,6 +323,7 @@ export async function probePluginHealth({
 				deviceName: null,
 				deviceCount: 0,
 				devices: [],
+				pairedDevices: [],
 				encryptedPairing: null,
 				dshVersion: null,
 				update: status?.update ?? null,
@@ -269,6 +331,9 @@ export async function probePluginHealth({
 		}
 		const payload = await response.json()
 		const devices = Array.isArray(payload?.devices) ? payload.devices : []
+		const pairedDevices = Array.isArray(payload?.pairedDevices)
+			? payload.pairedDevices.map(sanitizePairedDevice).filter(Boolean)
+			: []
 		return {
 			healthy: true,
 			reachable: true,
@@ -277,6 +342,7 @@ export async function probePluginHealth({
 			deviceName: typeof payload?.deviceName === 'string' ? payload.deviceName : null,
 			deviceCount: devices.length,
 			devices,
+			pairedDevices,
 			pairedTokens: Number.isFinite(payload?.tokens) ? payload.tokens : null,
 			encryptedPairing: typeof payload?.encryptedPairing === 'boolean' ? payload.encryptedPairing : null,
 			dshVersion: typeof payload?.compat?.dshVersion === 'string' ? payload.compat.dshVersion : null,
@@ -292,6 +358,7 @@ export async function probePluginHealth({
 			deviceName: null,
 			deviceCount: 0,
 			devices: [],
+			pairedDevices: [],
 			encryptedPairing: null,
 			dshVersion: null,
 			update: status?.update ?? null,

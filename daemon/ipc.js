@@ -91,7 +91,8 @@ export async function createIpcServer({
 
 			const url = new URL(req.url || '/', 'http://127.0.0.1')
 			if (req.method === 'GET' && url.pathname === '/v1/status') {
-				const status = await getStatus()
+				const locale = url.searchParams.get('locale') || req.headers['accept-language'] || undefined
+				const status = await getStatus(locale ? { locale } : {})
 				sendJson(res, { ok: true, status })
 				return
 			}
@@ -185,7 +186,10 @@ export function createIpcClient({
 
 	return {
 		resolveTarget,
-		getStatus: () => request('GET', '/v1/status'),
+		getStatus: ({ locale } = {}) => {
+			const query = locale ? `?locale=${encodeURIComponent(String(locale))}` : ''
+			return request('GET', `/v1/status${query}`)
+		},
 		sendAction: (action, extra = {}) => request('POST', '/v1/action', { ...extra, action }),
 	}
 }
