@@ -127,6 +127,7 @@ export class NarwalDaemon {
 		this.standbyTransition = Promise.resolve()
 		this.launching = false
 		this.launchInFlight = null
+		this.launchCooldownUntil = 0
 		this.timer = null
 		this.tickInFlight = false
 		this.started = false
@@ -279,7 +280,7 @@ export class NarwalDaemon {
 	}
 
 	async #startStandbyUnlocked() {
-		if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning) return
+		if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning || this.clock() < this.launchCooldownUntil) return
 		if (!this.standbyServer) {
 			try {
 				this.standbyServer = await this.standbyFactory({
@@ -319,7 +320,7 @@ export class NarwalDaemon {
 
 	syncStandby() {
 		return this.#serializeStandby(async () => {
-			if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning) {
+			if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning || this.clock() < this.launchCooldownUntil) {
 				await this.#stopStandbyUnlocked()
 			} else {
 				await this.#startStandbyUnlocked()
@@ -382,6 +383,7 @@ export class NarwalDaemon {
 				? await this.launcher.probeHealth()
 				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
 			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
+			if (proc.running) this.launchCooldownUntil = 0
 
 			const cleanMarker = this.readEffectiveCleanMarker(proc.pid)
 			const decision = this.lifecycle.onBoot({
@@ -437,12 +439,16 @@ export class NarwalDaemon {
 			try {
 				const launched = await this.launcher.launchDsh({ background, onError })
 				if (launched && launched.ok === false) {
+					this.launchCooldownUntil = 0
 					this.logger.error(`${context} launch-dsh failed: ${launched.error ?? 'unknown'}`)
 					this.lifecycle.onExit({ code: 1, now: this.clock() })
 					return launched
 				}
+				// Suppress standby reactivation until a subsequent probe confirms DSH is running (or window expires).
+				this.launchCooldownUntil = this.clock() + 30_000
 				return launched
 			} catch (error) {
+				this.launchCooldownUntil = 0
 				onError(error)
 				this.lifecycle.onExit({ code: 1, now: this.clock() })
 				return { ok: false, error: String(error?.code || error?.message || error) }
@@ -473,6 +479,7 @@ export class NarwalDaemon {
 				? await this.launcher.probeHealth()
 				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
 			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
+			if (proc.running) this.launchCooldownUntil = 0
 
 			// Consume any stale plugin-dispose marker while DSH is still running (hot-reload)
 			// so a subsequent real crash within the marker TTL triggers recovery.

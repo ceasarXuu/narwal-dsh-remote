@@ -173,8 +173,8 @@ export async function guardPluginManagerCall(bridge, device, method, args) {
 		if (error?.code === 'narwal/bridge-self-protected') throw error
 	}
 
-	// Fail closed: never allow disabling an entry if authoritative identity checks could not complete.
-	if (!checkedBundles && !checkedPlugins) {
+	// Fail closed: require BOTH authoritative identity lookups to succeed before allowing disable.
+	if (!checkedBundles || !checkedPlugins) {
 		throw bridgeError(
 			'narwal/bridge-self-protected',
 			SELF_PROTECTED_MESSAGE,
