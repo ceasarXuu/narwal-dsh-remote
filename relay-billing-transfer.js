@@ -389,12 +389,7 @@ export async function chargeMaidAvatarRelay(bridge, device, direction, bytes, op
 
 /** 语音朗读音频在 Relay 通道下的商业流量计量（强制商业计费，与文件/终端/原图共享月度业务配额池，直连完全免费）。 */
 export async function chargeReadAloudRelay(bridge, device, bytes, opts = {}) {
-	return chargeTerminalRelayStrict(bridge, device, 'down', bytes, {
-		...opts,
-		kind: 'readAloud',
-		forwardCancel: true,
-		requireCommercial: true,
-	})
+	return chargeTerminalRelayStrict(bridge, device, 'down', bytes, { ...opts, kind: 'readAloud', forwardCancel: true, requireCommercial: true })
 }
 
 /**
@@ -437,42 +432,27 @@ export async function beginLocalWebWrite(bridge, device, bytes) {
 function bypassError(reason) {
 	return {
 		code: 'narwal/upload-unavailable',
-		message: reason === 'inline-file-data'
-			? 'Relay 通道下的附件必须走可计量的续传入口。'
-			: 'Relay 通道下请使用可计量的附件上传入口。',
+		message: reason === 'inline-file-data' ? 'Relay 通道下的附件必须走可计量的续传入口。' : 'Relay 通道下请使用可计量的附件上传入口。',
 		details: { reason },
 	}
 }
-
 const isBinary = value => Buffer.isBuffer(value) || value instanceof Uint8Array || value instanceof ArrayBuffer
-const hasPayload = value => (typeof value === 'string' && value.length > 0) ||
-	(isBinary(value) && value.byteLength > 0)
-
+const hasPayload = value => (typeof value === 'string' && value.length > 0) || (isBinary(value) && value.byteLength > 0)
 /** 只按真实附件的内联字段判定；不去递归任意字符串，长 URL/data URL 的纯文本永远放行。 */
 function inlinePayload(value) {
 	if (!plain(value)) return false
 	for (const key of INLINE_KEYS) {
 		const payload = value[key]
-		if (hasPayload(payload)) return true
-		if (plain(payload) && inlinePayload(payload)) return true
+		if (hasPayload(payload) || (plain(payload) && inlinePayload(payload))) return true
 	}
-	for (const key of ['source', 'attachment', 'file', 'image']) {
-		if (plain(value[key]) && inlinePayload(value[key])) return true
-	}
+	for (const key of ['source', 'attachment', 'file', 'image']) if (plain(value[key]) && inlinePayload(value[key])) return true
 	return false
 }
-
-function uploaded(block) {
-	return (typeof block.receiptId === 'string' && block.receiptId.length > 0) ||
-		(typeof block.attachmentId === 'string' && block.attachmentId.length > 0)
-}
-
+const uploaded = block => (typeof block.receiptId === 'string' && block.receiptId.length > 0) || (typeof block.attachmentId === 'string' && block.attachmentId.length > 0)
 function inlineAttachment(block, forced = false) {
-	if (!plain(block)) return false
-	if (uploaded(block)) return false
+	if (!plain(block) || uploaded(block)) return false
 	const type = typeof block.type === 'string' ? block.type.toLowerCase() : ''
-	const looksLikeFile = forced || FILE_BLOCK_TYPES.has(type) || FILE_HINTS.some(key => key in block)
-	return looksLikeFile && inlinePayload(block)
+	return (forced || FILE_BLOCK_TYPES.has(type) || FILE_HINTS.some(key => key in block)) && inlinePayload(block)
 }
 
 function promptBlocks(args) {

@@ -476,21 +476,15 @@ export class RelayBilling {
 	}
 
 	async charge({ pairId, direction, bytes, kind = 'preview', operationId: requested, isCancelled = null }) {
-		if (!isCount(bytes) || bytes === 0) return null
-		if (isCancelled?.()) return null
+		if (!isCount(bytes) || bytes === 0 || isCancelled?.()) return null
 		const reservation = await this.reserve({ pairId, direction, bytes, kind, operationId: requested })
-		if (isCancelled?.()) {
-			await this.release({ pairId, operationId: reservation.operationId }).catch(() => {})
-			return null
-		}
+		if (isCancelled?.()) { await this.release({ pairId, operationId: reservation.operationId }).catch(() => {}); return null }
 		if (reservation.limitBytes < bytes) {
 			await this.release({ pairId, operationId: reservation.operationId }).catch(() => {})
 			throw businessQuotaExhausted(this.#current(pairId)?.snapshot)
 		}
-		try {
-			await this.settle({ pairId, operationId: reservation.operationId, bytes, final: true })
-			return reservation
-		} catch (error) {
+		try { await this.settle({ pairId, operationId: reservation.operationId, bytes, final: true }); return reservation }
+		catch (error) {
 			// 未确认的预约必须保留可归还水位；一次失败的 final 由 release 重试。
 			await this.release({ pairId, operationId: reservation.operationId }).catch(() => {})
 			throw error
