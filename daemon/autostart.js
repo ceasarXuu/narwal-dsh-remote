@@ -2,9 +2,30 @@ import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const DAEMON_DIR = fileURLToPath(new URL('./', import.meta.url))
 
 export const MAC_LAUNCH_AGENT_LABEL = 'com.xuyutech.narwal.daemon'
 export const WIN_TASK_NAME = 'NarwalDshDaemon'
+
+export function resolveWindowsNativeHelper(baseDir = DAEMON_DIR) {
+	return join(baseDir, 'bin', 'narwal-tray-win32.exe')
+}
+
+export function buildWindowsRegistryRunValue({
+	helperPath,
+	nodePath = 'node.exe',
+	cliPath,
+	daemonHome = '',
+	extraEnv = {},
+} = {}) {
+	const mergedEnv = { ...detectHostRuntimeEnv(), ...extraEnv }
+	const args = [`"${helperPath}"`, '--launch-daemon', '--node', `"${nodePath}"`, '--cli', `"${cliPath}"`]
+	if (daemonHome) args.push('--daemon-home', `"${daemonHome}"`)
+	if (mergedEnv.ELECTRON_RUN_AS_NODE === '1') args.push('--electron-node')
+	return args.join(' ')
+}
 
 export function escapeXml(value) {
 	return String(value ?? '')
@@ -285,13 +306,52 @@ export async function installWindowsAutostart({
 	daemonHome = '',
 	nodePath = 'node.exe',
 	cliPath,
-	mode = 'startup',
+	mode = 'auto',
 	taskName = WIN_TASK_NAME,
 	extraEnv = {},
 	dryRun = false,
 	runExecFile = execFile,
+	winNativeHelper = resolveWindowsNativeHelper(),
+	exists = existsSync,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
+	const useRegistry = (mode === 'registry') || (mode === 'auto' && winNativeHelper && exists(winNativeHelper))
+	if (useRegistry) {
+		const runValue = buildWindowsRegistryRunValue({
+			helperPath: winNativeHelper,
+			nodePath,
+			cliPath,
+			daemonHome,
+			extraEnv,
+		})
+		if (dryRun) {
+			return {
+				ok: true,
+				platform: 'win32',
+				dryRun: true,
+				mode: 'registry',
+				taskName,
+				runValue,
+				vbsPath: paths.vbsPath,
+				ps1Path: paths.ps1Path,
+				commands: [[winNativeHelper, '--autostart-set', '--name', taskName, '--value', runValue]],
+			}
+		}
+		await defaultExecFile(runExecFile, winNativeHelper, ['--autostart-set', '--name', taskName, '--value', runValue])
+		// Remove any legacy Startup folder VBS launcher so only one Run entry exists.
+		if (existsSync(paths.vbsPath)) rmSync(paths.vbsPath, { force: true })
+		return {
+			ok: true,
+			platform: 'win32',
+			mode: 'registry',
+			taskName,
+			runValue,
+			vbsPath: paths.vbsPath,
+			ps1Path: paths.ps1Path,
+			commands: [[winNativeHelper, '--autostart-set', '--name', taskName, '--value', runValue]],
+		}
+	}
+
 	const vbsContent = generateWindowsVbsLauncher({ nodePath, cliPath, daemonHome, extraEnv })
 	const ps1Content = generateWindowsPowerShellScript({
 		nodePath,
@@ -300,9 +360,8 @@ export async function installWindowsAutostart({
 		logPath: daemonHome ? join(daemonHome, 'daemon-stderr.log') : '',
 		extraEnv,
 	})
-	// Primary mechanism: Scheduled Task pointing at PowerShell launcher (single active entry).
-	// Fallback mechanism: Startup folder VBS launcher only when schtasks fails/is unavailable.
-	const taskLauncherPath = mode === 'startup' ? paths.vbsPath : paths.ps1Path
+	const effectiveMode = mode === 'auto' ? 'startup' : mode
+	const taskLauncherPath = effectiveMode === 'startup' ? paths.vbsPath : paths.ps1Path
 	const schtasksArgs = generateWindowsSchtasksArgs({ action: 'create', taskName, launcherPath: taskLauncherPath })
 
 	if (dryRun) {
@@ -310,18 +369,18 @@ export async function installWindowsAutostart({
 			ok: true,
 			platform: 'win32',
 			dryRun: true,
-			mode: mode === 'auto' ? 'task' : mode,
+			mode: effectiveMode,
 			taskName,
 			vbsPath: paths.vbsPath,
 			ps1Path: paths.ps1Path,
 			vbsContent,
 			ps1Content,
-			commands: mode === 'startup' ? [] : [['schtasks.exe', ...schtasksArgs]],
+			commands: effectiveMode === 'startup' ? [] : [['schtasks.exe', ...schtasksArgs]],
 		}
 	}
 
 	const commands = []
-	if (mode === 'startup') {
+	if (effectiveMode === 'startup') {
 		mkdirSync(dirname(paths.vbsPath), { recursive: true })
 		writeFileSync(paths.vbsPath, vbsContent, 'utf8')
 		return {
@@ -338,40 +397,19 @@ export async function installWindowsAutostart({
 	mkdirSync(dirname(paths.ps1Path), { recursive: true })
 	writeFileSync(paths.ps1Path, ps1Content, 'utf8')
 
-	if (mode === 'task' || mode === 'auto') {
-		try {
-			await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
-			commands.push(['schtasks.exe', ...schtasksArgs])
-			// Ensure no duplicate Startup folder launcher remains active.
-			if (existsSync(paths.vbsPath)) rmSync(paths.vbsPath, { force: true })
-			return {
-				ok: true,
-				platform: 'win32',
-				mode: 'task',
-				taskName,
-				vbsPath: paths.vbsPath,
-				ps1Path: paths.ps1Path,
-				commands,
-			}
-		} catch (error) {
-			if (mode === 'task') throw error
-			// Best-effort cleanup of any broken/stale scheduled task before enabling Startup fallback.
-			try {
-				await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'delete', taskName }))
-			} catch { /* ignore if task does not exist or cannot be deleted */ }
-			// Fall back to Startup folder VBS when Task Scheduler is blocked/unavailable.
-			mkdirSync(dirname(paths.vbsPath), { recursive: true })
-			writeFileSync(paths.vbsPath, vbsContent, 'utf8')
-			return {
-				ok: true,
-				platform: 'win32',
-				mode: 'startup-fallback',
-				fallbackReason: String(error?.message ?? error),
-				taskName,
-				vbsPath: paths.vbsPath,
-				ps1Path: paths.ps1Path,
-				commands,
-			}
+	if (effectiveMode === 'task') {
+		await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
+		commands.push(['schtasks.exe', ...schtasksArgs])
+		// Ensure no duplicate Startup folder launcher remains active.
+		if (existsSync(paths.vbsPath)) rmSync(paths.vbsPath, { force: true })
+		return {
+			ok: true,
+			platform: 'win32',
+			mode: 'task',
+			taskName,
+			vbsPath: paths.vbsPath,
+			ps1Path: paths.ps1Path,
+			commands,
 		}
 	}
 
@@ -381,13 +419,16 @@ export async function installWindowsAutostart({
 export async function uninstallWindowsAutostart({
 	appData = process.env.APPDATA || '',
 	daemonHome = '',
-	mode = 'startup',
+	mode = 'auto',
 	taskName = WIN_TASK_NAME,
 	dryRun = false,
 	runExecFile = execFile,
+	winNativeHelper = resolveWindowsNativeHelper(),
+	exists = existsSync,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
-	const useTaskScheduler = mode === 'task' || mode === 'auto'
+	const useRegistry = (mode === 'registry') || (mode === 'auto' && winNativeHelper && exists(winNativeHelper))
+	const useTaskScheduler = mode === 'task'
 	const schtasksArgs = generateWindowsSchtasksArgs({ action: 'delete', taskName })
 
 	if (dryRun) {
@@ -398,11 +439,20 @@ export async function uninstallWindowsAutostart({
 			taskName,
 			vbsPath: paths.vbsPath,
 			ps1Path: paths.ps1Path,
-			commands: useTaskScheduler ? [['schtasks.exe', ...schtasksArgs]] : [],
+			commands: useRegistry
+				? [[winNativeHelper, '--autostart-remove', '--name', taskName]]
+				: (useTaskScheduler ? [['schtasks.exe', ...schtasksArgs]] : []),
 		}
 	}
 
 	let deleteError = null
+	if (useRegistry) {
+		try {
+			await defaultExecFile(runExecFile, winNativeHelper, ['--autostart-remove', '--name', taskName])
+		} catch (error) {
+			deleteError = String(error?.stderr || error?.message || error || 'registry-delete-failed').trim()
+		}
+	}
 	if (useTaskScheduler) {
 		try {
 			await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
@@ -410,8 +460,6 @@ export async function uninstallWindowsAutostart({
 			const detail = `${error?.stderr ?? ''} ${error?.stdout ?? ''} ${error?.message ?? ''}`.trim()
 			const notFound = /cannot find|not found|does not exist|找不到|指定的文件/i.test(detail)
 			if (!notFound) {
-				// Encoding-safe fallback (e.g. GBK CP936 garbled stderr decoded as UTF-8 "????"):
-				// confirm with /Query whether the task actually exists before failing uninstall.
 				let taskStillExists = true
 				try {
 					await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'query', taskName }))
@@ -444,14 +492,25 @@ export async function uninstallWindowsAutostart({
 export async function getWindowsAutostartStatus({
 	appData = process.env.APPDATA || '',
 	daemonHome = '',
-	mode = 'startup',
+	mode = 'auto',
 	taskName = WIN_TASK_NAME,
 	runExecFile = execFile,
+	winNativeHelper = resolveWindowsNativeHelper(),
+	exists = existsSync,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
 	const startupInstalled = existsSync(paths.vbsPath)
+	let registryInstalled = false
+	const useRegistry = (mode === 'registry') || (mode === 'auto' && winNativeHelper && exists(winNativeHelper))
+	if (useRegistry) {
+		try {
+			const { stdout } = await defaultExecFile(runExecFile, winNativeHelper, ['--autostart-status', '--name', taskName])
+			const parsed = JSON.parse(stdout)
+			registryInstalled = Boolean(parsed?.installed)
+		} catch { /* registry helper unavailable */ }
+	}
 	let taskInstalled = false
-	if (mode === 'task' || mode === 'auto') {
+	if (mode === 'task') {
 		try {
 			await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'query', taskName }))
 			taskInstalled = true
@@ -461,8 +520,9 @@ export async function getWindowsAutostartStatus({
 		platform: 'win32',
 		taskName,
 		vbsPath: paths.vbsPath,
-		installed: startupInstalled || taskInstalled,
-		loaded: taskInstalled || startupInstalled,
+		installed: registryInstalled || startupInstalled || taskInstalled,
+		loaded: registryInstalled || startupInstalled || taskInstalled,
+		registryInstalled,
 		startupInstalled,
 		taskInstalled,
 	}

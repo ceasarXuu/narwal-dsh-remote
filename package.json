@@ -1,6 +1,6 @@
 {
   "name": "narwal-dsh-remote",
-  "version": "0.6.21",
+  "version": "0.6.22",
   "description": "Narwal Server connects the iOS client to DeepSeek Harness over Wi-Fi or an end-to-end encrypted relay.",
   "type": "module",
   "license": "MIT",
@@ -211,8 +211,10 @@
     "daemon/tray-model.js",
     "daemon/tray.js",
     "daemon/tray-macos.swift",
+    "daemon/tray-windows.cs",
     "daemon/tray-windows.ps1",
     "daemon/bin/narwal-tray-darwin-universal",
+    "daemon/bin/narwal-tray-win32.exe",
     "daemon/daemon.js",
     "daemon/cli.js",
     "daemon/assets/narwal-tray-template.svg",

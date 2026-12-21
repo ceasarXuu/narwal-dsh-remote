@@ -136,6 +136,9 @@ function execFileAsync(runExecFile, cmd, args, options = {}) {
 	})
 }
 
+import { fileURLToPath } from 'node:url'
+
+const WIN_NATIVE_HELPER = fileURLToPath(new URL('./bin/narwal-tray-win32.exe', import.meta.url))
 const DAEMON_CMD_PATTERN = /narwal-dsh-remote|daemon[\\/](?:daemon|cli)\.js/i
 
 export function sanitizeGuiLaunchEnv(env = process.env) {
@@ -190,12 +193,22 @@ export async function probeDshProcess({
 		try {
 			let stdout = ''
 			if (platform === 'win32') {
-				({ stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
-					'-NoProfile',
-					'-NonInteractive',
-					'-Command',
-					`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
-				]))
+				if (existsSync(WIN_NATIVE_HELPER)) {
+					const res = await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--pid-cmdline', '--pid', String(pid)])
+					try {
+						const parsed = JSON.parse(res.stdout)
+						stdout = String(parsed?.commandLine ?? '')
+					} catch {
+						stdout = ''
+					}
+				} else {
+					({ stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
+						'-NoProfile',
+						'-NonInteractive',
+						'-Command',
+						`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+					]))
+				}
 			} else {
 				({ stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args=']))
 			}
@@ -550,7 +563,11 @@ export async function stopDsh({
 		try { killImpl(pid, 'SIGTERM') } catch (error) { quitError = error }
 	} else if (platform === 'win32') {
 		try {
-			await execFileAsync(runExecFile, 'taskkill', ['/IM', 'DeepSeek Harness.exe'])
+			if (existsSync(WIN_NATIVE_HELPER)) {
+				await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--stop-process', '--name', 'DeepSeek Harness.exe'])
+			} else {
+				await execFileAsync(runExecFile, 'taskkill', ['/IM', 'DeepSeek Harness.exe'])
+			}
 		} catch (error) {
 			quitError = error
 		}

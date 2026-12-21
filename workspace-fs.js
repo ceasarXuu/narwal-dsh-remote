@@ -4,10 +4,14 @@
  */
 
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { access, lstat, opendir, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+
+const WIN_NATIVE_HELPER = fileURLToPath(new URL('./daemon/bin/narwal-tray-win32.exe', import.meta.url))
 
 const execFileAsync = promisify(execFile)
 const MAX_ENTRIES = 300
@@ -109,23 +113,57 @@ async function assertLocalWindowsDrive(targetPath) {
 	const root = `${match[1].toUpperCase()}:\\`
 	const known = cachedWinDrives.roots.some(item => item.path.toUpperCase() === root)
 	if (known && Date.now() - cachedWinDrives.at < WIN_DRIVE_CACHE_TTL_MS) return
-	let stdout
-	try {
-		({ stdout } = await execFileAsync(
-			'powershell.exe',
-			['-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_DRIVE_TYPE_SCRIPT_B64],
-			{ timeout: 1000, windowsHide: true, maxBuffer: 8 * 1024, env: { ...process.env, NARWAL_FS_DRIVE: root } },
-		))
-	} catch {
-		throw fsError('narwal/fs-unsupported-path', '无法确认目标驱动器为本地磁盘。')
+	let driveType = ''
+	if (existsSync(WIN_NATIVE_HELPER)) {
+		try {
+			const { stdout } = await execFileAsync(WIN_NATIVE_HELPER, ['--fs-drive-type', '--path', root], {
+				timeout: 1000,
+				windowsHide: true,
+				maxBuffer: 8 * 1024,
+			})
+			driveType = String(JSON.parse(stdout)?.driveType ?? '').trim().toLowerCase()
+		} catch {
+			driveType = ''
+		}
 	}
-	const driveType = stdout.trim().toLowerCase()
+	if (!driveType) {
+		let stdout
+		try {
+			({ stdout } = await execFileAsync(
+				'powershell.exe',
+				['-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_DRIVE_TYPE_SCRIPT_B64],
+				{ timeout: 1000, windowsHide: true, maxBuffer: 8 * 1024, env: { ...process.env, NARWAL_FS_DRIVE: root } },
+			))
+			driveType = stdout.trim().toLowerCase()
+		} catch {
+			throw fsError('narwal/fs-unsupported-path', '无法确认目标驱动器为本地磁盘。')
+		}
+	}
 	if (driveType !== 'fixed' && driveType !== 'removable') {
 		throw fsError('narwal/fs-unsupported-path', '不支持浏览网络共享或未识别驱动器。')
 	}
 }
 
 async function queryLocalWindowsDrives() {
+	if (existsSync(WIN_NATIVE_HELPER)) {
+		try {
+			const { stdout } = await execFileAsync(WIN_NATIVE_HELPER, ['--fs-drives'], {
+				timeout: 1200,
+				windowsHide: true,
+				maxBuffer: 64 * 1024,
+			})
+			const parsed = JSON.parse(stdout)
+			const roots = []
+			for (const entry of Array.isArray(parsed?.drives) ? parsed.drives : []) {
+				const trimmed = String(entry ?? '').trim()
+				if (/^[A-Za-z]:\\$/.test(trimmed)) {
+					const letter = trimmed[0].toUpperCase()
+					roots.push({ label: `${letter}:`, path: `${letter}:\\`, kind: 'volume' })
+				}
+			}
+			if (roots.length > 0) return roots
+		} catch { /* fall back */ }
+	}
 	try {
 		const { stdout } = await execFileAsync(
 			'powershell.exe',
@@ -145,9 +183,25 @@ async function queryLocalWindowsDrives() {
 	return null
 }
 
-/** 非 shell 方式读取 Windows 隐藏/系统目录属性（通过环境变量传参，杜绝命令行壳元字符注入）。 */
+/** 非 shell 方式读取 Windows 隐藏/系统目录属性（优先走原生 Win32 helper，杜绝 PowerShell 冷启动）。 */
 async function listWindowsHiddenNames(dirPath) {
 	if (process.platform !== 'win32') return null
+	if (existsSync(WIN_NATIVE_HELPER)) {
+		try {
+			const { stdout } = await execFileAsync(WIN_NATIVE_HELPER, ['--fs-hidden', '--path', dirPath], {
+				timeout: WIN_ATTR_TIMEOUT_MS,
+				windowsHide: true,
+				maxBuffer: 256 * 1024,
+			})
+			const parsed = JSON.parse(stdout)
+			const hidden = new Set()
+			for (const entry of Array.isArray(parsed?.hidden) ? parsed.hidden : []) {
+				const name = String(entry ?? '').trim()
+				if (name) hidden.add(name.toLowerCase())
+			}
+			return hidden
+		} catch { /* fall back */ }
+	}
 	try {
 		const { stdout } = await execFileAsync(
 			'powershell.exe',

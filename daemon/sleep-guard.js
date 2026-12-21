@@ -17,10 +17,15 @@ export function resolveWindowsSleepGuardScript(baseDir = DAEMON_DIR) {
 	return join(baseDir, 'sleep-guard-windows.ps1')
 }
 
+export function resolveWindowsNativeBinary(baseDir = DAEMON_DIR) {
+	return join(baseDir, 'bin', 'narwal-tray-win32.exe')
+}
+
 export function buildSleepGuardCommand({
 	platform = process.platform,
 	parentPid = process.pid,
 	exists = existsSync,
+	winBundledBinary = resolveWindowsNativeBinary(),
 	winHelperScript = resolveWindowsSleepGuardScript(),
 } = {}) {
 	const safePid = Number.isInteger(parentPid) && parentPid > 0 ? parentPid : process.pid
@@ -36,6 +41,13 @@ export function buildSleepGuardCommand({
 		}
 	}
 	if (platform === 'win32') {
+		if (winBundledBinary && exists(winBundledBinary)) {
+			return {
+				command: winBundledBinary,
+				args: ['--sleep-guard', '--parent-pid', String(safePid)],
+				mode: SLEEP_GUARD_MODES.AC_ONLY,
+			}
+		}
 		if (!winHelperScript || !exists(winHelperScript)) return null
 		return {
 			command: 'powershell.exe',

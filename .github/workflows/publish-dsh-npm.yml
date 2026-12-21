@@ -105,6 +105,8 @@ jobs:
             assert.ok(pkg.engines?.dsh, 'engines.dsh must be present')
             const required = [
               'package.json', 'index.js', 'impl.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'vendor/toqr.mjs',
+              'daemon/bin/narwal-tray-darwin-universal',
+              'daemon/bin/narwal-tray-win32.exe',
               'vendor/relay-crypto/index.mjs', 'vendor/relay-crypto/node.mjs',
               'vendor/relay-crypto/prebuilds/darwin-arm64/narwal_noise.node',
               'vendor/relay-crypto/prebuilds/darwin-x64/narwal_noise.node',

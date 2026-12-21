@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+	buildWindowsRegistryRunValue,
 	generateMacLaunchAgentPlist,
 	generateWindowsPowerShellScript,
 	generateWindowsSchtasksArgs,
@@ -276,29 +277,71 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.deepEqual(createArgs.slice(0, 8), ['/Create', '/F', '/TN', WIN_TASK_NAME, '/SC', 'ONLOGON', '/RL', 'LIMITED'])
 	assert.match(createArgs[9], /^wscript\.exe \/\/B \/\/NoLogo "/)
 
-	// Default mode uses pure-fs Windows Startup folder (0 subprocesses, <1ms, zero GBK bugs).
+	// Native Registry HKCU\...\Run mode (primary on Windows when narwal-tray-win32.exe is bundled).
+	const regCalls = []
+	const fakeHelper = join(appData, 'bin', 'narwal-tray-win32.exe')
+	const regExec = (cmd, args, opts, cb) => {
+		regCalls.push({ cmd, args, windowsHide: opts?.windowsHide })
+		if (args[0] === '--autostart-status') cb(null, JSON.stringify({ ok: true, installed: true }), '')
+		else cb(null, JSON.stringify({ ok: true }), '')
+	}
+	const regInstalled = await installWindowsAutostart({
+		appData,
+		daemonHome,
+		cliPath,
+		winNativeHelper: fakeHelper,
+		exists: p => p === fakeHelper,
+		runExecFile: regExec,
+	})
+	assert.equal(regInstalled.ok, true)
+	assert.equal(regInstalled.mode, 'registry')
+	assert.equal(regCalls[0].cmd, fakeHelper)
+	assert.equal(regCalls[0].args[0], '--autostart-set')
+	assert.equal(regCalls[0].windowsHide, true)
+	assert.match(regInstalled.runValue, /--launch-daemon/)
+	const regStatus = await getWindowsAutostartStatus({
+		appData,
+		daemonHome,
+		winNativeHelper: fakeHelper,
+		exists: p => p === fakeHelper,
+		runExecFile: regExec,
+	})
+	assert.equal(regStatus.registryInstalled, true)
+	assert.equal(regStatus.installed, true)
+	const regRemoved = await uninstallWindowsAutostart({
+		appData,
+		daemonHome,
+		winNativeHelper: fakeHelper,
+		exists: p => p === fakeHelper,
+		runExecFile: regExec,
+	})
+	assert.equal(regRemoved.ok, true)
+	assert.equal(regCalls.at(-1).args[0], '--autostart-remove')
+
+	// Startup folder fallback mode (when winNativeHelper is absent: pure-fs, 0 subprocesses).
 	const defaultCalls = []
 	const defaultExecStub = mockExecFile(defaultCalls)
 	const defaultInstalled = await installWindowsAutostart({
 		appData,
 		daemonHome,
 		cliPath,
+		mode: 'startup',
 		runExecFile: defaultExecStub,
 	})
 	assert.equal(defaultInstalled.ok, true)
 	assert.equal(defaultInstalled.mode, 'startup')
-	assert.equal(defaultCalls.length, 0, 'default startup install must spawn zero subprocesses')
+	assert.equal(defaultCalls.length, 0, 'startup install must spawn zero subprocesses')
 	assert.ok(existsSync(defaultInstalled.vbsPath))
 
-	const defaultStatus = await getWindowsAutostartStatus({ appData, daemonHome, runExecFile: defaultExecStub })
+	const defaultStatus = await getWindowsAutostartStatus({ appData, daemonHome, mode: 'startup', runExecFile: defaultExecStub })
 	assert.equal(defaultStatus.startupInstalled, true)
 	assert.equal(defaultStatus.installed, true)
-	assert.equal(defaultCalls.length, 0, 'default startup status must spawn zero subprocesses')
+	assert.equal(defaultCalls.length, 0, 'startup status must spawn zero subprocesses')
 
-	const defaultRemoved = await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: defaultExecStub })
+	const defaultRemoved = await uninstallWindowsAutostart({ appData, daemonHome, mode: 'startup', runExecFile: defaultExecStub })
 	assert.equal(defaultRemoved.ok, true)
 	assert.equal(existsSync(defaultInstalled.vbsPath), false)
-	assert.equal(defaultCalls.length, 0, 'default startup uninstall must spawn zero subprocesses')
+	assert.equal(defaultCalls.length, 0, 'startup uninstall must spawn zero subprocesses')
 
 	const calls = []
 	const execStub = mockExecFile(calls)
@@ -306,7 +349,7 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 		appData,
 		daemonHome,
 		cliPath,
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: execStub,
 	})
 	assert.equal(installed.ok, true)
@@ -316,45 +359,23 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.ok(existsSync(installed.ps1Path))
 	assert.equal(calls[0].cmd, 'schtasks.exe')
 
-	const status = await getWindowsAutostartStatus({ appData, daemonHome, mode: 'auto', runExecFile: execStub })
+	const status = await getWindowsAutostartStatus({ appData, daemonHome, mode: 'task', runExecFile: execStub })
 	assert.equal(status.startupInstalled, false)
 	assert.equal(status.taskInstalled, true)
 
-	// When schtasks fails, cleans up any broken task and falls back to Startup folder VBS.
-	const failCalls = []
-	const failExec = mockExecFile(failCalls, () => new Error('schtasks denied'))
-	const fallback = await installWindowsAutostart({
-		appData,
-		daemonHome,
-		cliPath,
-		mode: 'auto',
-		extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
-		runExecFile: failExec,
-	})
-	assert.equal(fallback.ok, true)
-	assert.equal(fallback.mode, 'startup-fallback')
-	assert.ok(existsSync(fallback.vbsPath))
-	assert.ok(failCalls.some(c => c.args[0] === '/Delete'), 'fallback must attempt schtasks /Delete cleanup')
-	assert.match(readFileSync(fallback.vbsPath, 'utf8'), /ELECTRON_RUN_AS_NODE/)
-	assert.match(readFileSync(fallback.ps1Path, 'utf8'), /ELECTRON_RUN_AS_NODE/)
-
-	// Re-installing with working schtasks removes the stale Startup VBS.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
-	assert.equal(existsSync(fallback.vbsPath), false)
-
-	await uninstallWindowsAutostart({ appData, daemonHome, mode: 'auto', runExecFile: execStub })
+	await uninstallWindowsAutostart({ appData, daemonHome, mode: 'task', runExecFile: execStub })
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
 
 	// Non-"not found" schtasks /Delete failure when task still exists must return ok:false while still removing launchers.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'task', runExecFile: execStub })
 	writeFileSync(installed.vbsPath, "' fallback\r\n", 'utf8')
 	assert.equal(existsSync(installed.ps1Path), true)
 	assert.equal(existsSync(installed.vbsPath), true)
 	const denyUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: (cmd, args, opts, cb) => {
 			if (args[0] === '/Delete') cb(new Error('ERROR: Access is denied.'), '', '')
 			else cb(null, 'Task exists', '')
@@ -368,11 +389,11 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.equal(existsSync(installed.ps1Path), false)
 
 	// Garbled GBK "????" on /Delete when /Query confirms task does not exist must succeed cleanly.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'task', runExecFile: execStub })
 	const gbkMissingUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: (cmd, args, opts, cb) => {
 			cb(new Error('????: ?????????????????'), '', '')
 		},
@@ -381,11 +402,11 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.equal(existsSync(installed.ps1Path), false)
 
 	// "Task not found" on /Delete is still treated as a clean idempotent uninstall.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'task', runExecFile: execStub })
 	const missingUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: mockExecFile([], () => new Error('ERROR: The system cannot find the file specified.')),
 	})
 	assert.equal(missingUninstall.ok, true)
@@ -515,13 +536,14 @@ test('dsh-launcher: missing executable, async spawn ENOENT, env sanitize, and se
 					].join('\r\n'),
 				}
 			}
-			if (cmd === 'powershell.exe') {
-				const joined = args.join(' ')
-				if (joined.includes('ProcessId=6666')) {
-					return { stdout: '"C:\\DSH\\DeepSeek Harness.exe" "C:\\pkg\\narwal-dsh-remote\\daemon\\cli.js" start --foreground\r\n' }
+			if (cmd.endsWith('narwal-tray-win32.exe') && args.includes('--pid-cmdline')) {
+				const pidIdx = args.indexOf('--pid')
+				const pid = pidIdx >= 0 ? args[pidIdx + 1] : ''
+				if (pid === '6666') {
+					return { stdout: JSON.stringify({ ok: true, commandLine: '"C:\\DSH\\DeepSeek Harness.exe" "C:\\pkg\\narwal-dsh-remote\\daemon\\cli.js" start --foreground' }) + '\r\n' }
 				}
-				if (joined.includes('ProcessId=8888')) {
-					return { stdout: '"C:\\DSH\\DeepSeek Harness.exe"\r\n' }
+				if (pid === '8888') {
+					return { stdout: JSON.stringify({ ok: true, commandLine: '"C:\\DSH\\DeepSeek Harness.exe"' }) + '\r\n' }
 				}
 			}
 			return { stdout: '' }
@@ -926,8 +948,19 @@ test('tray-model and bundled icon assets match contract', () => {
 		ipcToken: 'secret',
 		locale: 'en',
 	})
-	assert.equal(winSpec.command, 'powershell.exe')
+	assert.equal(winSpec.command, assets.winBundledBinary)
+	assert.deepEqual(winSpec.args, [])
 	assert.equal(winSpec.env.NARWAL_TRAY_ICON, assets.ico)
+
+	const winFallbackSpec = buildTrayLaunchSpec({
+		platform: 'win32',
+		ipcUrl: 'http://127.0.0.1:1234',
+		ipcToken: 'secret',
+		locale: 'en',
+		exists: () => false,
+	})
+	assert.equal(winFallbackSpec.command, 'powershell.exe')
+	assert.equal(winFallbackSpec.env.NARWAL_TRAY_ICON, assets.ico)
 })
 
 test('index.js: daemonAutoStart defaults OFF and still starts daemon unless skipped', () => {
@@ -1127,9 +1160,9 @@ test('resource-hygiene: PID-verification cache eliminates repeated ps/powershell
 	})
 	assert.equal(macCalls.filter(c => c.cmd === 'ps').length, 3, 'reused PID after death must re-verify')
 
-	// Windows powershell.exe check is also cached across steady ticks.
+	// Windows native helper check is also cached across steady ticks.
 	const winCalls = []
-	const winExec = mockExecFile(winCalls, () => ({ stdout: '"C:\\DSH\\DeepSeek Harness.exe"\r\n' }))
+	const winExec = mockExecFile(winCalls, () => ({ stdout: JSON.stringify({ ok: true, commandLine: '"C:\\DSH\\DeepSeek Harness.exe"' }) + '\r\n' }))
 	await probeDshProcess({
 		platform: 'win32',
 		expectedPid: 9200,
@@ -1146,7 +1179,7 @@ test('resource-hygiene: PID-verification cache eliminates repeated ps/powershell
 		runExecFile: winExec,
 		now: t0 + 30_000,
 	})
-	assert.equal(winCalls.filter(c => c.cmd === 'powershell.exe').length, 1, 'Windows steady tick must reuse PID verification cache')
+	assert.equal(winCalls.filter(c => c.cmd.endsWith('narwal-tray-win32.exe')).length, 1, 'Windows steady tick must reuse PID verification cache')
 	clearPidVerifyCache()
 })
 
@@ -1535,7 +1568,7 @@ test('windows child processes always pass windowsHide:true to prevent terminal f
 	await installWindowsAutostart({
 		appData: dir,
 		daemonHome: join(dir, 'daemon'),
-		mode: 'auto',
+		mode: 'task',
 		nodePath: 'C:\\Program Files\\nodejs\\node.exe',
 		cliPath: 'C:\\plugin\\daemon\\cli.js',
 		runExecFile: fakeExec,
@@ -1543,17 +1576,17 @@ test('windows child processes always pass windowsHide:true to prevent terminal f
 	await getWindowsAutostartStatus({
 		appData: dir,
 		daemonHome: join(dir, 'daemon'),
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: fakeExec,
 	})
 	await uninstallWindowsAutostart({
 		appData: dir,
 		daemonHome: join(dir, 'daemon'),
-		mode: 'auto',
+		mode: 'task',
 		runExecFile: fakeExec,
 	})
 	const schtasksCalls = execOpts.filter(c => /schtasks/i.test(c.cmd))
-	assert.ok(schtasksCalls.length >= 3, 'expected win32 autostart install/status/uninstall to invoke schtasks.exe')
+	assert.ok(schtasksCalls.length >= 3, 'expected win32 autostart task mode to invoke schtasks.exe')
 	for (const call of schtasksCalls) {
 		assert.equal(call.windowsHide, true, `${call.cmd} ${call.args.join(' ')} must set windowsHide:true`)
 	}
@@ -1566,10 +1599,10 @@ test('windows child processes always pass windowsHide:true to prevent terminal f
 		isPidAlive: () => true,
 		runExecFile: (cmd, args, opts, cb) => {
 			probeOpts.push({ cmd, windowsHide: opts?.windowsHide })
-			cb(null, 'C:\\DeepSeekHarness\\DeepSeek Harness.exe', '')
+			cb(null, JSON.stringify({ ok: true, commandLine: 'C:\\DeepSeekHarness\\DeepSeek Harness.exe' }), '')
 		},
 	})
-	assert.ok(probeOpts.length >= 1, 'expected win32 probeDshProcess to call powershell.exe')
+	assert.ok(probeOpts.length >= 1, 'expected win32 probeDshProcess to call helper/powershell')
 	for (const call of probeOpts) {
 		assert.equal(call.windowsHide, true, `${call.cmd} must set windowsHide:true`)
 	}

@@ -456,7 +456,7 @@ function runFfmpeg(pcmBuffer, { sampleRate, channels, timeoutMs, signal }) {
 				'-f', 'mp4',
 				'pipe:1',
 			],
-			{ stdio: ['pipe', 'pipe', 'pipe'] },
+			{ stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
 		)
 		const chunks = []
 		let totalBytes = 0

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { newerVersion } from '../runtime-updates.js'
 import { comparePolicySemver, PACKAGE } from '../update-policy.js'
@@ -141,6 +141,14 @@ export function validateTarEntries(entryPaths) {
 		if (segments.some(seg => seg === '..')) return false
 	}
 	return true
+}
+
+export function resolveTarCommand(platform = process.platform, env = process.env, exists = existsSync) {
+	if (platform === 'win32') {
+		const systemTar = win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+		if (exists(systemTar)) return systemTar
+	}
+	return 'tar'
 }
 
 function defaultRunExecFile(execFileImpl, cmd, args, options = {}) {
@@ -586,10 +594,11 @@ export function createPluginUpdater({
 				await mkdir(extractDir, { recursive: true, mode: 0o700 })
 				await writeFile(tgzPath, bytes, { mode: 0o600 })
 
+				const tarCmd = resolveTarCommand(platform)
 				// Validate entry types via verbose listing: allow ONLY regular files ('-') and directories ('d').
 				const { stdout: verboseStdout } = await defaultRunExecFile(
 					execFileImpl,
-					'tar',
+					tarCmd,
 					['-tvzf', tgzPath],
 					{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
 				)
@@ -600,7 +609,7 @@ export function createPluginUpdater({
 
 				const { stdout: listStdout } = await defaultRunExecFile(
 					execFileImpl,
-					'tar',
+					tarCmd,
 					['-tzf', tgzPath],
 					{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
 				)
@@ -612,7 +621,7 @@ export function createPluginUpdater({
 				const extractArgs = platform === 'win32'
 					? ['-xzf', tgzPath, '-C', extractDir]
 					: ['--no-same-owner', '-xzf', tgzPath, '-C', extractDir]
-				await defaultRunExecFile(execFileImpl, 'tar', extractArgs, { maxBuffer: TAR_LIST_MAX_BUFFER })
+				await defaultRunExecFile(execFileImpl, tarCmd, extractArgs, { maxBuffer: TAR_LIST_MAX_BUFFER })
 
 				const stagedPackageDir = join(extractDir, 'package')
 				const stagedManifestPath = join(stagedPackageDir, 'package.json')

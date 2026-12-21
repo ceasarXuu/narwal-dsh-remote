@@ -22,6 +22,7 @@ export function resolveTrayAssets(baseDir = DAEMON_DIR) {
 		svgTemplate: join(assetsDir, 'narwal-tray-template.svg'),
 		macBundledBinary: join(baseDir, 'bin', 'narwal-tray-darwin-universal'),
 		macHelperSource: join(baseDir, 'tray-macos.swift'),
+		winBundledBinary: join(baseDir, 'bin', 'narwal-tray-win32.exe'),
 		winHelperScript: join(baseDir, 'tray-windows.ps1'),
 	}
 }
@@ -76,6 +77,8 @@ export function buildTrayLaunchSpec({
 	locale = detectDefaultLocale(),
 	assets = resolveTrayAssets(),
 	macBinaryPath = null,
+	winBinaryPath = null,
+	exists = existsSync,
 } = {}) {
 	const env = {
 		NARWAL_IPC_URL: ipcUrl,
@@ -87,10 +90,18 @@ export function buildTrayLaunchSpec({
 		return {
 			command: macBinaryPath,
 			args: [],
-			env: { ...env, NARWAL_TRAY_ICON: existsSync(assets.png64) ? assets.png64 : assets.png32 },
+			env: { ...env, NARWAL_TRAY_ICON: exists(assets.png64) ? assets.png64 : assets.png32 },
 		}
 	}
 	if (platform === 'win32') {
+		const nativeExe = winBinaryPath ?? assets.winBundledBinary
+		if (nativeExe && exists(nativeExe)) {
+			return {
+				command: nativeExe,
+				args: [],
+				env: { ...env, NARWAL_TRAY_ICON: assets.ico },
+			}
+		}
 		return {
 			command: 'powershell.exe',
 			args: [
@@ -269,7 +280,7 @@ export async function startTrayAdapter({
 		return fallbackLaunched.handle
 	}
 
-	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets })
+	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, exists })
 	if (!spec) return noop('unsupported-platform')
 
 	const launched = await tryLaunchSpec(spec)
