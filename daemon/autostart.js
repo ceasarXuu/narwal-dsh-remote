@@ -285,7 +285,7 @@ export async function installWindowsAutostart({
 	daemonHome = '',
 	nodePath = 'node.exe',
 	cliPath,
-	mode = 'auto',
+	mode = 'startup',
 	taskName = WIN_TASK_NAME,
 	extraEnv = {},
 	dryRun = false,
@@ -324,9 +324,6 @@ export async function installWindowsAutostart({
 	if (mode === 'startup') {
 		mkdirSync(dirname(paths.vbsPath), { recursive: true })
 		writeFileSync(paths.vbsPath, vbsContent, 'utf8')
-		try {
-			await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'delete', taskName }))
-		} catch { /* ignore when task does not exist */ }
 		return {
 			ok: true,
 			platform: 'win32',
@@ -384,11 +381,13 @@ export async function installWindowsAutostart({
 export async function uninstallWindowsAutostart({
 	appData = process.env.APPDATA || '',
 	daemonHome = '',
+	mode = 'startup',
 	taskName = WIN_TASK_NAME,
 	dryRun = false,
 	runExecFile = execFile,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
+	const useTaskScheduler = mode === 'task' || mode === 'auto'
 	const schtasksArgs = generateWindowsSchtasksArgs({ action: 'delete', taskName })
 
 	if (dryRun) {
@@ -399,18 +398,30 @@ export async function uninstallWindowsAutostart({
 			taskName,
 			vbsPath: paths.vbsPath,
 			ps1Path: paths.ps1Path,
-			commands: [['schtasks.exe', ...schtasksArgs]],
+			commands: useTaskScheduler ? [['schtasks.exe', ...schtasksArgs]] : [],
 		}
 	}
 
 	let deleteError = null
-	try {
-		await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
-	} catch (error) {
-		const detail = `${error?.stderr ?? ''} ${error?.stdout ?? ''} ${error?.message ?? ''}`.trim()
-		const notFound = /cannot find|not found|does not exist|找不到|指定的文件/i.test(detail)
-		if (!notFound) {
-			deleteError = detail || 'schtasks-delete-failed'
+	if (useTaskScheduler) {
+		try {
+			await defaultExecFile(runExecFile, 'schtasks.exe', schtasksArgs)
+		} catch (error) {
+			const detail = `${error?.stderr ?? ''} ${error?.stdout ?? ''} ${error?.message ?? ''}`.trim()
+			const notFound = /cannot find|not found|does not exist|找不到|指定的文件/i.test(detail)
+			if (!notFound) {
+				// Encoding-safe fallback (e.g. GBK CP936 garbled stderr decoded as UTF-8 "????"):
+				// confirm with /Query whether the task actually exists before failing uninstall.
+				let taskStillExists = true
+				try {
+					await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'query', taskName }))
+				} catch {
+					taskStillExists = false
+				}
+				if (taskStillExists) {
+					deleteError = detail || 'schtasks-delete-failed'
+				}
+			}
 		}
 	}
 	const removedVbs = existsSync(paths.vbsPath)
@@ -433,16 +444,19 @@ export async function uninstallWindowsAutostart({
 export async function getWindowsAutostartStatus({
 	appData = process.env.APPDATA || '',
 	daemonHome = '',
+	mode = 'startup',
 	taskName = WIN_TASK_NAME,
 	runExecFile = execFile,
 } = {}) {
 	const paths = getWindowsAutostartPaths({ appData, daemonHome })
 	const startupInstalled = existsSync(paths.vbsPath)
 	let taskInstalled = false
-	try {
-		await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'query', taskName }))
-		taskInstalled = true
-	} catch { /* not registered */ }
+	if (mode === 'task' || mode === 'auto') {
+		try {
+			await defaultExecFile(runExecFile, 'schtasks.exe', generateWindowsSchtasksArgs({ action: 'query', taskName }))
+			taskInstalled = true
+		} catch { /* not registered */ }
+	}
 	return {
 		platform: 'win32',
 		taskName,

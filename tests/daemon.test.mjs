@@ -276,12 +276,37 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.deepEqual(createArgs.slice(0, 8), ['/Create', '/F', '/TN', WIN_TASK_NAME, '/SC', 'ONLOGON', '/RL', 'LIMITED'])
 	assert.match(createArgs[9], /^wscript\.exe \/\/B \/\/NoLogo "/)
 
+	// Default mode uses pure-fs Windows Startup folder (0 subprocesses, <1ms, zero GBK bugs).
+	const defaultCalls = []
+	const defaultExecStub = mockExecFile(defaultCalls)
+	const defaultInstalled = await installWindowsAutostart({
+		appData,
+		daemonHome,
+		cliPath,
+		runExecFile: defaultExecStub,
+	})
+	assert.equal(defaultInstalled.ok, true)
+	assert.equal(defaultInstalled.mode, 'startup')
+	assert.equal(defaultCalls.length, 0, 'default startup install must spawn zero subprocesses')
+	assert.ok(existsSync(defaultInstalled.vbsPath))
+
+	const defaultStatus = await getWindowsAutostartStatus({ appData, daemonHome, runExecFile: defaultExecStub })
+	assert.equal(defaultStatus.startupInstalled, true)
+	assert.equal(defaultStatus.installed, true)
+	assert.equal(defaultCalls.length, 0, 'default startup status must spawn zero subprocesses')
+
+	const defaultRemoved = await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: defaultExecStub })
+	assert.equal(defaultRemoved.ok, true)
+	assert.equal(existsSync(defaultInstalled.vbsPath), false)
+	assert.equal(defaultCalls.length, 0, 'default startup uninstall must spawn zero subprocesses')
+
 	const calls = []
 	const execStub = mockExecFile(calls)
 	const installed = await installWindowsAutostart({
 		appData,
 		daemonHome,
 		cliPath,
+		mode: 'auto',
 		runExecFile: execStub,
 	})
 	assert.equal(installed.ok, true)
@@ -291,7 +316,7 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.ok(existsSync(installed.ps1Path))
 	assert.equal(calls[0].cmd, 'schtasks.exe')
 
-	const status = await getWindowsAutostartStatus({ appData, daemonHome, runExecFile: execStub })
+	const status = await getWindowsAutostartStatus({ appData, daemonHome, mode: 'auto', runExecFile: execStub })
 	assert.equal(status.startupInstalled, false)
 	assert.equal(status.taskInstalled, true)
 
@@ -302,6 +327,7 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 		appData,
 		daemonHome,
 		cliPath,
+		mode: 'auto',
 		extraEnv: { ELECTRON_RUN_AS_NODE: '1' },
 		runExecFile: failExec,
 	})
@@ -313,22 +339,26 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.match(readFileSync(fallback.ps1Path, 'utf8'), /ELECTRON_RUN_AS_NODE/)
 
 	// Re-installing with working schtasks removes the stale Startup VBS.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
 	assert.equal(existsSync(fallback.vbsPath), false)
 
-	await uninstallWindowsAutostart({ appData, daemonHome, runExecFile: execStub })
+	await uninstallWindowsAutostart({ appData, daemonHome, mode: 'auto', runExecFile: execStub })
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
 
-	// Non-"not found" schtasks /Delete failure must return ok:false while still removing independent VBS/PS1 launchers.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	// Non-"not found" schtasks /Delete failure when task still exists must return ok:false while still removing launchers.
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
 	writeFileSync(installed.vbsPath, "' fallback\r\n", 'utf8')
 	assert.equal(existsSync(installed.ps1Path), true)
 	assert.equal(existsSync(installed.vbsPath), true)
 	const denyUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
-		runExecFile: mockExecFile([], () => new Error('ERROR: Access is denied.')),
+		mode: 'auto',
+		runExecFile: (cmd, args, opts, cb) => {
+			if (args[0] === '/Delete') cb(new Error('ERROR: Access is denied.'), '', '')
+			else cb(null, 'Task exists', '')
+		},
 	})
 	assert.equal(denyUninstall.ok, false)
 	assert.match(denyUninstall.error, /Access is denied/i)
@@ -337,11 +367,25 @@ test('autostart Windows: generates safe VBS, PowerShell, and schtasks argv array
 	assert.equal(existsSync(installed.vbsPath), false)
 	assert.equal(existsSync(installed.ps1Path), false)
 
+	// Garbled GBK "????" on /Delete when /Query confirms task does not exist must succeed cleanly.
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
+	const gbkMissingUninstall = await uninstallWindowsAutostart({
+		appData,
+		daemonHome,
+		mode: 'auto',
+		runExecFile: (cmd, args, opts, cb) => {
+			cb(new Error('????: ?????????????????'), '', '')
+		},
+	})
+	assert.equal(gbkMissingUninstall.ok, true)
+	assert.equal(existsSync(installed.ps1Path), false)
+
 	// "Task not found" on /Delete is still treated as a clean idempotent uninstall.
-	await installWindowsAutostart({ appData, daemonHome, cliPath, runExecFile: execStub })
+	await installWindowsAutostart({ appData, daemonHome, cliPath, mode: 'auto', runExecFile: execStub })
 	const missingUninstall = await uninstallWindowsAutostart({
 		appData,
 		daemonHome,
+		mode: 'auto',
 		runExecFile: mockExecFile([], () => new Error('ERROR: The system cannot find the file specified.')),
 	})
 	assert.equal(missingUninstall.ok, true)
@@ -1489,21 +1533,23 @@ test('windows child processes always pass windowsHide:true to prevent terminal f
 	}
 
 	await installWindowsAutostart({
-		home: dir,
-		env: { APPDATA: dir, USERPROFILE: dir },
+		appData: dir,
+		daemonHome: join(dir, 'daemon'),
+		mode: 'auto',
 		nodePath: 'C:\\Program Files\\nodejs\\node.exe',
 		cliPath: 'C:\\plugin\\daemon\\cli.js',
-		daemonHome: join(dir, 'daemon'),
 		runExecFile: fakeExec,
 	})
 	await getWindowsAutostartStatus({
-		home: dir,
-		env: { APPDATA: dir, USERPROFILE: dir },
+		appData: dir,
+		daemonHome: join(dir, 'daemon'),
+		mode: 'auto',
 		runExecFile: fakeExec,
 	})
 	await uninstallWindowsAutostart({
-		home: dir,
-		env: { APPDATA: dir, USERPROFILE: dir },
+		appData: dir,
+		daemonHome: join(dir, 'daemon'),
+		mode: 'auto',
 		runExecFile: fakeExec,
 	})
 	const schtasksCalls = execOpts.filter(c => /schtasks/i.test(c.cmd))
