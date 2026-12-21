@@ -1,8 +1,13 @@
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 
 import {
 	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingPinRequest, v2PairingRequest,
 } from './bridge-pairing.js'
+import { createIpcClient } from './daemon/ipc.js'
+import { resolveDaemonPaths } from './daemon/paths.js'
 import { buildCompatSnapshot } from './dsh-compat.js'
 import { grantLocalWeb, revokeLocalWeb } from './local-web.js?websocket-preview'
 import { handleRelayAccess, handleTokens, readBody } from './pairing-panel.js'
@@ -177,6 +182,113 @@ async function pluginUpdateRequest(bridge, req, res, corsHeaders) {
 	return res.writeHead(400, noStore).end()
 }
 
+function sleepMs(ms) {
+	return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function defaultDaemonControl(bridge) {
+	const paths = resolveDaemonPaths()
+	const client = createIpcClient({ stateFile: paths.stateFile, timeoutMs: 1200 })
+
+	const getStatus = async () => {
+		try {
+			const res = await client.getStatus()
+			if (res?.ok) {
+				const s = res.status && typeof res.status === 'object' ? res.status : res
+				return {
+					ok: true,
+					running: true,
+					pid: s.daemonPid ?? s.pid ?? null,
+					trayActive: Boolean(s.trayHelper?.active ?? s.trayActive),
+					autostartEnabled: Boolean(s.autostartEnabled),
+					preventSleepOnAc: s.preventSleepOnAc !== false,
+					wakeReconnectEnabled: s.wakeReconnectEnabled !== false,
+				}
+			}
+		} catch { /* daemon not running */ }
+		return { ok: true, running: false }
+	}
+
+	const start = async () => {
+		const current = await getStatus()
+		if (current.running) return { ...current, alreadyRunning: true }
+		const cliPath = fileURLToPath(new URL('./daemon/cli.js', import.meta.url))
+		if (!existsSync(cliPath)) return { ok: false, error: 'daemon-cli-missing', running: false }
+
+		const port = Number(bridge.config?.port) || 48317
+		const extraEnv = (process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE === '1')
+			? { ELECTRON_RUN_AS_NODE: '1' }
+			: {}
+		const args = [cliPath, 'start', '--foreground', '--no-launch-dsh']
+		if (Number.isInteger(port) && port > 0) args.push('--port', String(port))
+
+		let spawnFailed = false
+		try {
+			const child = spawn(process.execPath, args, {
+				detached: true,
+				stdio: 'ignore',
+				windowsHide: true,
+				env: { ...process.env, NARWAL_DAEMON_HOME: paths.daemonHome, ...extraEnv },
+			})
+			child.once?.('error', error => {
+				spawnFailed = true
+				bridge.log?.warn?.('daemon spawn failed: %s', error?.message ?? String(error))
+			})
+			child.unref?.()
+		} catch (error) {
+			bridge.log?.warn?.('daemon spawn threw: %s', error?.message ?? String(error))
+			return { ok: false, error: 'daemon-start-failed', running: false }
+		}
+
+		for (let i = 0; i < 16; i += 1) {
+			await sleepMs(250)
+			if (spawnFailed) return { ok: false, error: 'daemon-start-failed', running: false }
+			const snap = await getStatus()
+			if (snap.running) return { ...snap, started: true }
+		}
+		return { ok: true, running: false, starting: true }
+	}
+
+	const stop = async () => {
+		try {
+			await client.sendAction('quit-daemon')
+		} catch { /* already stopped */ }
+		for (let i = 0; i < 12; i += 1) {
+			await sleepMs(200)
+			const snap = await getStatus()
+			if (!snap.running) return { ok: true, running: false, stopped: true }
+		}
+		const snap = await getStatus()
+		return { ok: true, running: snap.running, stopped: !snap.running }
+	}
+
+	return { getStatus, start, stop }
+}
+
+async function daemonRequest(bridge, req, res, corsHeaders) {
+	const noStore = { ...corsHeaders, 'cache-control': 'no-store' }
+	const control = bridge.daemonControl ?? defaultDaemonControl(bridge)
+	if (req.method === 'GET') {
+		return replyJson(res, noStore, await control.getStatus())
+	}
+	if (req.method !== 'POST') return res.writeHead(405, noStore).end()
+	if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) return res.writeHead(415, noStore).end()
+	let body
+	try {
+		body = JSON.parse(await readBody(req, 512))
+	} catch (error) {
+		return res.writeHead(error instanceof RangeError ? 413 : 400, noStore).end()
+	}
+	if (bridge.stopping || res.destroyed) return
+	const action = body?.action
+	if (action !== 'start' && action !== 'stop') {
+		return replyJson(res, noStore, { ok: false, error: 'invalid-action' }, 400)
+	}
+	const result = action === 'start' ? await control.start() : await control.stop()
+	if (bridge.stopping || res.destroyed) return
+	return replyJson(res, noStore, result, result?.ok === false ? 503 : 200)
+}
+
 function buildPairedDevices(bridge, v2) {
 	const activeById = new Map()
 	const relaySocket = bridge.relay?.socket ?? null
@@ -241,8 +353,8 @@ export async function handlePanelRequest(bridge, req, res) {
 	const localPanel = isTrustedLocal(req) && /^(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(req.headers?.host ?? '')
 	const origin = req.headers.origin
 	const localWebPanel = localPanel && isLocalWebPanel(bridge, origin)
-	/* CORS: 面板跨端口号取路由；/device-name 与 /local-web 仅对同源 DSH 面板（含 OPTIONS 预检）放行 CORS。 */
-	const strictPanelRoute = url.pathname === '/device-name' || url.pathname === '/local-web'
+	/* CORS: 面板跨端口号取路由；/device-name、/local-web 与 /daemon 仅对同源 DSH 面板（含 OPTIONS 预检）放行 CORS。 */
+	const strictPanelRoute = url.pathname === '/device-name' || url.pathname === '/local-web' || url.pathname === '/daemon'
 	const corsHeaders = {}
 	const originAllowed = typeof origin === 'string' && (strictPanelRoute
 		? localWebPanel
@@ -269,6 +381,20 @@ export async function handlePanelRequest(bridge, req, res) {
 		catch (error) {
 			bridge.log.warn('relay access request failed: %s', error?.message ?? String(error))
 			if (!res.headersSent) replyJson(res, { ...corsHeaders, 'cache-control': 'no-store' }, { ok: false, error: 'relay-access-failed' }, 503)
+		}
+		return
+	}
+	if (url.pathname === '/daemon') {
+		if (!localWebPanel) return res.writeHead(403, { ...corsHeaders, 'cache-control': 'no-store' }).end()
+		try {
+			await daemonRequest(bridge, req, res, corsHeaders)
+		} catch (error) {
+			bridge.log?.warn?.('daemon panel request failed: %s', error?.message ?? String(error))
+			if (!res.headersSent) {
+				replyJson(res, { ...corsHeaders, 'cache-control': 'no-store' }, { ok: false, error: 'daemon-endpoint-failed' }, 503)
+			} else if (!res.writableEnded) {
+				res.destroy?.()
+			}
 		}
 		return
 	}

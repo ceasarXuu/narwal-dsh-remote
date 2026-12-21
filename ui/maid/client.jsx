@@ -1,9 +1,9 @@
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
 import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives'
 
-const { Button, IconChecklistOutlineRegular, IconNewChatOutlineRegular, Tag, TextShimmer } = Primitives
+const { Button, IconChecklistOutlineRegular, Tag, TextShimmer } = Primitives
 import { api } from './api.js'
-import { observeMaidProfile } from './avatar.jsx'
+import { MaidAvatar, observeMaidProfile } from './avatar.jsx'
 import { ConversationAvatars } from './conversation-avatar.jsx'
 import { registerMaidConversationHeader } from './conversation-header.jsx'
 import { MaidDock } from './notebook.jsx'
@@ -46,7 +46,9 @@ function observeAttention(ctx) {
   return { subscribe, getSnapshot: () => current, setSessionId: sessionId => publish({ ...current, sessionId }) }
 }
 
-function OpenConversation({ open }) {
+function OpenConversation({ open, useProfile }) {
+  const { name } = useProfile()
+  const displayName = name || 'Narwal'
   const [attempt, setAttempt] = useState(0)
   const [error, setError] = useState('')
   useEffect(() => {
@@ -59,7 +61,7 @@ function OpenConversation({ open }) {
   }, [open, attempt])
   return <div className="maid-native-opening">
     {error ? <><p role="alert">{error}</p><Button onClick={() => setAttempt(value => value + 1)}>重试</Button></>
-      : (TextShimmer ? <TextShimmer active>正在打开 Narwal…</TextShimmer> : <span>正在打开 Narwal…</span>)}
+      : (TextShimmer ? <TextShimmer active>{`正在打开 ${displayName}…`}</TextShimmer> : <span>{`正在打开 ${displayName}…`}</span>)}
   </div>
 }
 
@@ -82,7 +84,7 @@ export function apply(ctx) {
       await ctx.sessions.refresh()
     }
     signal.throwIfAborted()
-    if (!isKnown()) throw new Error('DSH 尚未载入 Narwal 会话，请重试。')
+    if (!isKnown()) throw new Error(`DSH 尚未载入 ${profile.getSnapshot().name || 'Narwal'} 会话，请重试。`)
     const workspaceState = ctx.workspaces.list.getSnapshot()
     // The Host can finish restoring Maid before the archive update reaches this window.
     if (workspaceState.phase !== 'ready' || workspaceState.archivedSessionIds.includes(sessionId)) {
@@ -119,14 +121,38 @@ export function apply(ctx) {
     create: () => ({ empty: true, replace: () => true, apply: () => true }),
     isActive: ready => ready === true,
   }), 'maid: conversation activity')
-  register('main', { key: 'maid' }, () => <OpenConversation open={open} />)
-  register('sidebar.panellist', { id: 'maid', order: -10, label: () => 'Narwal' }, () => {
-    const { count } = useAttention()
-    return <span className="maid-native-entry">
-      <IconNewChatOutlineRegular size={18} />
-      {count > 0 && <Tag tone="warning" className="maid-native-count"><span aria-label={count + ' 件事待你处理'}>{count > 9 ? '9+' : count}</span></Tag>}
-    </span>
-  })
+  register('main', { key: 'maid' }, () => <OpenConversation open={open} useProfile={profile.useProfile} />)
+  ctx.effect(() => {
+    let currentName = profile.getSnapshot().name || 'Narwal'
+    let disposeSlot
+    const mountEntry = () => {
+      disposeSlot?.()
+      disposeSlot = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: 'maid',
+        order: -10,
+        label: () => currentName,
+      }, () => {
+        const { count } = useAttention()
+        const { name, version } = profile.useProfile()
+        return <span className="maid-native-entry">
+          <MaidAvatar name={name || 'Narwal'} version={version} size={18} />
+          {count > 0 && <Tag tone="warning" className="maid-native-count"><span aria-label={count + ' 件事待你处理'}>{count > 9 ? '9+' : count}</span></Tag>}
+        </span>
+      }))
+    }
+    mountEntry()
+    const unsubscribe = profile.subscribe(() => {
+      const nextName = profile.getSnapshot().name || 'Narwal'
+      if (nextName === currentName) return
+      currentName = nextName
+      mountEntry()
+    })
+    return () => {
+      unsubscribe()
+      disposeSlot?.()
+    }
+  }, 'maid: sidebar.panellist')
   register('conversation.input.right', { id: 'maid-notebook', order: 5 }, ({ sessionId }) => {
     const attention = useAttention()
     if (sessionId !== attention.sessionId) return null

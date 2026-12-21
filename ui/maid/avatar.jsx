@@ -46,6 +46,8 @@ export function observeMaidProfile(ctx) {
   }
 
   return {
+    subscribe,
+    getSnapshot: () => current,
     useProfile: () => useSyncExternalStore(subscribe, () => current),
     async updateName(name) {
       const { name: saved } = await api('profile', { body: { name } })

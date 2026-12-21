@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { bridgeHost } from './bridge.js'
 import { border, sub, title, btn, btnDanger, card } from './styles.js'
+import { DaemonSection } from './daemon.js'
 import { UpdateSection } from './update.js'
 
 function formatPinDigits(pin) {
@@ -494,6 +495,5 @@ export function NarwalPairings({ t, port }) {
 							onRename: (id, label) => { void rename(id, label) },
 						})))),
 		failed && !(full && failed === 'pairingLimit') ? React.createElement('div', { style: { ...sub, color: '#e5484d', marginTop: 10 } }, t(failed)) : null,
-		React.createElement(UpdateSection, { port, t })
-	)
+		React.createElement(DaemonSection, { port, t }), React.createElement(UpdateSection, { port, t }))
 }

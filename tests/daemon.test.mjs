@@ -1607,3 +1607,93 @@ test('windows child processes always pass windowsHide:true to prevent terminal f
 		assert.equal(call.windowsHide, true, `${call.cmd} must set windowsHide:true`)
 	}
 })
+
+test('bridge-panel /daemon enforces localWebPanel, supports GET/start/stop, and returns 400/503 cleanly', async () => {
+	const { handlePanelRequest } = await import('../bridge-panel.js')
+	const { Readable } = await import('node:stream')
+	let running = false
+	let failStart = false
+	const calls = []
+	const bridge = {
+		stopping: false,
+		config: { port: 48317 },
+		log: { warn() {} },
+		daemonControl: {
+			getStatus: async () => { calls.push('status'); return running ? { ok: true, running: true, pid: 12345 } : { ok: true, running: false } },
+			start: async () => {
+				calls.push('start')
+				if (failStart) return { ok: false, error: 'daemon-start-failed', running: false }
+				running = true
+				return { ok: true, running: true, pid: 12345, started: true }
+			},
+			stop: async () => {
+				calls.push('stop')
+				running = false
+				return { ok: true, running: false, stopped: true }
+			},
+		},
+	}
+
+	const invoke = ({ method = 'GET', body, origin = 'dsh-app://app', host = '127.0.0.1:48317', remoteAddress = '127.0.0.1' } = {}) => {
+		const raw = body === undefined ? '' : JSON.stringify(body)
+		const req = Readable.from(raw ? [Buffer.from(raw)] : [])
+		req.method = method
+		req.url = '/daemon'
+		req.socket = { remoteAddress }
+		req.headers = { host, origin, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }
+		let statusCode = 0
+		const headers = {}
+		const chunks = []
+		let resolveDone
+		const done = new Promise(resolve => { resolveDone = resolve })
+		const res = {
+			headersSent: false,
+			destroyed: false,
+			writableEnded: false,
+			writeHead(code, h = {}) { statusCode = code; Object.assign(headers, h); this.headersSent = true; return this },
+			end(chunk) {
+				if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+				this.writableEnded = true
+				const text = Buffer.concat(chunks).toString('utf8')
+				resolveDone({ statusCode, headers, json: text ? JSON.parse(text) : null })
+			},
+		}
+		void handlePanelRequest(bridge, req, res)
+		return done
+	}
+
+	// Untrusted origin rejected on both GET and POST
+	assert.equal((await invoke({ method: 'GET', origin: 'https://evil.example' })).statusCode, 403)
+	assert.equal((await invoke({ method: 'POST', body: { action: 'start' }, origin: 'https://evil.example' })).statusCode, 403)
+
+	// GET stopped -> POST start -> GET running -> POST stop
+	const g0 = await invoke()
+	assert.equal(g0.statusCode, 200)
+	assert.deepEqual(g0.json, { ok: true, running: false })
+
+	const bad = await invoke({ method: 'POST', body: { action: 'explode' } })
+	assert.equal(bad.statusCode, 400)
+	assert.equal(bad.json.error, 'invalid-action')
+
+	const s1 = await invoke({ method: 'POST', body: { action: 'start' } })
+	assert.equal(s1.statusCode, 200)
+	assert.equal(s1.json.running, true)
+	assert.equal(s1.json.pid, 12345)
+
+	const g1 = await invoke()
+	assert.equal(g1.statusCode, 200)
+	assert.equal(g1.json.running, true)
+
+	const s2 = await invoke({ method: 'POST', body: { action: 'stop' } })
+	assert.equal(s2.statusCode, 200)
+	assert.equal(s2.json.running, false)
+	assert.equal(s2.json.stopped, true)
+
+	// Start failure returns 503 with ok:false
+	failStart = true
+	const sFail = await invoke({ method: 'POST', body: { action: 'start' } })
+	assert.equal(sFail.statusCode, 503)
+	assert.equal(sFail.json.ok, false)
+	assert.equal(sFail.json.error, 'daemon-start-failed')
+	assert.deepEqual(calls, ['status', 'start', 'status', 'stop', 'start'])
+})
