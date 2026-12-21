@@ -115,7 +115,7 @@ test('tray-model: supports all 13 Narwal locales with zero DSH controls and exac
 	assert.equal(normalizeTrayLocale('sv-SE'), 'en')
 	assert.equal(normalizeTrayLocale(''), 'en')
 
-	const forbidden = new Set(['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon'])
+	const forbidden = new Set(['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker'])
 	for (const locale of expected) {
 		const model = buildTrayModel({
 			dshRunning: true,
@@ -166,8 +166,8 @@ test('tray-model: supports all 13 Narwal locales with zero DSH controls and exac
 		assert.equal(updateItems.length, 0, `locale ${locale} must hide plugin-update row when idle`)
 
 		const interactive = model.items.filter(i => i.action)
-		assert.equal(interactive.length, 3, `locale ${locale} must have only the 3 switches when no update is available`)
-		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['toggle-autostart', 'toggle-prevent-sleep', 'toggle-wake-reconnect']))
+		assert.equal(interactive.length, 4, `locale ${locale} must have the 3 switches + quit-daemon when no update is available`)
+		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['toggle-autostart', 'toggle-prevent-sleep', 'toggle-wake-reconnect', 'quit-daemon']))
 		for (const item of model.items) {
 			assert.equal(forbidden.has(item.id), false)
 			assert.equal(forbidden.has(item.action), false)

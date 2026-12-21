@@ -623,6 +623,10 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 self.actionInFlight = false
+                if action == "quit-daemon" && actionOK {
+                    NSApp.terminate(nil)
+                    return
+                }
                 self.stateEpoch += 1
                 self.lastAppliedModel = nil
                 self.pollStatus()

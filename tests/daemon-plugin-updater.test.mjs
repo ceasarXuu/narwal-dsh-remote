@@ -540,7 +540,7 @@ test('NarwalDaemon: exposes check-plugin-update and apply-plugin-update over IPC
 /* ---------------- Tray Model: All 13 Locales & All Update States ---------------- */
 
 test('tray-model: hides plugin-update row unless actionable across all 13 locales with zero DSH controls', () => {
-	const forbidden = new Set(['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon'])
+	const forbidden = new Set(['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker'])
 	const stateCases = [
 		{ name: 'idle', pluginUpdate: { state: 'idle', currentVersion: '0.6.11' }, visible: false },
 		{ name: 'up-to-date', pluginUpdate: { state: 'up-to-date', currentVersion: '0.6.11' }, visible: false },

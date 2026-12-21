@@ -21,6 +21,7 @@ const COPY = {
 		updateFailedRetry: '更新失败（点击重试）',
 		checkFailedRetry: '检查失败（点击重试）',
 		summary: (total, online) => total > 0 ? `已配对 ${total} 台 · ${online} 台在线` : '暂无已配对设备',
+		quit: '退出',
 	},
 	'zh-Hant': {
 		appTitle: 'Narwal',
@@ -42,6 +43,7 @@ const COPY = {
 		updateFailedRetry: '更新失敗（點擊重試）',
 		checkFailedRetry: '檢查失敗（點擊重試）',
 		summary: (total, online) => total > 0 ? `已配對 ${total} 台 · ${online} 台在線` : '尚無已配對裝置',
+		quit: '結束',
 	},
 	en: {
 		appTitle: 'Narwal',
@@ -63,6 +65,7 @@ const COPY = {
 		updateFailedRetry: 'Update Failed (Retry)',
 		checkFailedRetry: 'Check Failed (Retry)',
 		summary: (total, online) => total > 0 ? `${total} paired · ${online} online` : 'No paired devices',
+		quit: 'Quit',
 	},
 	ja: {
 		appTitle: 'Narwal',
@@ -84,6 +87,7 @@ const COPY = {
 		updateFailedRetry: '更新失敗（再試行）',
 		checkFailedRetry: '確認失敗（再試行）',
 		summary: (total, online) => total > 0 ? `${total} 台ペアリング済み · ${online} 台オンライン` : 'ペアリング済みデバイスなし',
+		quit: '終了',
 	},
 	ko: {
 		appTitle: 'Narwal',
@@ -105,6 +109,7 @@ const COPY = {
 		updateFailedRetry: '업데이트 실패 (다시 시도)',
 		checkFailedRetry: '확인 실패 (다시 시도)',
 		summary: (total, online) => total > 0 ? `페어링됨 ${total}대 · 온라인 ${online}대` : '페어링된 기기 없음',
+		quit: '종료',
 	},
 	de: {
 		appTitle: 'Narwal',
@@ -126,6 +131,7 @@ const COPY = {
 		updateFailedRetry: 'Update fehlgeschlagen (Erneut versuchen)',
 		checkFailedRetry: 'Prüfung fehlgeschlagen (Erneut versuchen)',
 		summary: (total, online) => total > 0 ? `${total} gekoppelt · ${online} online` : 'Keine gekoppelten Geräte',
+		quit: 'Beenden',
 	},
 	es: {
 		appTitle: 'Narwal',
@@ -147,6 +153,7 @@ const COPY = {
 		updateFailedRetry: 'Error al actualizar (Reintentar)',
 		checkFailedRetry: 'Error al comprobar (Reintentar)',
 		summary: (total, online) => total > 0 ? `${total} vinculados · ${online} en línea` : 'Sin dispositivos vinculados',
+		quit: 'Salir',
 	},
 	fr: {
 		appTitle: 'Narwal',
@@ -168,6 +175,7 @@ const COPY = {
 		updateFailedRetry: 'Échec de la mise à jour (Réessayer)',
 		checkFailedRetry: 'Échec de la vérification (Réessayer)',
 		summary: (total, online) => total > 0 ? `${total} jumelés · ${online} en ligne` : 'Aucun appareil jumelé',
+		quit: 'Quitter',
 	},
 	pt: {
 		appTitle: 'Narwal',
@@ -189,6 +197,7 @@ const COPY = {
 		updateFailedRetry: 'Falha ao atualizar (Tentar novamente)',
 		checkFailedRetry: 'Falha ao verificar (Tentar novamente)',
 		summary: (total, online) => total > 0 ? `${total} emparelhados · ${online} online` : 'Nenhum dispositivo emparelhado',
+		quit: 'Sair',
 	},
 	ru: {
 		appTitle: 'Narwal',
@@ -210,6 +219,7 @@ const COPY = {
 		updateFailedRetry: 'Ошибка обновления (Повторить)',
 		checkFailedRetry: 'Ошибка проверки (Повторить)',
 		summary: (total, online) => total > 0 ? `Сопряжено: ${total} · в сети: ${online}` : 'Нет сопряжённых устройств',
+		quit: 'Выйти',
 	},
 	it: {
 		appTitle: 'Narwal',
@@ -231,6 +241,7 @@ const COPY = {
 		updateFailedRetry: 'Aggiornamento non riuscito (Riprova)',
 		checkFailedRetry: 'Controllo non riuscito (Riprova)',
 		summary: (total, online) => total > 0 ? `${total} associati · ${online} online` : 'Nessun dispositivo associato',
+		quit: 'Esci',
 	},
 	nl: {
 		appTitle: 'Narwal',
@@ -252,6 +263,7 @@ const COPY = {
 		updateFailedRetry: 'Update mislukt (Opnieuw proberen)',
 		checkFailedRetry: 'Controle mislukt (Opnieuw proberen)',
 		summary: (total, online) => total > 0 ? `${total} gekoppeld · ${online} online` : 'Geen gekoppelde apparaten',
+		quit: 'Stoppen',
 	},
 	ar: {
 		appTitle: 'Narwal',
@@ -273,6 +285,7 @@ const COPY = {
 		updateFailedRetry: 'فشل التحديث (إعادة المحاولة)',
 		checkFailedRetry: 'فشل التحقق (إعادة المحاولة)',
 		summary: (total, online) => total > 0 ? `${total} مقترن · ${online} متصل` : 'لا توجد أجهزة مقترنة',
+		quit: 'إنهاء',
 	},
 }
 
@@ -411,6 +424,14 @@ export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 		label: t.wakeFromSleep,
 		action: 'toggle-wake-reconnect',
 		checked: snapshot.wakeReconnectEnabled !== false,
+		enabled: state !== DAEMON_STATES.STOPPING,
+	})
+	items.push({ id: 'sep-quit', separator: true })
+	items.push({
+		id: 'quit-daemon',
+		kind: 'action',
+		label: t.quit,
+		action: 'quit-daemon',
 		enabled: state !== DAEMON_STATES.STOPPING,
 	})
 

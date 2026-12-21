@@ -805,9 +805,15 @@ test('tray-model and bundled icon assets match contract', () => {
 	assert.equal(running.items.find(i => i.id === 'device-p1').connectionMode, 'lan')
 	assert.equal(running.items.find(i => i.id === 'device-p2').connectionMode, 'relay')
 	assert.equal(running.items.find(i => i.id === 'device-p3').connectionMode, 'offline')
-	for (const removed of ['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon']) {
+	for (const removed of ['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker']) {
 		assert.equal(running.items.find(i => i.id === removed), undefined, `${removed} must not appear in tray menu`)
 	}
+	const quitZh = running.items.find(i => i.id === 'quit-daemon')
+	assert.ok(quitZh)
+	assert.equal(quitZh.kind, 'action')
+	assert.equal(quitZh.action, 'quit-daemon')
+	assert.equal(quitZh.label, '退出')
+	assert.equal(quitZh.enabled, true)
 	assert.equal(running.items.filter(i => i.kind === 'switch').length, 3)
 	const toggleZhOff = running.items.find(i => i.id === 'toggle-autostart')
 	assert.ok(toggleZhOff)
