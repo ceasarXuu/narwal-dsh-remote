@@ -1,4 +1,4 @@
-# Windows 11 native Fluent rounded-corner WPF tray flyout helper for Narwal Daemon.
+﻿# Windows 11 native Fluent rounded-corner WPF tray flyout helper for Narwal Daemon.
 # Communicates strictly over authenticated loopback HTTP IPC (127.0.0.1).
 # Zero native Node addons or external packages required.
 
@@ -41,23 +41,9 @@ if ($null -eq $wpfApp) {
 }
 $wpfApp.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
 
-# Optional DWM rounded corners hint on Windows 11 (best effort).
-$dwmAvailable = $false
-try {
-    if (-not ('NarwalDwmHelper' -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class NarwalDwmHelper {
-    [DllImport("dwmapi.dll", PreserveSig = true)]
-    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-}
-"@ -ErrorAction Stop
-    }
-    $dwmAvailable = $true
-} catch {
-    $dwmAvailable = $false
-}
+# Transparent layered WPF window handles its own rounded border and soft shadow.
+# Do NOT call DwmSetWindowAttribute(DWMWCP_ROUND) here — on Windows 11 it draws
+# a second outer rounded frame around the transparent shadow margin.
 
 function Get-Brush {
     param([string]$Hex)
@@ -114,7 +100,7 @@ function Get-Palette {
         DotOffline = '#8E8E93'
         QuitHover = '#422B2B'
         QuitText = '#FF7B72'
-        ShadowOpacity = 0.42
+        ShadowOpacity = 0.35
     }
 }
 
@@ -210,14 +196,20 @@ function Load-HeaderIconSource {
         return $null
     }
     try {
-        $uri = New-Object System.Uri($iconPath, [System.UriKind]::Absolute)
+        $ico = New-Object System.Drawing.Icon($iconPath, 32, 32)
+        $bmpGdi = $ico.ToBitmap()
+        $ms = New-Object System.IO.MemoryStream
+        $bmpGdi.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        $ms.Position = 0
         $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
         $bmp.BeginInit()
-        $bmp.UriSource = $uri
-        $bmp.DecodePixelWidth = 36
+        $bmp.StreamSource = $ms
         $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
         $bmp.EndInit()
         $bmp.Freeze()
+        $ms.Dispose()
+        $bmpGdi.Dispose()
+        $ico.Dispose()
         return $bmp
     } catch {
         return $null
@@ -260,7 +252,7 @@ $cardHost.CornerRadius = New-Object System.Windows.CornerRadius(12)
 $cardHost.BorderThickness = New-Object System.Windows.Thickness(1)
 $cardHost.Padding = New-Object System.Windows.Thickness(8, 10, 8, 8)
 $shadow = New-Object System.Windows.Media.Effects.DropShadowEffect
-$shadow.BlurRadius = 18
+$shadow.BlurRadius = 20
 $shadow.ShadowDepth = 4
 $shadow.Direction = 270
 $shadow.Color = [System.Windows.Media.Colors]::Black
@@ -358,14 +350,18 @@ function Render-NarwalFlyout {
     [void]$headerGrid.ColumnDefinitions.Add($colText)
 
     if ($null -ne $script:headerIconSource) {
-        $img = New-Object System.Windows.Controls.Image
-        $img.Source = $script:headerIconSource
-        $img.Width = 24
-        $img.Height = 24
-        $img.Margin = New-Object System.Windows.Thickness(0, 0, 9, 0)
-        $img.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
-        [System.Windows.Controls.Grid]::SetColumn($img, 0)
-        [void]$headerGrid.Children.Add($img)
+        $iconBorder = New-Object System.Windows.Controls.Border
+        $iconBorder.Width = 24
+        $iconBorder.Height = 24
+        $iconBorder.CornerRadius = New-Object System.Windows.CornerRadius(5)
+        $iconBorder.Margin = New-Object System.Windows.Thickness(0, 0, 9, 0)
+        $iconBorder.VerticalAlignment = [System.Windows.VerticalAlignment]::Center
+        $iconBorder.ClipToBounds = $true
+        $imgBrush = New-Object System.Windows.Media.ImageBrush($script:headerIconSource)
+        $imgBrush.Stretch = [System.Windows.Media.Stretch]::UniformToFill
+        $iconBorder.Background = $imgBrush
+        [System.Windows.Controls.Grid]::SetColumn($iconBorder, 0)
+        [void]$headerGrid.Children.Add($iconBorder)
     }
 
     $titleStack = New-Object System.Windows.Controls.StackPanel
@@ -606,6 +602,33 @@ function Get-DpiScale {
     }
 }
 
+function Position-NarwalFlyout {
+    $dpi = Get-DpiScale
+    $cursor = [System.Windows.Forms.Cursor]::Position
+    $cursorX = [double]$cursor.X * $dpi.X
+    $work = [System.Windows.SystemParameters]::WorkArea
+
+    $flyout.UpdateLayout()
+    $h = $flyout.ActualHeight
+    if ($h -le 40) {
+        $cardHost.Measure((New-Object System.Windows.Size($flyout.Width, [double]::PositiveInfinity)))
+        $h = $cardHost.DesiredSize.Height + 24
+    }
+
+    $left = $cursorX - ($flyout.Width / 2.0)
+    $minLeft = $work.Left + 4
+    $maxLeft = $work.Right - $flyout.Width + 4
+    if ($left -lt $minLeft) { $left = $minLeft }
+    if ($left -gt $maxLeft) { $left = $maxLeft }
+
+    # Align bottom of the visible card (~12px inside the transparent margin) cleanly above the taskbar.
+    $top = $work.Bottom - $h + 4
+    if ($top -lt $work.Top) { $top = $work.Top }
+
+    $flyout.Left = $left
+    $flyout.Top = $top
+}
+
 function Show-NarwalFlyout {
     if ($flyout.IsVisible) {
         Hide-NarwalFlyout
@@ -618,41 +641,13 @@ function Show-NarwalFlyout {
     if ($null -ne $script:lastTray) {
         Render-NarwalFlyout -Tray $script:lastTray
     }
-    $flyout.UpdateLayout()
-    $dpi = Get-DpiScale
-    $cursor = [System.Windows.Forms.Cursor]::Position
-    $cursorX = [double]$cursor.X * $dpi.X
-    $work = [System.Windows.SystemParameters]::WorkArea
-
-    # Measure height cleanly before final positioning.
-    $measureSize = New-Object System.Windows.Size($flyout.Width, [double]::PositiveInfinity)
-    $flyout.Measure($measureSize)
-    $h = if ($flyout.ActualHeight -gt 40) { $flyout.ActualHeight } else { $flyout.DesiredSize.Height }
-    if ($h -le 0) { $h = 300 }
-
-    $left = $cursorX - ($flyout.Width / 2.0)
-    $minLeft = $work.Left + 4
-    $maxLeft = $work.Right - $flyout.Width + 4
-    if ($left -lt $minLeft) { $left = $minLeft }
-    if ($left -gt $maxLeft) { $left = $maxLeft }
-
-    $top = $work.Bottom - $h + 6
-    if ($top -lt $work.Top) { $top = $work.Top }
-
-    $flyout.Left = $left
-    $flyout.Top = $top
+    $flyout.Opacity = 0
+    $flyout.Left = -10000
+    $flyout.Top = -10000
     $flyout.Show()
+    Position-NarwalFlyout
+    $flyout.Opacity = 1
     $flyout.Activate() | Out-Null
-
-    if ($dwmAvailable) {
-        try {
-            $hwnd = (New-Object System.Windows.Interop.WindowInteropHelper($flyout)).Handle
-            if ($hwnd -ne [IntPtr]::Zero) {
-                $corner = 2 # DWMWCP_ROUND
-                [void][NarwalDwmHelper]::DwmSetWindowAttribute($hwnd, 33, [ref]$corner, 4)
-            }
-        } catch {}
-    }
 }
 
 $notifyIcon.Add_MouseUp({
