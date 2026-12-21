@@ -46,6 +46,18 @@ $contextMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $script:lastTrayJson = ''
 $contextMenu.add_Opening({ Update-NarwalMenu })
 $notifyIcon.ContextMenuStrip = $contextMenu
+$notifyIcon.Add_MouseUp({
+    param($sender, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        try {
+            $mi = [System.Windows.Forms.NotifyIcon].GetMethod(
+                'ShowContextMenu',
+                [System.Reflection.BindingFlags]'Instance,NonPublic'
+            )
+            if ($mi) { $mi.Invoke($notifyIcon, $null) }
+        } catch {}
+    }
+})
 
 function Invoke-NarwalAction {
     param(

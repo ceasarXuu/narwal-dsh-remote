@@ -25,11 +25,30 @@ export function defaultIsPidAlive(pid) {
 	}
 }
 
+export function resolveDshPathFromExecPath(execPath, platform = process.platform) {
+	const raw = String(execPath ?? '').trim()
+	if (!raw) return null
+	if (platform === 'win32') {
+		return /deepseek\s*harness\.exe$/i.test(raw) ? raw : null
+	}
+	if (platform === 'darwin') {
+		const idx = raw.indexOf('.app/Contents/')
+		if (idx > 0) {
+			const bundle = raw.slice(0, idx + 4)
+			return /deepseek\s*harness\.app$/i.test(bundle) ? bundle : null
+		}
+		return null
+	}
+	return null
+}
+
 export function detectDshInstallation({
 	platform = process.platform,
 	env = process.env,
 	home = homedir(),
 	exists = existsSync,
+	statusFile = null,
+	persistedAppPath = null,
 } = {}) {
 	const override = String(env.DSH_APP_PATH ?? '').trim()
 	if (override) {
@@ -39,6 +58,31 @@ export function detectDshInstallation({
 			appPath: override,
 			bundleId: platform === 'darwin' ? MAC_DSH_BUNDLE_ID : null,
 			source: 'env:DSH_APP_PATH',
+		}
+	}
+
+	const saved = String(persistedAppPath ?? '').trim()
+	if (saved && exists(saved)) {
+		return {
+			platform,
+			found: true,
+			appPath: saved,
+			bundleId: platform === 'darwin' ? MAC_DSH_BUNDLE_ID : null,
+			source: 'persisted',
+		}
+	}
+
+	if (statusFile) {
+		const status = readJsonSafe(statusFile)
+		const fromStatus = resolveDshPathFromExecPath(status?.execPath, platform)
+		if (fromStatus && exists(fromStatus)) {
+			return {
+				platform,
+				found: true,
+				appPath: fromStatus,
+				bundleId: platform === 'darwin' ? MAC_DSH_BUNDLE_ID : null,
+				source: 'status-file',
+			}
 		}
 	}
 
@@ -390,10 +434,12 @@ export async function launchDsh({
 	env = process.env,
 	spawnImpl = spawn,
 	exists = existsSync,
+	statusFile = null,
+	persistedAppPath = null,
 	onError = null,
 	spawnTimeoutMs = 5_000,
 } = {}) {
-	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, exists })
+	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, exists, statusFile, persistedAppPath })
 	const { command, args } = buildLaunchCommand({
 		platform,
 		appPath: install.appPath,

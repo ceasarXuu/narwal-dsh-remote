@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { NarwalDaemon } from '../daemon/daemon.js'
+import { detectDshInstallation, resolveDshPathFromExecPath } from '../daemon/dsh-launcher.js'
 import { createIpcClient } from '../daemon/ipc.js'
 import { resolveDaemonPaths } from '../daemon/paths.js'
 import { createRelayStandby } from '../daemon/relay-standby.js'
@@ -296,4 +297,41 @@ test('NarwalDaemon: persists toggle-prevent-sleep, exposes 13-locale tray switch
 		assert.equal(wakeSw.checked, false)
 		assert.equal(wakeSw.action, 'toggle-wake-reconnect')
 	}
+})
+
+test('dsh-launcher: discovers custom Windows DSH executable from persisted path and status.json while ignoring node.exe', t => {
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-dsh-detect-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	const customWinExe = 'D:\\DeepSeekHarness\\DeepSeek Harness.exe'
+	const statusFile = join(dir, 'status.json')
+
+	assert.equal(resolveDshPathFromExecPath('C:\\Program Files\\nodejs\\node.exe', 'win32'), null)
+	assert.equal(resolveDshPathFromExecPath(customWinExe, 'win32'), customWinExe)
+	assert.equal(
+		resolveDshPathFromExecPath('/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness', 'darwin'),
+		'/Applications/DeepSeek Harness.app',
+	)
+
+	writeFileSync(statusFile, JSON.stringify({ execPath: customWinExe }), 'utf8')
+	const fromStatus = detectDshInstallation({
+		platform: 'win32',
+		env: {},
+		statusFile,
+		exists: p => p === customWinExe,
+	})
+	assert.equal(fromStatus.found, true)
+	assert.equal(fromStatus.appPath, customWinExe)
+	assert.equal(fromStatus.source, 'status-file')
+
+	writeFileSync(statusFile, JSON.stringify({ execPath: 'C:\\Program Files\\nodejs\\node.exe' }), 'utf8')
+	const fromPersisted = detectDshInstallation({
+		platform: 'win32',
+		env: {},
+		statusFile,
+		persistedAppPath: customWinExe,
+		exists: p => p === customWinExe,
+	})
+	assert.equal(fromPersisted.found, true)
+	assert.equal(fromPersisted.appPath, customWinExe)
+	assert.equal(fromPersisted.source, 'persisted')
 })

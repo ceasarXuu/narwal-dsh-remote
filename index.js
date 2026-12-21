@@ -70,7 +70,7 @@ export const Config = z.object({
 function writeStatus(status) {
 	try {
 		mkdirSync(STATUS_DIR, { recursive: true, mode: 0o700 })
-		writeFileSync(join(STATUS_DIR, 'status.json'), JSON.stringify({ ...status, pid: process.pid, at: new Date().toISOString() }, null, 2))
+		writeFileSync(join(STATUS_DIR, 'status.json'), JSON.stringify({ ...status, pid: process.pid, execPath: process.execPath, at: new Date().toISOString() }, null, 2))
 	} catch { /* diagnostics must not stop the bridge */ }
 }
 

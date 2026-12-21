@@ -14,6 +14,7 @@ import {
 	probeDshProcess,
 	probePluginHealth,
 	readPersistedPairedDevices,
+	resolveDshPathFromExecPath,
 	stopDsh,
 } from './dsh-launcher.js'
 import { createIpcServer } from './ipc.js'
@@ -43,7 +44,7 @@ import { createStandbyServer } from './standby-server.js'
 import { buildTrayModel } from './tray-model.js'
 import { detectDefaultLocale, startTrayAdapter } from './tray.js'
 
-export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT, platform = process.platform } = {}) {
+export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT, platform = process.platform, getPersistedAppPath = null } = {}) {
 	return {
 		probeProcess: ({ expectedPid } = {}) => probeDshProcess({
 			platform,
@@ -54,8 +55,18 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 			port: bridgePort,
 			statusFile: paths.pluginStatusFile,
 		}),
-		launchDsh: ({ background = false, onError = null } = {}) => launchDsh({ platform, background, onError }),
-		openDsh: () => openDsh({ platform }),
+		launchDsh: ({ background = false, onError = null } = {}) => launchDsh({
+			platform,
+			background,
+			statusFile: paths.pluginStatusFile,
+			persistedAppPath: typeof getPersistedAppPath === 'function' ? getPersistedAppPath() : null,
+			onError,
+		}),
+		openDsh: () => openDsh({
+			platform,
+			statusFile: paths.pluginStatusFile,
+			persistedAppPath: typeof getPersistedAppPath === 'function' ? getPersistedAppPath() : null,
+		}),
 		stopDsh: ({ pid, reason = 'dsh-quit' } = {}) => stopDsh({
 			platform,
 			pid,
@@ -113,6 +124,9 @@ export class NarwalDaemon {
 		this.standbyFactory = options.standbyFactory ?? createStandbyServer
 		this.relayStandbyFactory = options.relayStandbyFactory ?? createRelayStandby
 		const persistedConfig = readJsonSafe(this.paths.configFile)
+		this.dshAppPath = typeof persistedConfig?.dshAppPath === 'string' && persistedConfig.dshAppPath.trim()
+			? persistedConfig.dshAppPath.trim()
+			: null
 		this.preventSleepOnAc = typeof options.preventSleepOnAc === 'boolean'
 			? options.preventSleepOnAc
 			: (typeof persistedConfig?.preventSleepOnAc === 'boolean'
@@ -138,6 +152,7 @@ export class NarwalDaemon {
 			paths: this.paths,
 			bridgePort: this.bridgePort,
 			platform: this.platform,
+			getPersistedAppPath: () => this.dshAppPath,
 		})
 		this.trayFactory = options.trayFactory ?? startTrayAdapter
 		this.enableAutoUpdateCheck = options.enableAutoUpdateCheck ?? true
@@ -280,8 +295,19 @@ export class NarwalDaemon {
 			...base,
 			preventSleepOnAc: Boolean(this.preventSleepOnAc),
 			wakeReconnectEnabled: Boolean(this.wakeReconnectEnabled),
+			...(this.dshAppPath ? { dshAppPath: this.dshAppPath } : {}),
 			updatedAt: new Date(this.clock()).toISOString(),
 		})
+	}
+
+	syncDiscoveredDshAppPath() {
+		const status = readJsonSafe(this.paths.pluginStatusFile)
+		const discovered = resolveDshPathFromExecPath(status?.execPath, this.platform)
+		if (discovered && discovered !== this.dshAppPath) {
+			this.dshAppPath = discovered
+			this.persistConfig()
+			this.logger.info(`recorded DSH executable path: ${discovered}`)
+		}
 	}
 
 	sleepGuardSnapshot() {
@@ -525,7 +551,10 @@ export class NarwalDaemon {
 				? await this.launcher.probeHealth()
 				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
 			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
-			if (proc.running) this.launchCooldownUntil = 0
+			if (proc.running) {
+				this.launchCooldownUntil = 0
+				this.syncDiscoveredDshAppPath()
+			}
 
 			const cleanMarker = this.readEffectiveCleanMarker(proc.pid)
 			const decision = this.lifecycle.onBoot({
@@ -633,7 +662,10 @@ export class NarwalDaemon {
 				? await this.launcher.probeHealth()
 				: { healthy: false, reachable: false, port: this.bridgePort, deviceCount: 0, devices: [] }
 			this.lastProbe = { dshRunning: proc.running, dshPid: proc.pid, plugin }
-			if (proc.running) this.launchCooldownUntil = 0
+			if (proc.running) {
+				this.launchCooldownUntil = 0
+				this.syncDiscoveredDshAppPath()
+			}
 
 			// Consume any stale plugin-dispose marker while DSH is still running (hot-reload)
 			// so a subsequent real crash within the marker TTL triggers recovery.
