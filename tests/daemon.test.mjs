@@ -1478,3 +1478,53 @@ test('CLI smoke: help, dry-run install, and tray --print work cleanly', t => {
 	}
 	writeFileSync(join(dir, 'ok'), '1') // verify temp dir writable
 })
+
+test('windows child processes always pass windowsHide:true to prevent terminal flashes', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-winhide-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+	const execOpts = []
+	const fakeExec = (cmd, args, opts, cb) => {
+		execOpts.push({ cmd, args, windowsHide: opts?.windowsHide })
+		cb(null, 'OK', '')
+	}
+
+	await installWindowsAutostart({
+		home: dir,
+		env: { APPDATA: dir, USERPROFILE: dir },
+		nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+		cliPath: 'C:\\plugin\\daemon\\cli.js',
+		daemonHome: join(dir, 'daemon'),
+		runExecFile: fakeExec,
+	})
+	await getWindowsAutostartStatus({
+		home: dir,
+		env: { APPDATA: dir, USERPROFILE: dir },
+		runExecFile: fakeExec,
+	})
+	await uninstallWindowsAutostart({
+		home: dir,
+		env: { APPDATA: dir, USERPROFILE: dir },
+		runExecFile: fakeExec,
+	})
+	const schtasksCalls = execOpts.filter(c => /schtasks/i.test(c.cmd))
+	assert.ok(schtasksCalls.length >= 3, 'expected win32 autostart install/status/uninstall to invoke schtasks.exe')
+	for (const call of schtasksCalls) {
+		assert.equal(call.windowsHide, true, `${call.cmd} ${call.args.join(' ')} must set windowsHide:true`)
+	}
+
+	const probeOpts = []
+	await probeDshProcess({
+		platform: 'win32',
+		statusFile: join(dir, 'missing-status.json'),
+		expectedPid: 99999,
+		isPidAlive: () => true,
+		runExecFile: (cmd, args, opts, cb) => {
+			probeOpts.push({ cmd, windowsHide: opts?.windowsHide })
+			cb(null, 'C:\\DeepSeekHarness\\DeepSeek Harness.exe', '')
+		},
+	})
+	assert.ok(probeOpts.length >= 1, 'expected win32 probeDshProcess to call powershell.exe')
+	for (const call of probeOpts) {
+		assert.equal(call.windowsHide, true, `${call.cmd} must set windowsHide:true`)
+	}
+})

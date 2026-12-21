@@ -28,7 +28,7 @@ export function resolveTrayAssets(baseDir = DAEMON_DIR) {
 
 function execFileAsync(runExecFile, cmd, args, timeout = 30_000) {
 	return new Promise((resolve, reject) => {
-		runExecFile(cmd, args, { encoding: 'utf8', timeout }, (error, stdout, stderr) => {
+		runExecFile(cmd, args, { encoding: 'utf8', timeout, windowsHide: true }, (error, stdout, stderr) => {
 			if (error) reject(Object.assign(error, { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
 			else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
 		})

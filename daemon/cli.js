@@ -93,6 +93,7 @@ async function cmdStart(flags, paths) {
 		const child = spawn(process.execPath, childArgs, {
 			detached: true,
 			stdio: 'ignore',
+			windowsHide: true,
 			env: { ...process.env, NARWAL_DAEMON_HOME: paths.daemonHome },
 		})
 		child.unref()

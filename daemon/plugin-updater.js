@@ -145,7 +145,7 @@ export function validateTarEntries(entryPaths) {
 
 function defaultRunExecFile(execFileImpl, cmd, args, options = {}) {
 	return new Promise((resolvePromise, rejectPromise) => {
-		execFileImpl(cmd, args, options, (error, stdout, stderr) => {
+		execFileImpl(cmd, args, { windowsHide: true, ...options }, (error, stdout, stderr) => {
 			if (error) {
 				rejectPromise(Object.assign(error, { stdout, stderr }))
 				return

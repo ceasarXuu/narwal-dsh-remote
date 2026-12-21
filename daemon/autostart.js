@@ -25,7 +25,7 @@ export function escapePowerShellSingleQuoted(value) {
 
 function defaultExecFile(runExecFile, cmd, args) {
 	return new Promise((resolve, reject) => {
-		runExecFile(cmd, args, { encoding: 'utf8', timeout: 8000 }, (error, stdout, stderr) => {
+		runExecFile(cmd, args, { encoding: 'utf8', timeout: 8000, windowsHide: true }, (error, stdout, stderr) => {
 			if (error) reject(Object.assign(error, { stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }))
 			else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
 		})

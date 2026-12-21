@@ -129,7 +129,7 @@ export function detectDshInstallation({
 
 function execFileAsync(runExecFile, cmd, args, options = {}) {
 	return new Promise((resolve, reject) => {
-		runExecFile(cmd, args, { encoding: 'utf8', timeout: 4000, ...options }, (error, stdout, stderr) => {
+		runExecFile(cmd, args, { encoding: 'utf8', timeout: 4000, windowsHide: true, ...options }, (error, stdout, stderr) => {
 			if (error) reject(Object.assign(error, { stdout, stderr }))
 			else resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
 		})
