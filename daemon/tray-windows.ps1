@@ -1,11 +1,13 @@
 ﻿# Windows 11 native Fluent rounded-corner WPF tray flyout helper for Narwal Daemon.
-# Communicates strictly over authenticated loopback HTTP IPC (127.0.0.1).
+# Communicates strictly over authenticated loopback HTTP IPC (127.0.0.1) using
+# non-blocking pooled HttpClient tasks so the UI thread never freezes.
 # Zero native Node addons or external packages required.
 
 $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Net.Http
 Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
@@ -25,14 +27,36 @@ if ([string]::IsNullOrWhiteSpace($locale)) {
     $locale = if ($env:NARWAL_TRAY_LOCALE) { $env:NARWAL_TRAY_LOCALE } else { 'en' }
 }
 $encodedLocale = [System.Uri]::EscapeDataString($locale)
-$headers = @{
-    Authorization = "Bearer $ipcToken"
-    'Accept-Language' = $locale
-}
+
+# Pooled keep-alive loopback HttpClient (UseProxy=$false avoids WPAD stalls).
+$httpHandler = New-Object System.Net.Http.HttpClientHandler
+$httpHandler.UseProxy = $false
+$script:httpClient = New-Object System.Net.Http.HttpClient($httpHandler)
+$script:httpClient.Timeout = [TimeSpan]::FromSeconds(100)
+$script:httpClient.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $ipcToken)
+$script:httpClient.DefaultRequestHeaders.TryAddWithoutValidation('Accept-Language', $locale) | Out-Null
+
 $script:failures = 0
 $script:lastTray = $null
 $script:lastClosedAt = [DateTime]::MinValue
 $script:quitting = $false
+$script:pendingTasks = New-Object System.Collections.ArrayList
+$script:statusPollInFlight = $false
+$script:switchSeq = 0
+$script:inFlightSwitches = @{}
+$script:switchControls = @{}
+$script:headerSubtitleTb = $null
+$script:renderedStructureKey = ''
+$script:rebuildCount = 0
+
+# Resource caches so theme brushes, fonts, and XAML templates are parsed once per theme.
+$script:cachedThemeKey = ''
+$script:cachedPalette = $null
+$script:cachedBrushes = @{}
+$script:cachedToggleStyle = $null
+$script:cachedBtnTemplates = @{}
+$script:cachedFont = New-Object System.Windows.Media.FontFamily('Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI')
+$script:brushConverter = New-Object System.Windows.Media.BrushConverter
 
 # Ensure a single WPF Application context manages the Dispatcher and message loop.
 $wpfApp = [System.Windows.Application]::Current
@@ -47,7 +71,13 @@ $wpfApp.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
 
 function Get-Brush {
     param([string]$Hex)
-    return [System.Windows.Media.BrushConverter]::new().ConvertFromString($Hex)
+    if ($script:cachedBrushes.ContainsKey($Hex)) {
+        return $script:cachedBrushes[$Hex]
+    }
+    $b = $script:brushConverter.ConvertFromString($Hex)
+    if ($b.CanFreeze) { $b.Freeze() }
+    $script:cachedBrushes[$Hex] = $b
+    return $b
 }
 
 function Get-IsLightTheme {
@@ -59,9 +89,16 @@ function Get-IsLightTheme {
     }
 }
 
-function Get-Palette {
-    if (Get-IsLightTheme) {
-        return @{
+function Get-ThemeContext {
+    $isLight = Get-IsLightTheme
+    $themeKey = if ($isLight) { 'light' } else { 'dark' }
+    if ($themeKey -eq $script:cachedThemeKey -and $null -ne $script:cachedPalette) {
+        return @{ Key = $themeKey; Pal = $script:cachedPalette; ToggleStyle = $script:cachedToggleStyle }
+    }
+    $script:cachedThemeKey = $themeKey
+    $script:cachedBtnTemplates = @{}
+    if ($isLight) {
+        $pal = @{
             Bg = '#F9F9F9'
             Border = '#DEDEDE'
             Separator = '#E6E6E6'
@@ -81,32 +118,29 @@ function Get-Palette {
             QuitText = '#C42B1C'
             ShadowOpacity = 0.18
         }
+    } else {
+        $pal = @{
+            Bg = '#2C2C2C'
+            Border = '#444444'
+            Separator = '#3E3E3E'
+            Text = '#FFFFFF'
+            Secondary = '#A8A8A8'
+            Hover = '#383838'
+            Accent = '#60CDFF'
+            AccentText = '#60CDFF'
+            TrackOff = '#3A3A3A'
+            TrackOffBorder = '#8C8C8C'
+            ThumbOff = '#D0D0D0'
+            ThumbOn = '#0D1E2B'
+            DotLan = '#34C759'
+            DotRelay = '#60CDFF'
+            DotOffline = '#8E8E93'
+            QuitHover = '#422B2B'
+            QuitText = '#FF7B72'
+            ShadowOpacity = 0.35
+        }
     }
-    return @{
-        Bg = '#2C2C2C'
-        Border = '#444444'
-        Separator = '#3E3E3E'
-        Text = '#FFFFFF'
-        Secondary = '#A8A8A8'
-        Hover = '#383838'
-        Accent = '#60CDFF'
-        AccentText = '#60CDFF'
-        TrackOff = '#3A3A3A'
-        TrackOffBorder = '#8C8C8C'
-        ThumbOff = '#D0D0D0'
-        ThumbOn = '#0D1E2B'
-        DotLan = '#34C759'
-        DotRelay = '#60CDFF'
-        DotOffline = '#8E8E93'
-        QuitHover = '#422B2B'
-        QuitText = '#FF7B72'
-        ShadowOpacity = 0.35
-    }
-}
-
-function New-ToggleStyle {
-    param($Pal)
-    $xaml = @"
+    $toggleXaml = @"
 <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
        TargetType="CheckBox">
@@ -116,15 +150,15 @@ function New-ToggleStyle {
     <Setter.Value>
       <ControlTemplate TargetType="CheckBox">
         <Border x:Name="Track" Width="36" Height="18" CornerRadius="9"
-                Background="$($Pal.TrackOff)" BorderBrush="$($Pal.TrackOffBorder)" BorderThickness="1">
-          <Ellipse x:Name="Thumb" Width="12" Height="12" Fill="$($Pal.ThumbOff)"
+                Background="$($pal.TrackOff)" BorderBrush="$($pal.TrackOffBorder)" BorderThickness="1">
+          <Ellipse x:Name="Thumb" Width="12" Height="12" Fill="$($pal.ThumbOff)"
                    HorizontalAlignment="Left" Margin="2,0,0,0" VerticalAlignment="Center"/>
         </Border>
         <ControlTemplate.Triggers>
           <Trigger Property="IsChecked" Value="True">
-            <Setter TargetName="Track" Property="Background" Value="$($Pal.Accent)"/>
-            <Setter TargetName="Track" Property="BorderBrush" Value="$($Pal.Accent)"/>
-            <Setter TargetName="Thumb" Property="Fill" Value="$($Pal.ThumbOn)"/>
+            <Setter TargetName="Track" Property="Background" Value="$($pal.Accent)"/>
+            <Setter TargetName="Track" Property="BorderBrush" Value="$($pal.Accent)"/>
+            <Setter TargetName="Thumb" Property="Fill" Value="$($pal.ThumbOn)"/>
             <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
             <Setter TargetName="Thumb" Property="Margin" Value="0,0,2,0"/>
           </Trigger>
@@ -137,7 +171,36 @@ function New-ToggleStyle {
   </Setter>
 </Style>
 "@
-    return [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:cachedPalette = $pal
+    $script:cachedToggleStyle = [System.Windows.Markup.XamlReader]::Parse($toggleXaml)
+    return @{ Key = $themeKey; Pal = $pal; ToggleStyle = $script:cachedToggleStyle }
+}
+
+function Get-HoverButtonTemplate {
+    param([string]$HoverHex)
+    if ($script:cachedBtnTemplates.ContainsKey($HoverHex)) {
+        return $script:cachedBtnTemplates[$HoverHex]
+    }
+    $xaml = @"
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 TargetType="Button">
+  <Border x:Name="Bg" CornerRadius="6" Background="Transparent" Padding="10,7" Margin="0,1">
+    <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+  </Border>
+  <ControlTemplate.Triggers>
+    <Trigger Property="IsMouseOver" Value="True">
+      <Setter TargetName="Bg" Property="Background" Value="$HoverHex"/>
+    </Trigger>
+    <Trigger Property="IsEnabled" Value="False">
+      <Setter Property="Opacity" Value="0.5"/>
+    </Trigger>
+  </ControlTemplate.Triggers>
+</ControlTemplate>
+"@
+    $tpl = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:cachedBtnTemplates[$HoverHex] = $tpl
+    return $tpl
 }
 
 function New-HoverRowButton {
@@ -156,29 +219,11 @@ function New-HoverRowButton {
     $btn.Background = [System.Windows.Media.Brushes]::Transparent
     $btn.BorderThickness = New-Object System.Windows.Thickness(0)
     $btn.Padding = New-Object System.Windows.Thickness(0)
-
-    $xaml = @"
-<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                 TargetType="Button">
-  <Border x:Name="Bg" CornerRadius="6" Background="Transparent" Padding="10,7" Margin="0,1">
-    <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
-  </Border>
-  <ControlTemplate.Triggers>
-    <Trigger Property="IsMouseOver" Value="True">
-      <Setter TargetName="Bg" Property="Background" Value="$HoverHex"/>
-    </Trigger>
-    <Trigger Property="IsEnabled" Value="False">
-      <Setter Property="Opacity" Value="0.5"/>
-    </Trigger>
-  </ControlTemplate.Triggers>
-</ControlTemplate>
-"@
-    $btn.Template = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $btn.Template = Get-HoverButtonTemplate -HoverHex $HoverHex
 
     $tb = New-Object System.Windows.Controls.TextBlock
     $tb.Text = $Label
-    $tb.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI')
+    $tb.FontFamily = $script:cachedFont
     $tb.FontSize = 12.5
     $tb.FontWeight = [System.Windows.FontWeights]::$FontWeight
     $tb.Foreground = Get-Brush $TextHex
@@ -204,7 +249,7 @@ function Load-HeaderIconSource {
         $bmp = New-Object System.Windows.Media.Imaging.BitmapImage
         $bmp.BeginInit()
         $bmp.StreamSource = $ms
-        $bmp.CacheOption = [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad
+        $bmp.CacheOption = [System.Windows.Media.BitmapCacheOption]::OnLoad
         $bmp.EndInit()
         $bmp.Freeze()
         $ms.Dispose()
@@ -232,9 +277,9 @@ if ($iconPath -and (Test-Path -LiteralPath $iconPath)) {
     $notifyIcon.Icon = [System.Drawing.SystemIcons]::Application
 }
 
-# Build persistent borderless WPF flyout window (268px logical width + shadow pad).
+# Build persistent borderless WPF flyout window (268px logical width + 12px shadow pad each side).
 $flyout = New-Object System.Windows.Window
-$flyout.Width = 292 # 268px card + 12px outer margin on left & right for shadow
+$flyout.Width = 292
 $flyout.SizeToContent = [System.Windows.SizeToContent]::Height
 $flyout.WindowStyle = [System.Windows.WindowStyle]::None
 $flyout.AllowsTransparency = $true
@@ -269,12 +314,60 @@ function Hide-NarwalFlyout {
     }
 }
 
+# Non-blocking async HTTP task pump (runs only while HTTP tasks are in flight; 0% idle CPU).
+$script:asyncTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:asyncTimer.Interval = [TimeSpan]::FromMilliseconds(25)
+$script:asyncTimer.Add_Tick({
+    if ($script:quitting) {
+        $script:asyncTimer.Stop()
+        return
+    }
+    $i = 0
+    while ($i -lt $script:pendingTasks.Count) {
+        $entry = $script:pendingTasks[$i]
+        $task = $entry.Task
+        if (-not $task.IsCompleted) {
+            $i++
+            continue
+        }
+        $script:pendingTasks.RemoveAt($i)
+        try {
+            & $entry.OnDone $entry
+        } catch {
+            [Console]::Error.WriteLine("narwal-tray: async handler failed: $($_.Exception.Message)")
+        } finally {
+            if ($entry.Cts) { try { $entry.Cts.Dispose() } catch {} }
+            if ($entry.Content) { try { $entry.Content.Dispose() } catch {} }
+        }
+    }
+    if ($script:pendingTasks.Count -eq 0) {
+        $script:asyncTimer.Stop()
+    }
+})
+
+function Add-PendingTask {
+    param($Entry)
+    [void]$script:pendingTasks.Add($Entry)
+    if (-not $script:asyncTimer.IsEnabled) {
+        $script:asyncTimer.Start()
+    }
+}
+
 function Exit-NarwalTray {
     if ($script:quitting) { return }
     $script:quitting = $true
     try { $pollTimer.Stop() } catch {}
+    try { $script:asyncTimer.Stop() } catch {}
     try { Hide-NarwalFlyout } catch {}
     try { [Microsoft.Win32.SystemEvents]::remove_PowerModeChanged($powerModeHandler) } catch {}
+    try {
+        foreach ($entry in $script:pendingTasks) {
+            if ($entry.Cts) { try { $entry.Cts.Cancel(); $entry.Cts.Dispose() } catch {} }
+            if ($entry.Content) { try { $entry.Content.Dispose() } catch {} }
+        }
+        $script:pendingTasks.Clear()
+    } catch {}
+    try { if ($script:httpClient) { $script:httpClient.Dispose() } } catch {}
     try {
         $notifyIcon.Visible = $false
         $notifyIcon.Dispose()
@@ -291,28 +384,63 @@ $flyout.Add_PreviewKeyDown({
     }
 })
 
-function Invoke-NarwalAction {
+function Start-AsyncAction {
     param(
         [string]$Action,
-        [Nullable[bool]]$Enabled = $null
+        [Nullable[bool]]$Enabled = $null,
+        [int]$TimeoutSec = 15,
+        $Context = $null,
+        [scriptblock]$OnComplete = $null
     )
-    try {
-        $payload = @{ action = $Action }
-        if ($null -ne $Enabled) {
-            $payload.enabled = [bool]$Enabled
+    $payload = @{ action = $Action }
+    if ($null -ne $Enabled) {
+        $payload.enabled = [bool]$Enabled
+    }
+    $body = ($payload | ConvertTo-Json -Compress)
+    $content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
+    $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($TimeoutSec))
+    $task = $script:httpClient.PostAsync("$ipcUrl/v1/action", $content, $cts.Token)
+    Add-PendingTask @{
+        Task = $task
+        Cts = $cts
+        Content = $content
+        Action = $Action
+        Context = $Context
+        OnComplete = $OnComplete
+        OnDone = {
+            param($e)
+            $ok = $false
+            try {
+                if ($e.Task.IsCanceled) {
+                    [Console]::Error.WriteLine("narwal-tray: action $($e.Action) timed out")
+                } elseif ($e.Task.IsFaulted) {
+                    $msg = if ($e.Task.Exception) { $e.Task.Exception.GetBaseException().Message } else { 'network-error' }
+                    [Console]::Error.WriteLine("narwal-tray: action $($e.Action) failed: $msg")
+                } else {
+                    $respMsg = $e.Task.Result
+                    try {
+                        $txt = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                        if ($respMsg.IsSuccessStatusCode -and $txt) {
+                            $parsed = $txt | ConvertFrom-Json
+                            $ok = [bool]($parsed -and $parsed.ok -eq $true)
+                            if (-not $ok) {
+                                $errText = if ($parsed -and $parsed.error) { [string]$parsed.error } else { 'action-failed' }
+                                [Console]::Error.WriteLine("narwal-tray: action $($e.Action) failed: $errText")
+                            }
+                        } else {
+                            [Console]::Error.WriteLine("narwal-tray: action $($e.Action) http $([int]$respMsg.StatusCode)")
+                        }
+                    } finally {
+                        $respMsg.Dispose()
+                    }
+                }
+            } catch {
+                [Console]::Error.WriteLine("narwal-tray: action $($e.Action) error: $($_.Exception.Message)")
+            }
+            if ($e.OnComplete) {
+                & $e.OnComplete $ok $e.Context
+            }
         }
-        $timeout = if ($Action -eq 'apply-plugin-update') { 90 } else { 15 }
-        $body = ($payload | ConvertTo-Json -Compress)
-        $resp = Invoke-RestMethod -Method Post -Uri "$ipcUrl/v1/action" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec $timeout
-        if (-not $resp -or $resp.ok -ne $true) {
-            $errText = if ($resp -and $resp.error) { [string]$resp.error } else { 'action-failed' }
-            [Console]::Error.WriteLine("narwal-tray: action $Action failed: $errText")
-            return $false
-        }
-        return $true
-    } catch {
-        [Console]::Error.WriteLine("narwal-tray: action $Action failed: $($_.Exception.Message)")
-        return $false
     }
 }
 
@@ -325,13 +453,59 @@ function Add-Separator {
     [void]$contentStack.Children.Add($sep)
 }
 
-function Render-NarwalFlyout {
+function Get-TrayStructureKey {
+    param($Tray, [string]$ThemeKey)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($ThemeKey).Append('|').Append([string]$Tray.title)
+    foreach ($item in $Tray.items) {
+        [void]$sb.Append('|').Append([string]$item.id).Append(':').Append([string]$item.kind)
+        if ($item.kind -eq 'switch') {
+            [void]$sb.Append(':').Append([string]$item.label)
+        } else {
+            [void]$sb.Append(':').Append([string]$item.label).Append(':').Append([string]$item.connectionMode).Append(':').Append([string]$item.statusText).Append(':').Append([string]$item.enabled)
+        }
+    }
+    return $sb.ToString()
+}
+
+function Apply-NarwalTrayModel {
     param($Tray)
     if ($null -eq $Tray) { return }
 
-    $pal = Get-Palette
-    $font = New-Object System.Windows.Media.FontFamily('Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI')
-    $toggleStyle = New-ToggleStyle -Pal $pal
+    $theme = Get-ThemeContext
+    $pal = $theme.Pal
+    $structKey = Get-TrayStructureKey -Tray $Tray -ThemeKey $theme.Key
+
+    # Fast in-place update path: never tear down WPF controls while structure & theme are unchanged.
+    if ($structKey -eq $script:renderedStructureKey -and $contentStack.Children.Count -gt 0) {
+        if ($null -ne $script:headerSubtitleTb) {
+            $script:headerSubtitleTb.Text = if ($Tray.statusText) { [string]$Tray.statusText } else { '' }
+        }
+        foreach ($item in $Tray.items) {
+            if ($item.kind -ne 'switch') { continue }
+            $swId = [string]$item.id
+            if ($script:inFlightSwitches.ContainsKey($swId)) { continue }
+            if ($script:switchControls.ContainsKey($swId)) {
+                $ctrl = $script:switchControls[$swId]
+                $desired = [bool]$item.checked
+                if ([bool]$ctrl.IsChecked -ne $desired) {
+                    $ctrl.IsChecked = $desired
+                }
+                $desiredEnabled = [bool]$item.enabled
+                if ([bool]$ctrl.IsEnabled -ne $desiredEnabled) {
+                    $ctrl.IsEnabled = $desiredEnabled
+                }
+            }
+        }
+        return
+    }
+
+    $script:rebuildCount++
+    $script:renderedStructureKey = $structKey
+    $script:switchControls = @{}
+    $script:headerSubtitleTb = $null
+    $font = $script:cachedFont
+    $toggleStyle = $theme.ToggleStyle
 
     $cardHost.Background = Get-Brush $pal.Bg
     $cardHost.BorderBrush = Get-Brush $pal.Border
@@ -339,7 +513,7 @@ function Render-NarwalFlyout {
 
     $contentStack.Children.Clear()
 
-    # Header: App color icon + Narwal + summary subtitle
+    # Header: Rounded App color icon + Narwal + summary subtitle
     $headerGrid = New-Object System.Windows.Controls.Grid
     $headerGrid.Margin = New-Object System.Windows.Thickness(6, 2, 6, 6)
     $colIcon = New-Object System.Windows.Controls.ColumnDefinition
@@ -374,15 +548,15 @@ function Render-NarwalFlyout {
     $titleTb.Foreground = Get-Brush $pal.Text
     [void]$titleStack.Children.Add($titleTb)
 
-    if ($Tray.statusText) {
-        $subTb = New-Object System.Windows.Controls.TextBlock
-        $subTb.Text = [string]$Tray.statusText
-        $subTb.FontFamily = $font
-        $subTb.FontSize = 11
-        $subTb.Foreground = Get-Brush $pal.Secondary
-        $subTb.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
-        [void]$titleStack.Children.Add($subTb)
-    }
+    $subTb = New-Object System.Windows.Controls.TextBlock
+    $subTb.Text = if ($Tray.statusText) { [string]$Tray.statusText } else { '' }
+    $subTb.FontFamily = $font
+    $subTb.FontSize = 11
+    $subTb.Foreground = Get-Brush $pal.Secondary
+    $subTb.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+    $script:headerSubtitleTb = $subTb
+    [void]$titleStack.Children.Add($subTb)
+
     [System.Windows.Controls.Grid]::SetColumn($titleStack, 1)
     [void]$headerGrid.Children.Add($titleStack)
     [void]$contentStack.Children.Add($headerGrid)
@@ -505,22 +679,52 @@ function Render-NarwalFlyout {
 
             $sw = New-Object System.Windows.Controls.CheckBox
             $sw.Style = $toggleStyle
-            $sw.IsChecked = [bool]$item.checked
+            $swId = [string]$item.id
+            $sw.IsChecked = if ($script:inFlightSwitches.ContainsKey($swId)) { [bool]$script:inFlightSwitches[$swId].Target } else { [bool]$item.checked }
             $sw.IsEnabled = [bool]$item.enabled
-            $actionName = [string]$item.action
-            $sw.Tag = $actionName
+            $sw.Tag = @{ Id = $swId; Action = [string]$item.action }
             $sw.Add_Click({
                 param($sender, $e)
-                $act = [string]$sender.Tag
+                $meta = $sender.Tag
+                $id = [string]$meta.Id
+                $act = [string]$meta.Action
                 $target = [bool]$sender.IsChecked
-                $sender.IsEnabled = $false
-                $ok = Invoke-NarwalAction -Action $act -Enabled $target
-                if (-not $ok) {
-                    $sender.IsChecked = (-not $target)
+                $prev = (-not $target)
+
+                # Instant optimistic update on UI thread — zero synchronous IPC, zero rebuild.
+                $script:switchSeq++
+                $seq = $script:switchSeq
+                $script:inFlightSwitches[$id] = @{ Seq = $seq; Target = $target }
+                if ($null -ne $script:lastTray -and $null -ne $script:lastTray.items) {
+                    foreach ($it in $script:lastTray.items) {
+                        if ([string]$it.id -eq $id) { $it.checked = $target; break }
+                    }
                 }
-                $sender.IsEnabled = $true
-                Update-NarwalStatus | Out-Null
+
+                $ctx = @{ Id = $id; Seq = $seq; Prev = $prev }
+                Start-AsyncAction -Action $act -Enabled $target -TimeoutSec 15 -Context $ctx -OnComplete {
+                    param($ok, $c)
+                    $cid = [string]$c.Id
+                    $cseq = [int]$c.Seq
+                    $cprev = [bool]$c.Prev
+                    if (-not $script:inFlightSwitches.ContainsKey($cid) -or $script:inFlightSwitches[$cid].Seq -ne $cseq) {
+                        return
+                    }
+                    $script:inFlightSwitches.Remove($cid)
+                    if (-not $ok) {
+                        if ($null -ne $script:lastTray -and $null -ne $script:lastTray.items) {
+                            foreach ($it in $script:lastTray.items) {
+                                if ([string]$it.id -eq $cid) { $it.checked = $cprev; break }
+                            }
+                        }
+                        if ($script:switchControls.ContainsKey($cid)) {
+                            $script:switchControls[$cid].IsChecked = $cprev
+                        }
+                    }
+                    Start-AsyncStatusPoll
+                }
             })
+            $script:switchControls[$swId] = $sw
             [System.Windows.Controls.Grid]::SetColumn($sw, 1)
             [void]$row.Children.Add($sw)
             [void]$contentStack.Children.Add($row)
@@ -535,49 +739,87 @@ function Render-NarwalFlyout {
             $hoverHex = if ($isQuit) { $pal.QuitHover } else { $pal.Hover }
             $weight = if ($isQuit) { 'Normal' } else { 'SemiBold' }
 
-            $capturedAction = $actionName
             $btn = New-HoverRowButton -Label ([string]$item.label) -TextHex $textHex -HoverHex $hoverHex -IsEnabled $enabled -FontWeight $weight -OnClick {
                 param($sender, $e)
                 $sender.IsEnabled = $false
                 $act = [string]$sender.Tag
                 if ($act -eq 'quit-daemon') {
                     Hide-NarwalFlyout
-                    [void](Invoke-NarwalAction -Action 'quit-daemon')
-                    Exit-NarwalTray
+                    Start-AsyncAction -Action 'quit-daemon' -TimeoutSec 3 -OnComplete {
+                        param($ok)
+                        Exit-NarwalTray
+                    }
                     return
                 }
-                [void](Invoke-NarwalAction -Action $act)
-                Update-NarwalStatus | Out-Null
-            }.GetNewClosure()
-            $btn.Tag = $capturedAction
+                $timeout = if ($act -eq 'apply-plugin-update') { 90 } else { 15 }
+                Start-AsyncAction -Action $act -TimeoutSec $timeout -OnComplete {
+                    param($ok)
+                    Start-AsyncStatusPoll
+                }
+            }
+            $btn.Tag = $actionName
             [void]$contentStack.Children.Add($btn)
             continue
         }
     }
 }
 
-function Update-NarwalStatus {
-    try {
-        $resp = Invoke-RestMethod -Method Get -Uri "$ipcUrl/v1/status?locale=$encodedLocale" -Headers $headers -TimeoutSec 2
-        if (-not $resp -or -not $resp.ok -or -not $resp.status.tray) {
-            return $false
+function Start-AsyncStatusPoll {
+    if ($script:quitting -or $script:statusPollInFlight) { return }
+    $script:statusPollInFlight = $true
+    $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds(3))
+    $task = $script:httpClient.GetAsync("$ipcUrl/v1/status?locale=$encodedLocale", $cts.Token)
+    Add-PendingTask @{
+        Task = $task
+        Cts = $cts
+        Content = $null
+        Action = 'status-poll'
+        OnComplete = $null
+        OnDone = {
+            param($e)
+            $script:statusPollInFlight = $false
+            try {
+                if ($e.Task.IsCanceled -or $e.Task.IsFaulted) {
+                    $script:failures++
+                    if ($script:failures -ge 5) { Exit-NarwalTray }
+                    return
+                }
+                $respMsg = $e.Task.Result
+                try {
+                    if (-not $respMsg.IsSuccessStatusCode) {
+                        $script:failures++
+                        if ($script:failures -ge 5) { Exit-NarwalTray }
+                        return
+                    }
+                    $txt = $respMsg.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    $resp = $txt | ConvertFrom-Json
+                } finally {
+                    $respMsg.Dispose()
+                }
+                if (-not $resp -or -not $resp.ok -or -not $resp.status.tray) {
+                    return
+                }
+                $script:failures = 0
+                $tray = $resp.status.tray
+                $script:lastTray = $tray
+                $tip = [string]$tray.tooltip
+                if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+                $notifyIcon.Text = $tip
+                if ($flyout.IsVisible) {
+                    $prevH = $flyout.ActualHeight
+                    Apply-NarwalTrayModel -Tray $tray
+                    if ($flyout.ActualHeight -ne $prevH) {
+                        Position-NarwalFlyout
+                    }
+                } elseif ($script:renderedStructureKey -eq '') {
+                    # Pre-warm WPF visual tree once in background so the first tray click opens instantly.
+                    Apply-NarwalTrayModel -Tray $tray
+                }
+            } catch {
+                $script:failures++
+                if ($script:failures -ge 5) { Exit-NarwalTray }
+            }
         }
-        $script:failures = 0
-        $tray = $resp.status.tray
-        $script:lastTray = $tray
-        $tip = [string]$tray.tooltip
-        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
-        $notifyIcon.Text = $tip
-        if ($flyout.IsVisible) {
-            Render-NarwalFlyout -Tray $tray
-        }
-        return $true
-    } catch {
-        $script:failures++
-        if ($script:failures -ge 5) {
-            Exit-NarwalTray
-        }
-        return $false
     }
 }
 
@@ -637,9 +879,8 @@ function Show-NarwalFlyout {
     if (([DateTime]::UtcNow - $script:lastClosedAt).TotalMilliseconds -lt 220) {
         return
     }
-    [void](Update-NarwalStatus)
     if ($null -ne $script:lastTray) {
-        Render-NarwalFlyout -Tray $script:lastTray
+        Apply-NarwalTrayModel -Tray $script:lastTray
     }
     $flyout.Opacity = 0
     $flyout.Left = -10000
@@ -648,6 +889,8 @@ function Show-NarwalFlyout {
     Position-NarwalFlyout
     $flyout.Opacity = 1
     $flyout.Activate() | Out-Null
+    # Refresh live state asynchronously without blocking the flyout open.
+    Start-AsyncStatusPoll
 }
 
 $notifyIcon.Add_MouseUp({
@@ -661,7 +904,9 @@ $powerModeHandler = [Microsoft.Win32.PowerModeChangedEventHandler]{
     param($sender, $e)
     if ($e.Mode -eq [Microsoft.Win32.PowerModes]::Resume) {
         try {
-            [void](Invoke-NarwalAction -Action 'system-wake')
+            $flyout.Dispatcher.BeginInvoke([Action]{
+                Start-AsyncAction -Action 'system-wake' -TimeoutSec 15
+            }) | Out-Null
         } catch {}
     }
 }
@@ -669,10 +914,10 @@ $powerModeHandler = [Microsoft.Win32.PowerModeChangedEventHandler]{
 
 $pollTimer = New-Object System.Windows.Threading.DispatcherTimer
 $pollTimer.Interval = [TimeSpan]::FromSeconds(30)
-$pollTimer.Add_Tick({ [void](Update-NarwalStatus) })
+$pollTimer.Add_Tick({ Start-AsyncStatusPoll })
 $pollTimer.Start()
 
-[void](Update-NarwalStatus)
+Start-AsyncStatusPoll
 try {
     $wpfApp.Run() | Out-Null
 } finally {
