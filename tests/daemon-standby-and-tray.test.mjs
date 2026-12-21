@@ -150,21 +150,24 @@ test('tray-model: supports all 13 Narwal locales with zero DSH controls and exac
 		}
 
 		const switches = model.items.filter(i => i.kind === 'switch')
-		assert.equal(switches.length, 2, `locale ${locale} must have exactly 2 switches`)
-		assert.deepEqual(switches.map(s => s.id), ['toggle-autostart', 'toggle-prevent-sleep'])
-		assert.deepEqual(switches.map(s => s.action), ['toggle-autostart', 'toggle-prevent-sleep'])
+		assert.equal(switches.length, 3, `locale ${locale} must have exactly 3 switches`)
+		assert.deepEqual(switches.map(s => s.id), ['toggle-autostart', 'toggle-prevent-sleep', 'toggle-wake-reconnect'])
+		assert.deepEqual(switches.map(s => s.action), ['toggle-autostart', 'toggle-prevent-sleep', 'toggle-wake-reconnect'])
 		assert.equal(switches[0].checked, true)
 		assert.equal(switches[0].enabled, true)
 		assert.equal(switches[1].checked, true)
 		assert.equal(switches[1].enabled, true)
 		assert.ok(typeof switches[1].label === 'string' && switches[1].label.length > 0)
+		assert.equal(switches[2].checked, true)
+		assert.equal(switches[2].enabled, true)
+		assert.ok(typeof switches[2].label === 'string' && switches[2].label.length > 0)
 
 		const updateItems = model.items.filter(i => i.id === 'plugin-update')
 		assert.equal(updateItems.length, 0, `locale ${locale} must hide plugin-update row when idle`)
 
 		const interactive = model.items.filter(i => i.action)
-		assert.equal(interactive.length, 2, `locale ${locale} must have only the 2 switches when no update is available`)
-		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['toggle-autostart', 'toggle-prevent-sleep']))
+		assert.equal(interactive.length, 3, `locale ${locale} must have only the 3 switches when no update is available`)
+		assert.deepEqual(new Set(interactive.map(i => i.id)), new Set(['toggle-autostart', 'toggle-prevent-sleep', 'toggle-wake-reconnect']))
 		for (const item of model.items) {
 			assert.equal(forbidden.has(item.id), false)
 			assert.equal(forbidden.has(item.action), false)

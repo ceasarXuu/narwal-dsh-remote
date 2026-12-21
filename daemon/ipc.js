@@ -11,6 +11,7 @@ export const ALLOWED_IPC_ACTIONS = new Set([
 	'reset-breaker',
 	'toggle-autostart',
 	'toggle-prevent-sleep',
+	'toggle-wake-reconnect',
 	'system-wake',
 	'check-plugin-update',
 	'apply-plugin-update',

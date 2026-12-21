@@ -808,7 +808,7 @@ test('tray-model and bundled icon assets match contract', () => {
 	for (const removed of ['start-dsh', 'open-dsh', 'restart-dsh', 'stop-dsh', 'reset-breaker', 'quit-daemon']) {
 		assert.equal(running.items.find(i => i.id === removed), undefined, `${removed} must not appear in tray menu`)
 	}
-	assert.equal(running.items.filter(i => i.kind === 'switch').length, 2)
+	assert.equal(running.items.filter(i => i.kind === 'switch').length, 3)
 	const toggleZhOff = running.items.find(i => i.id === 'toggle-autostart')
 	assert.ok(toggleZhOff)
 	assert.equal(toggleZhOff.kind, 'switch')
@@ -823,6 +823,13 @@ test('tray-model and bundled icon assets match contract', () => {
 	assert.equal(sleepZhOn.action, 'toggle-prevent-sleep')
 	assert.equal(sleepZhOn.checked, true)
 	assert.equal(sleepZhOn.enabled, true)
+	const wakeZhOn = running.items.find(i => i.id === 'toggle-wake-reconnect')
+	assert.ok(wakeZhOn)
+	assert.equal(wakeZhOn.kind, 'switch')
+	assert.equal(wakeZhOn.label, '睡眠唤醒')
+	assert.equal(wakeZhOn.action, 'toggle-wake-reconnect')
+	assert.equal(wakeZhOn.checked, true)
+	assert.equal(wakeZhOn.enabled, true)
 	assert.match(renderTrayStatusText(running), /iPhone 16 Pro/)
 
 	const circuit = buildTrayModel({

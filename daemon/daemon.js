@@ -73,6 +73,7 @@ export const AUTOSTART_REFRESH_INTERVAL_MS = 5 * 60_000
 export const POLL_INTERVAL_ACTIVE_MS = 3_000
 export const POLL_INTERVAL_RUNNING_MS = 15_000
 export const POLL_INTERVAL_IDLE_MS = 30_000
+export const DEFAULT_WAKE_RECONNECT_ENABLED = true
 export const WAKE_WATCHDOG_INTERVAL_MS = 5_000
 export const WAKE_CLOCK_JUMP_THRESHOLD_MS = 20_000
 export const WAKE_DEBOUNCE_MS = 3_000
@@ -120,6 +121,11 @@ export class NarwalDaemon {
 		this.enableSleepGuard = options.enableSleepGuard ?? true
 		this.sleepGuardFactory = options.sleepGuardFactory ?? createSleepGuard
 		this.enableWakeWatchdog = options.enableWakeWatchdog ?? true
+		this.wakeReconnectEnabled = typeof options.wakeReconnectEnabled === 'boolean'
+			? options.wakeReconnectEnabled
+			: (typeof persistedConfig?.wakeReconnectEnabled === 'boolean'
+				? persistedConfig.wakeReconnectEnabled
+				: DEFAULT_WAKE_RECONNECT_ENABLED)
 		this.wakeWatchdogIntervalMs = Number(options.wakeWatchdogIntervalMs) || WAKE_WATCHDOG_INTERVAL_MS
 		this.wakeClockJumpThresholdMs = Number(options.wakeClockJumpThresholdMs) || WAKE_CLOCK_JUMP_THRESHOLD_MS
 		this.wakeDebounceMs = Number(options.wakeDebounceMs) || WAKE_DEBOUNCE_MS
@@ -273,6 +279,7 @@ export class NarwalDaemon {
 		writeJsonAtomic(this.paths.configFile, {
 			...base,
 			preventSleepOnAc: Boolean(this.preventSleepOnAc),
+			wakeReconnectEnabled: Boolean(this.wakeReconnectEnabled),
 			updatedAt: new Date(this.clock()).toISOString(),
 		})
 	}
@@ -288,8 +295,15 @@ export class NarwalDaemon {
 		}
 	}
 
+	stopWakeWatchdog() {
+		if (this.wakeWatchdogTimer) {
+			clearInterval(this.wakeWatchdogTimer)
+			this.wakeWatchdogTimer = null
+		}
+	}
+
 	scheduleWakeWatchdog() {
-		if (!this.enableWakeWatchdog || this.stopping || this.wakeWatchdogTimer) return
+		if (!this.enableWakeWatchdog || !this.wakeReconnectEnabled || this.stopping || this.wakeWatchdogTimer) return
 		this.lastWakeWatchdogAt = this.clock()
 		this.wakeWatchdogTimer = setInterval(() => {
 			if (this.stopping) return
@@ -306,6 +320,9 @@ export class NarwalDaemon {
 
 	async handleSystemWake({ source = 'unknown', sleepDurationMs = null } = {}) {
 		if (this.stopping || !this.started) return { ok: true, skipped: true }
+		if (!this.wakeReconnectEnabled) {
+			return { ok: true, disabled: true, source }
+		}
 		const now = this.clock()
 		if (this.lastSystemWakeHandledAt > 0 && (now - this.lastSystemWakeHandledAt) < this.wakeDebounceMs) {
 			return { ok: true, debounced: true }
@@ -336,6 +353,7 @@ export class NarwalDaemon {
 			pluginHealthy: snap.plugin.healthy,
 			autostartEnabled: snap.autostartEnabled,
 			preventSleepOnAc: snap.preventSleepOnAc,
+			wakeReconnectEnabled: snap.wakeReconnectEnabled,
 			sleepGuard: snap.sleepGuard,
 			bridgePort: this.bridgePort,
 			ipcPort: this.ipc?.port ?? null,
@@ -363,6 +381,7 @@ export class NarwalDaemon {
 			pairedDevices,
 			autostartEnabled: Boolean(this.autostartEnabled),
 			preventSleepOnAc: Boolean(this.preventSleepOnAc),
+			wakeReconnectEnabled: Boolean(this.wakeReconnectEnabled),
 			sleepGuard: this.sleepGuardSnapshot(),
 			lifecycle,
 			standby: {
@@ -794,6 +813,18 @@ export class NarwalDaemon {
 				: this.sleepGuardSnapshot()
 			this.persistState()
 			return { ok: true, preventSleepOnAc: this.preventSleepOnAc, sleepGuard }
+		}
+
+		if (action === 'toggle-wake-reconnect') {
+			const targetEnabled = typeof body?.enabled === 'boolean' ? body.enabled : !this.wakeReconnectEnabled
+			this.wakeReconnectEnabled = targetEnabled
+			this.persistConfig()
+			if (this.started && !this.stopping) {
+				if (targetEnabled) this.scheduleWakeWatchdog()
+				else this.stopWakeWatchdog()
+			}
+			this.persistState()
+			return { ok: true, wakeReconnectEnabled: this.wakeReconnectEnabled }
 		}
 
 		if (action === 'system-wake') {

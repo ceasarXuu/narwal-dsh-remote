@@ -261,21 +261,39 @@ test('NarwalDaemon: persists toggle-prevent-sleep, exposes 13-locale tray switch
 	assert.equal(wakeRes2.relayReconnected, true)
 	assert.equal(relayReconnectCalls, 2)
 
+	// Toggle wake-reconnect off over IPC and verify config.json persistence + gating.
+	assert.equal(snap.wakeReconnectEnabled, true)
+	const wakeToggleRes = await client.sendAction('toggle-wake-reconnect', { enabled: false })
+	assert.equal(wakeToggleRes.ok, true)
+	assert.equal(wakeToggleRes.result.wakeReconnectEnabled, false)
+	const savedConfig2 = JSON.parse(readFileSync(paths.configFile, 'utf8'))
+	assert.equal(savedConfig2.wakeReconnectEnabled, false)
+
+	nowMs += 5_000
+	const wakeDisabled = await client.sendAction('system-wake', { source: 'macos-workspace' })
+	assert.equal(wakeDisabled.result.disabled, true)
+	assert.equal(relayReconnectCalls, 2)
+
 	await daemon.stop({ writeMarker: false })
 
-	// Fresh daemon instance reloads preventSleepOnAc=false from config.json.
+	// Fresh daemon instance reloads preventSleepOnAc=false and wakeReconnectEnabled=false from config.json.
 	const daemon2 = makeDaemon()
 	const snap2 = await daemon2.start()
 	assert.equal(snap2.preventSleepOnAc, false)
 	assert.equal(snap2.sleepGuard.active, false)
+	assert.equal(snap2.wakeReconnectEnabled, false)
 	await daemon2.stop({ writeMarker: false })
 
 	// Tray switch parity across all 13 locales.
 	for (const locale of SUPPORTED_TRAY_LOCALES) {
-		const mOff = buildTrayModel({ dshRunning: false, preventSleepOnAc: false }, { locale })
+		const mOff = buildTrayModel({ dshRunning: false, preventSleepOnAc: false, wakeReconnectEnabled: false }, { locale })
 		const sw = mOff.items.find(i => i.id === 'toggle-prevent-sleep')
 		assert.ok(sw, `missing toggle-prevent-sleep for ${locale}`)
 		assert.equal(sw.checked, false)
 		assert.equal(sw.action, 'toggle-prevent-sleep')
+		const wakeSw = mOff.items.find(i => i.id === 'toggle-wake-reconnect')
+		assert.ok(wakeSw, `missing toggle-wake-reconnect for ${locale}`)
+		assert.equal(wakeSw.checked, false)
+		assert.equal(wakeSw.action, 'toggle-wake-reconnect')
 	}
 })
