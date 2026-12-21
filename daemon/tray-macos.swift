@@ -150,6 +150,21 @@ private final class StatusDotView: NSView {
 }
 
 final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private final class SwitchBinding {
+        weak var control: NSSwitch?
+        let id: String
+        let action: String
+        var state: NSControl.StateValue
+        var inFlight: Bool = false
+
+        init(control: NSSwitch, id: String, action: String, state: NSControl.StateValue) {
+            self.control = control
+            self.id = id
+            self.action = action
+            self.state = state
+        }
+    }
+
     private let ipcURL: URL
     private let ipcToken: String
     private let locale: String
@@ -162,11 +177,13 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pollInFlight = false
     private var stateEpoch = 0
     private var menuIsOpen = false
-    private var switchInFlight = false
     private var actionInFlight = false
-    private weak var activeSwitchControl: NSSwitch?
-    private var activeSwitchAction: String?
-    private var activeSwitchState: NSControl.StateValue = .off
+    private var switchBindingsById: [String: SwitchBinding] = [:]
+    private var switchIdByControl: [ObjectIdentifier: String] = [:]
+
+    private var anySwitchInFlight: Bool {
+        return switchBindingsById.values.contains { $0.inFlight }
+    }
 
     private let menuWidth: CGFloat = 248.0
 
@@ -197,6 +214,30 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pollStatus()
         }
         pollTimer?.tolerance = 10.0
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleSystemDidWake(_ notification: Notification) {
+        var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 5.0
+        request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["action": "system-wake", "source": "macos-workspace"],
+            options: []
+        )
+        URLSession.shared.dataTask(with: request) { [weak self] _, _, _ in
+            DispatchQueue.main.async {
+                self?.pollStatus()
+            }
+        }.resume()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -343,7 +384,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.controlSize = .small
         let state: NSControl.StateValue = (model.checked == true) ? .on : .off
         toggle.state = state
-        toggle.isEnabled = (model.enabled ?? true) && !switchInFlight
+        toggle.isEnabled = (model.enabled ?? true)
         toggle.target = self
         toggle.action = #selector(handleSwitchChanged(_:))
         toggle.setContentHuggingPriority(.required, for: .horizontal)
@@ -360,9 +401,10 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggle.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         ])
 
-        activeSwitchControl = toggle
-        activeSwitchAction = model.action
-        activeSwitchState = state
+        let actionName = model.action ?? ""
+        let binding = SwitchBinding(control: toggle, id: model.id, action: actionName, state: state)
+        switchBindingsById[model.id] = binding
+        switchIdByControl[ObjectIdentifier(toggle)] = model.id
 
         let item = NSMenuItem()
         item.isEnabled = model.enabled ?? true
@@ -398,7 +440,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Avoid tearing down an open menu while the user is interacting with NSSwitch or an action.
-        if menuIsOpen && (switchInFlight || actionInFlight) {
+        if menuIsOpen && (anySwitchInFlight || actionInFlight) {
             return
         }
         if menuIsOpen, let prev = lastAppliedModel, let prevItems = prev.items, let nextItems = model.items {
@@ -408,11 +450,14 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let nonSwitchChanged = zip(prevItems, nextItems).contains { a, b in
                     a.kind != "switch" && a != b
                 }
-                if !nonSwitchChanged, let sw = nextItems.first(where: { $0.kind == "switch" }) {
-                    let nextState: NSControl.StateValue = (sw.checked == true) ? .on : .off
-                    activeSwitchState = nextState
-                    activeSwitchControl?.state = nextState
-                    activeSwitchControl?.isEnabled = (sw.enabled ?? true) && !switchInFlight
+                if !nonSwitchChanged {
+                    for sw in nextItems where sw.kind == "switch" {
+                        guard let binding = switchBindingsById[sw.id], !binding.inFlight else { continue }
+                        let nextState: NSControl.StateValue = (sw.checked == true) ? .on : .off
+                        binding.state = nextState
+                        binding.control?.state = nextState
+                        binding.control?.isEnabled = (sw.enabled ?? true) && !binding.inFlight
+                    }
                     lastAppliedModel = model
                     return
                 }
@@ -420,8 +465,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         lastAppliedModel = model
-        activeSwitchControl = nil
-        activeSwitchAction = nil
+        switchBindingsById.removeAll()
+        switchIdByControl.removeAll()
 
         menu.removeAllItems()
         for item in model.items ?? [] {
@@ -492,7 +537,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
-                if requestEpoch != self.stateEpoch || self.switchInFlight || self.actionInFlight {
+                if requestEpoch != self.stateEpoch || self.anySwitchInFlight || self.actionInFlight {
                     return
                 }
                 self.consecutiveFailures = 0
@@ -502,13 +547,15 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleSwitchChanged(_ sender: NSSwitch) {
-        guard !switchInFlight, let action = activeSwitchAction, !action.isEmpty else {
-            sender.state = activeSwitchState
+        guard let switchId = switchIdByControl[ObjectIdentifier(sender)],
+              let binding = switchBindingsById[switchId],
+              !binding.inFlight,
+              !binding.action.isEmpty else {
             return
         }
-        let previousState = activeSwitchState
+        let previousState = binding.state
         let targetEnabled = (sender.state == .on)
-        switchInFlight = true
+        binding.inFlight = true
         sender.isEnabled = false
 
         var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
@@ -517,7 +564,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(
-            withJSONObject: ["action": action, "enabled": targetEnabled],
+            withJSONObject: ["action": binding.action, "enabled": targetEnabled],
             options: []
         )
 
@@ -528,16 +575,16 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let actionOK = (error == nil) && (statusCode == 200) && (decoded?.ok ?? false)
             if !actionOK {
                 let detail = error?.localizedDescription ?? decoded?.error ?? "http-\(statusCode)"
-                fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
+                fputs("narwal-tray: action \(binding.action) failed: \(detail)\n", stderr)
             }
             DispatchQueue.main.async {
-                self.switchInFlight = false
+                binding.inFlight = false
                 self.stateEpoch += 1
                 if actionOK {
-                    self.activeSwitchState = targetEnabled ? .on : .off
-                    sender.state = self.activeSwitchState
+                    binding.state = targetEnabled ? .on : .off
+                    sender.state = binding.state
                 } else {
-                    self.activeSwitchState = previousState
+                    binding.state = previousState
                     sender.state = previousState
                 }
                 sender.isEnabled = true
@@ -584,6 +631,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         pollTimer?.invalidate()
         pollTimer = nil
     }

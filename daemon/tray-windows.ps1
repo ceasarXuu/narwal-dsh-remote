@@ -157,14 +157,27 @@ function Update-NarwalMenu {
     }
 }
 
+$powerModeHandler = [Microsoft.Win32.PowerModeChangedEventHandler]{
+    param($sender, $e)
+    if ($e.Mode -eq [Microsoft.Win32.PowerModes]::Resume) {
+        try {
+            Invoke-NarwalAction -Action 'system-wake'
+        } catch {}
+    }
+}
+[Microsoft.Win32.SystemEvents]::add_PowerModeChanged($powerModeHandler)
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 30000
 $timer.Add_Tick({ Update-NarwalMenu })
 $timer.Start()
 
 Update-NarwalMenu
-[System.Windows.Forms.Application]::Run()
-
-$timer.Stop()
-$notifyIcon.Visible = $false
-$notifyIcon.Dispose()
+try {
+    [System.Windows.Forms.Application]::Run()
+} finally {
+    try { [Microsoft.Win32.SystemEvents]::remove_PowerModeChanged($powerModeHandler) } catch {}
+    $timer.Stop()
+    $notifyIcon.Visible = $false
+    $notifyIcon.Dispose()
+}

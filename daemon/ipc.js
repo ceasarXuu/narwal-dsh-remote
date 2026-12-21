@@ -10,6 +10,8 @@ export const ALLOWED_IPC_ACTIONS = new Set([
 	'stop-dsh',
 	'reset-breaker',
 	'toggle-autostart',
+	'toggle-prevent-sleep',
+	'system-wake',
 	'check-plugin-update',
 	'apply-plugin-update',
 	'quit-daemon',

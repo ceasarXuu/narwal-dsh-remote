@@ -38,6 +38,7 @@ import {
 	UPDATE_CHECK_INTERVAL_MS,
 } from './plugin-updater.js'
 import { createRelayStandby } from './relay-standby.js'
+import { createSleepGuard, DEFAULT_PREVENT_SLEEP_ON_AC } from './sleep-guard.js'
 import { createStandbyServer } from './standby-server.js'
 import { buildTrayModel } from './tray-model.js'
 import { detectDefaultLocale, startTrayAdapter } from './tray.js'
@@ -72,6 +73,9 @@ export const AUTOSTART_REFRESH_INTERVAL_MS = 5 * 60_000
 export const POLL_INTERVAL_ACTIVE_MS = 3_000
 export const POLL_INTERVAL_RUNNING_MS = 15_000
 export const POLL_INTERVAL_IDLE_MS = 30_000
+export const WAKE_WATCHDOG_INTERVAL_MS = 5_000
+export const WAKE_CLOCK_JUMP_THRESHOLD_MS = 20_000
+export const WAKE_DEBOUNCE_MS = 3_000
 const DEFAULT_CLI_PATH = fileURLToPath(new URL('./cli.js', import.meta.url))
 const PACKAGE_VERSION = readJsonSafe(fileURLToPath(new URL('../package.json', import.meta.url)))?.version ?? 'unknown'
 
@@ -107,6 +111,18 @@ export class NarwalDaemon {
 		this.standbyHost = options.standbyHost ?? '0.0.0.0'
 		this.standbyFactory = options.standbyFactory ?? createStandbyServer
 		this.relayStandbyFactory = options.relayStandbyFactory ?? createRelayStandby
+		const persistedConfig = readJsonSafe(this.paths.configFile)
+		this.preventSleepOnAc = typeof options.preventSleepOnAc === 'boolean'
+			? options.preventSleepOnAc
+			: (typeof persistedConfig?.preventSleepOnAc === 'boolean'
+				? persistedConfig.preventSleepOnAc
+				: DEFAULT_PREVENT_SLEEP_ON_AC)
+		this.enableSleepGuard = options.enableSleepGuard ?? true
+		this.sleepGuardFactory = options.sleepGuardFactory ?? createSleepGuard
+		this.enableWakeWatchdog = options.enableWakeWatchdog ?? true
+		this.wakeWatchdogIntervalMs = Number(options.wakeWatchdogIntervalMs) || WAKE_WATCHDOG_INTERVAL_MS
+		this.wakeClockJumpThresholdMs = Number(options.wakeClockJumpThresholdMs) || WAKE_CLOCK_JUMP_THRESHOLD_MS
+		this.wakeDebounceMs = Number(options.wakeDebounceMs) || WAKE_DEBOUNCE_MS
 		this.version = options.version ?? PACKAGE_VERSION
 		this.locale = options.locale ?? detectDefaultLocale()
 		this.clock = typeof options.clock === 'function' ? options.clock : () => Date.now()
@@ -132,6 +148,10 @@ export class NarwalDaemon {
 		this.tray = null
 		this.standbyServer = null
 		this.relayStandby = null
+		this.sleepGuard = null
+		this.wakeWatchdogTimer = null
+		this.lastWakeWatchdogAt = null
+		this.lastSystemWakeHandledAt = 0
 		this.standbyTransition = Promise.resolve()
 		this.launching = false
 		this.launchInFlight = null
@@ -247,6 +267,65 @@ export class NarwalDaemon {
 		return this.autostartEnabled
 	}
 
+	persistConfig() {
+		const existing = readJsonSafe(this.paths.configFile)
+		const base = existing && typeof existing === 'object' ? existing : {}
+		writeJsonAtomic(this.paths.configFile, {
+			...base,
+			preventSleepOnAc: Boolean(this.preventSleepOnAc),
+			updatedAt: new Date(this.clock()).toISOString(),
+		})
+	}
+
+	sleepGuardSnapshot() {
+		if (this.sleepGuard?.snapshot) return this.sleepGuard.snapshot()
+		return {
+			enabled: Boolean(this.preventSleepOnAc),
+			active: false,
+			mode: this.preventSleepOnAc ? 'ac-only' : 'off',
+			reason: 'not-started',
+			pid: null,
+		}
+	}
+
+	scheduleWakeWatchdog() {
+		if (!this.enableWakeWatchdog || this.stopping || this.wakeWatchdogTimer) return
+		this.lastWakeWatchdogAt = this.clock()
+		this.wakeWatchdogTimer = setInterval(() => {
+			if (this.stopping) return
+			const now = this.clock()
+			const previous = this.lastWakeWatchdogAt ?? now
+			this.lastWakeWatchdogAt = now
+			const delta = now - previous
+			if (delta >= this.wakeClockJumpThresholdMs) {
+				void this.handleSystemWake({ source: 'clock-jump', sleepDurationMs: delta })
+			}
+		}, this.wakeWatchdogIntervalMs)
+		this.wakeWatchdogTimer.unref?.()
+	}
+
+	async handleSystemWake({ source = 'unknown', sleepDurationMs = null } = {}) {
+		if (this.stopping || !this.started) return { ok: true, skipped: true }
+		const now = this.clock()
+		if (this.lastSystemWakeHandledAt > 0 && (now - this.lastSystemWakeHandledAt) < this.wakeDebounceMs) {
+			return { ok: true, debounced: true }
+		}
+		this.lastSystemWakeHandledAt = now
+		this.logger.info(
+			`system wake detected (source=${source}${sleepDurationMs !== null ? `, sleepMs=${sleepDurationMs}` : ''})`,
+		)
+		this.sleepGuard?.refresh?.()
+		const relayReconnected = Boolean(this.relayStandby?.active && this.relayStandby.reconnectNow?.())
+		await this.tick()
+		if (this.started && !this.stopping) this.scheduleNextTick()
+		return {
+			ok: true,
+			source,
+			relayReconnected,
+			sleepGuard: this.sleepGuardSnapshot(),
+		}
+	}
+
 	persistState() {
 		const snap = this.snapshot()
 		writeJsonAtomic(this.paths.stateFile, {
@@ -256,6 +335,8 @@ export class NarwalDaemon {
 			dshPid: snap.dshPid,
 			pluginHealthy: snap.plugin.healthy,
 			autostartEnabled: snap.autostartEnabled,
+			preventSleepOnAc: snap.preventSleepOnAc,
+			sleepGuard: snap.sleepGuard,
 			bridgePort: this.bridgePort,
 			ipcPort: this.ipc?.port ?? null,
 			ipcToken: this.ipc?.token ?? null,
@@ -281,6 +362,8 @@ export class NarwalDaemon {
 			pluginUpdate: this.pluginUpdater.snapshot(),
 			pairedDevices,
 			autostartEnabled: Boolean(this.autostartEnabled),
+			preventSleepOnAc: Boolean(this.preventSleepOnAc),
+			sleepGuard: this.sleepGuardSnapshot(),
 			lifecycle,
 			standby: {
 				lanActive: Boolean(this.standbyServer && !this.standbyServer.closed),
@@ -441,6 +524,16 @@ export class NarwalDaemon {
 			}
 			await this.syncStandby()
 
+			if (this.enableSleepGuard) {
+				this.sleepGuard = this.sleepGuardFactory({
+					enabled: this.preventSleepOnAc,
+					platform: this.platform,
+					parentPid: process.pid,
+					logger: this.logger,
+				})
+				this.sleepGuard?.start?.()
+			}
+
 			this.tray = await this.trayFactory({
 				platform: this.platform,
 				binDir: this.paths.binDir,
@@ -453,6 +546,7 @@ export class NarwalDaemon {
 
 			this.persistState()
 			this.scheduleNextTick()
+			this.scheduleWakeWatchdog()
 			this.scheduleAutoUpdateChecks()
 			return this.snapshot()
 		} catch (error) {
@@ -691,6 +785,22 @@ export class NarwalDaemon {
 			}
 		}
 
+		if (action === 'toggle-prevent-sleep') {
+			const targetEnabled = typeof body?.enabled === 'boolean' ? body.enabled : !this.preventSleepOnAc
+			this.preventSleepOnAc = targetEnabled
+			this.persistConfig()
+			const sleepGuard = this.sleepGuard
+				? this.sleepGuard.setEnabled(targetEnabled)
+				: this.sleepGuardSnapshot()
+			this.persistState()
+			return { ok: true, preventSleepOnAc: this.preventSleepOnAc, sleepGuard }
+		}
+
+		if (action === 'system-wake') {
+			const source = typeof body?.source === 'string' && body.source.trim() ? body.source.trim() : 'ipc'
+			return this.handleSystemWake({ source })
+		}
+
 		if (action === 'check-plugin-update') {
 			const status = await this.pluginUpdater.checkForUpdate({ force: true })
 			this.persistState()
@@ -739,9 +849,15 @@ export class NarwalDaemon {
 			clearInterval(this.updateCheckInterval)
 			this.updateCheckInterval = null
 		}
+		if (this.wakeWatchdogTimer) {
+			clearInterval(this.wakeWatchdogTimer)
+			this.wakeWatchdogTimer = null
+		}
 		if (writeMarker) {
 			writeShutdownMarker(this.paths.shutdownMarkerFile, { kind: 'daemon-stop', pid: process.pid, reason })
 		}
+		try { await this.sleepGuard?.stop?.() } catch { /* ignore */ }
+		this.sleepGuard = null
 		try { await this.stopStandby() } catch { /* ignore */ }
 		try { await this.tray?.stop?.() } catch { /* ignore */ }
 		this.tray = null

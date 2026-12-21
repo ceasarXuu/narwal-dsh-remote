@@ -119,11 +119,13 @@ export function createRelayStandby({
 		return {
 			active: false,
 			targetCount: 0,
+			reconnectNow: () => false,
 			stop: async () => {},
 		}
 	}
 
 	const masterController = new AbortController()
+	let cycleController = new AbortController()
 	let stopped = false
 	let woke = false
 	const loops = []
@@ -135,7 +137,17 @@ export function createRelayStandby({
 		}
 		stopped = true
 		masterController.abort()
+		cycleController.abort()
 		await Promise.allSettled(loops)
+	}
+
+	const reconnectNow = () => {
+		if (stopped || woke || masterController.signal.aborted) return false
+		const prev = cycleController
+		cycleController = new AbortController()
+		prev.abort()
+		logger?.info('relay standby reconnecting immediately after wake')
+		return true
 	}
 
 	const runTargetLoop = async (target) => {
@@ -143,9 +155,15 @@ export function createRelayStandby({
 		const endpoint = `${target.origin.replace(/\/$/, '')}/v3/daemon/standby`
 
 		while (!stopped && !woke && !masterController.signal.aborted) {
+			const currentCycle = cycleController
 			const reqController = new AbortController()
-			const onMasterAbort = () => reqController.abort()
-			masterController.signal.addEventListener('abort', onMasterAbort, { once: true })
+			const sleepController = new AbortController()
+			const onAbort = () => {
+				reqController.abort()
+				sleepController.abort()
+			}
+			masterController.signal.addEventListener('abort', onAbort, { once: true })
+			currentCycle.signal.addEventListener('abort', onAbort, { once: true })
 			const reqTimer = setTimeout(() => reqController.abort(), Math.max(1000, waitMs + 10_000))
 			reqTimer.unref?.()
 
@@ -163,11 +181,19 @@ export function createRelayStandby({
 				})
 
 				if (stopped || woke || masterController.signal.aborted) break
+				if (currentCycle.signal.aborted) {
+					backoffMs = baseBackoffMs
+					continue
+				}
 
 				if (!response.ok) {
 					await response.body?.cancel?.().catch(() => {})
 					logger?.warn(`relay standby HTTP ${response.status} for route ${target.routeId}; backing off ${backoffMs}ms`)
-					await abortableSleep(backoffMs, masterController.signal)
+					await abortableSleep(backoffMs, sleepController.signal)
+					if (currentCycle.signal.aborted && !stopped && !woke && !masterController.signal.aborted) {
+						backoffMs = baseBackoffMs
+						continue
+					}
 					backoffMs = Math.min(maxBackoffMs, backoffMs * 2)
 					continue
 				}
@@ -201,12 +227,21 @@ export function createRelayStandby({
 				}
 			} catch (error) {
 				if (stopped || woke || masterController.signal.aborted) break
+				if (currentCycle.signal.aborted) {
+					backoffMs = baseBackoffMs
+					continue
+				}
 				logger?.warn(`relay standby error for route ${target.routeId}: ${error?.name === 'AbortError' ? 'timeout' : (error?.message ?? error)}; backing off ${backoffMs}ms`)
-				await abortableSleep(backoffMs, masterController.signal)
+				await abortableSleep(backoffMs, sleepController.signal)
+				if (currentCycle.signal.aborted && !stopped && !woke && !masterController.signal.aborted) {
+					backoffMs = baseBackoffMs
+					continue
+				}
 				backoffMs = Math.min(maxBackoffMs, backoffMs * 2)
 			} finally {
 				clearTimeout(reqTimer)
-				masterController.signal.removeEventListener('abort', onMasterAbort)
+				masterController.signal.removeEventListener('abort', onAbort)
+				currentCycle.signal.removeEventListener('abort', onAbort)
 			}
 		}
 	}
@@ -219,6 +254,7 @@ export function createRelayStandby({
 	return {
 		active: true,
 		targetCount: resolvedTargets.length,
+		reconnectNow,
 		stop,
 	}
 }

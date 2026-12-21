@@ -563,7 +563,7 @@ test('tray-model: hides plugin-update row unless actionable across all 13 locale
 				pluginUpdate: c.pluginUpdate,
 				lifecycle: { state: DAEMON_STATES.RUNNING },
 			}, { locale })
-			assert.equal(model.items.filter(i => i.kind === 'switch').length, 1)
+			assert.equal(model.items.filter(i => i.kind === 'switch').length, 2)
 			const item = model.items.find(i => i.id === 'plugin-update')
 			if (!c.visible) {
 				assert.equal(item, undefined, `expected hidden plugin-update item for ${locale}/${c.name}`)

@@ -56,6 +56,7 @@ export function resolveDaemonPaths({ env = process.env, home = homedir() } = {})
 		pluginStatusDir,
 		pluginStatusFile: join(pluginStatusDir, 'status.json'),
 		daemonHome,
+		configFile: join(daemonHome, 'config.json'),
 		stateFile: join(daemonHome, 'daemon.json'),
 		lockFile: join(daemonHome, 'daemon.lock'),
 		shutdownMarkerFile: join(daemonHome, 'shutdown-marker.json'),
