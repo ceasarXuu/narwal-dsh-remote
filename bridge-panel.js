@@ -1,13 +1,13 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
 	configuredTailnetHost, pairHosts, replyJson, v1PairingRequest, v2PairingPinRequest, v2PairingRequest,
 } from './bridge-pairing.js'
-import { createIpcClient } from './daemon/ipc.js'
-import { resolveDaemonPaths } from './daemon/paths.js'
 import { buildCompatSnapshot } from './dsh-compat.js'
 import { grantLocalWeb, revokeLocalWeb } from './local-web.js?websocket-preview'
 import { handleRelayAccess, handleTokens, readBody } from './pairing-panel.js'
@@ -187,12 +187,43 @@ function sleepMs(ms) {
 }
 
 function defaultDaemonControl(bridge) {
-	const paths = resolveDaemonPaths()
-	const client = createIpcClient({ stateFile: paths.stateFile, timeoutMs: 1200 })
+	// Keep this helper self-contained with Node built-ins so hot-swappable runtime
+	// overlays (which exclude daemon/) never fail static import resolution.
+	const profileHome = process.env.NARWAL_PROFILE_HOME || process.env.DSH_HOME || join(homedir(), '.dsh')
+	const daemonHome = process.env.NARWAL_DAEMON_HOME || join(profileHome, 'narwal-server', 'daemon')
+	const stateFile = join(daemonHome, 'daemon.json')
+
+	const readIpcState = () => {
+		try {
+			const parsed = JSON.parse(readFileSync(stateFile, 'utf8'))
+			const ipcPort = Number(parsed?.ipcPort)
+			const ipcToken = typeof parsed?.ipcToken === 'string' ? parsed.ipcToken : ''
+			if (!Number.isInteger(ipcPort) || ipcPort <= 0 || !ipcToken) return null
+			return { ipcPort, ipcToken }
+		} catch {
+			return null
+		}
+	}
+
+	const ipcRequest = async (method, path, body) => {
+		const ipc = readIpcState()
+		if (!ipc) return null
+		const res = await fetch(`http://127.0.0.1:${ipc.ipcPort}${path}`, {
+			method,
+			headers: {
+				authorization: `Bearer ${ipc.ipcToken}`,
+				...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+			},
+			...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+			signal: AbortSignal.timeout(1200),
+		})
+		if (!res.ok) return null
+		return res.json()
+	}
 
 	const getStatus = async () => {
 		try {
-			const res = await client.getStatus()
+			const res = await ipcRequest('GET', '/v1/status')
 			if (res?.ok) {
 				const s = res.status && typeof res.status === 'object' ? res.status : res
 				return {
@@ -228,7 +259,7 @@ function defaultDaemonControl(bridge) {
 				detached: true,
 				stdio: 'ignore',
 				windowsHide: true,
-				env: { ...process.env, NARWAL_DAEMON_HOME: paths.daemonHome, ...extraEnv },
+				env: { ...process.env, NARWAL_DAEMON_HOME: daemonHome, ...extraEnv },
 			})
 			child.once?.('error', error => {
 				spawnFailed = true
@@ -251,7 +282,7 @@ function defaultDaemonControl(bridge) {
 
 	const stop = async () => {
 		try {
-			await client.sendAction('quit-daemon')
+			await ipcRequest('POST', '/v1/action', { action: 'quit-daemon' })
 		} catch { /* already stopped */ }
 		for (let i = 0; i < 12; i += 1) {
 			await sleepMs(200)
