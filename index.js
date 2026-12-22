@@ -176,7 +176,23 @@ function ensureDaemonStartup(config, development, port, log) {
 			const { createIpcClient } = await import('./daemon/ipc.js')
 			const client = createIpcClient({ stateFile, timeoutMs: 800 })
 			const status = await client.getStatus()
-			if (status?.ok) return
+			if (status?.ok) {
+				const runningVersion = typeof status.status?.version === 'string' && status.status.version.trim()
+					? status.status.version.trim()
+					: null
+				const expectedVersion = typeof manifest?.version === 'string' && manifest.version.trim()
+					? manifest.version.trim()
+					: null
+				if (!expectedVersion || runningVersion === expectedVersion) return
+				log(`restarting outdated Narwal daemon (${runningVersion ?? 'legacy'} -> ${expectedVersion})`)
+				await client.sendAction('quit-daemon').catch(() => {})
+				const deadline = Date.now() + 2_500
+				while (Date.now() < deadline) {
+					await new Promise(resolve => setTimeout(resolve, 150))
+					const check = await client.getStatus().catch(() => null)
+					if (!check?.ok) break
+				}
+			}
 		} catch { /* fall through to spawn */ }
 
 		spawnDetachedDaemon()

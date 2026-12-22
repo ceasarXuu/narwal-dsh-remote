@@ -402,6 +402,7 @@ export class NarwalDaemon {
 			: readPersistedPairedDevices(this.paths.profileHome)
 		const base = {
 			daemonPid: process.pid,
+			version: this.version,
 			platform: this.platform,
 			bridgePort: this.bridgePort,
 			dshRunning: this.lastProbe.dshRunning,

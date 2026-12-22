@@ -943,3 +943,17 @@ test('daemon resolves DSH desktop and custom profile narwal-server dirs for v2/v
 		],
 	)
 })
+
+test('NarwalDaemon.snapshot includes non-empty version string for upgrade detection', () => {
+	const daemon = new NarwalDaemon({
+		paths: makePaths(join(tmpdir(), `narwal-ver-${process.pid}`)),
+		enableTray: false,
+		enableStandby: false,
+		enableSleepGuard: false,
+		enableWakeWatchdog: false,
+		enableAutoUpdateCheck: false,
+	})
+	const snap = daemon.snapshot()
+	assert.equal(typeof snap.version, 'string')
+	assert.ok(snap.version.length > 0, 'snapshot.version must be non-empty')
+})
