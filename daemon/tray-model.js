@@ -451,9 +451,11 @@ function buildPluginUpdateItem(pluginUpdate, t, daemonState) {
 	const u = pluginUpdate && typeof pluginUpdate === 'object' ? pluginUpdate : {}
 	const uState = typeof u.state === 'string' ? u.state : 'idle'
 	const isStopping = daemonState === DAEMON_STATES.STOPPING
+	const hasReadyCandidate = Boolean(u.latestVersion && u.compatible !== false)
 	const hasAvailableCandidate = Boolean(u.latestVersion && u.tarballUrl && u.compatible !== false)
 
-	if (uState === 'available') {
+	// Show the action button ONLY after the update package has already been pre-downloaded & verified.
+	if (uState === 'ready' && hasReadyCandidate) {
 		return {
 			id: 'plugin-update',
 			kind: 'action',
@@ -481,7 +483,7 @@ function buildPluginUpdateItem(pluginUpdate, t, daemonState) {
 			enabled: !isStopping,
 		}
 	}
-	// Auto-check silently in background; hide the menu row unless an update is actionable.
+	// Auto-check and pre-download silently in background; hide row until ready to restart instantly.
 	return null
 }
 

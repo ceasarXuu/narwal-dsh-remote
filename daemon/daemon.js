@@ -195,6 +195,10 @@ export class NarwalDaemon {
 			restartDsh: () => this.handleAction('restart-dsh'),
 			logger: this.logger,
 			clock: this.clock,
+			autoStage: true,
+			onStateChange: () => {
+				if (this.started && !this.stopping) this.persistState()
+			},
 		})
 	}
 
@@ -875,6 +879,21 @@ export class NarwalDaemon {
 		}
 
 		if (action === 'apply-plugin-update') {
+			if (body?.async === true) {
+				void this.pluginUpdater.applyUpdate()
+					.catch(error => {
+						this.logger.warn(`async plugin update failed: ${error?.message ?? error}`)
+					})
+					.finally(() => {
+						if (!this.stopping) this.persistState()
+					})
+				this.persistState()
+				return {
+					ok: true,
+					accepted: true,
+					pluginUpdate: this.pluginUpdater.snapshot(),
+				}
+			}
 			const res = await this.pluginUpdater.applyUpdate()
 			this.persistState()
 			return {

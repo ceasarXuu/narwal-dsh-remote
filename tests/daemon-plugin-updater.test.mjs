@@ -525,8 +525,18 @@ test('NarwalDaemon: exposes check-plugin-update and apply-plugin-update over IPC
 
 	const st1 = await client.getStatus({ locale: 'zh' })
 	const row1 = st1.status.tray.items.find(i => i.id === 'plugin-update')
-	assert.equal(row1.action, 'apply-plugin-update')
-	assert.match(row1.label, /0\.6\.12/)
+	assert.equal(row1, undefined, 'available (not yet pre-downloaded) must remain hidden in tray menu')
+
+	updaterState = {
+		...updaterState,
+		state: 'ready',
+		stagedVersion: '0.6.12',
+		stagedReady: true,
+	}
+	const stReady = await client.getStatus({ locale: 'zh' })
+	const rowReady = stReady.status.tray.items.find(i => i.id === 'plugin-update')
+	assert.equal(rowReady.action, 'apply-plugin-update')
+	assert.match(rowReady.label, /0\.6\.12/)
 
 	const applyResp = await client.sendAction('apply-plugin-update')
 	assert.equal(applyResp.ok, true)
@@ -545,7 +555,9 @@ test('tray-model: hides plugin-update row unless actionable across all 13 locale
 		{ name: 'idle', pluginUpdate: { state: 'idle', currentVersion: '0.6.11' }, visible: false },
 		{ name: 'up-to-date', pluginUpdate: { state: 'up-to-date', currentVersion: '0.6.11' }, visible: false },
 		{ name: 'checking', pluginUpdate: { state: 'checking', currentVersion: '0.6.11' }, visible: false },
-		{ name: 'available', pluginUpdate: { state: 'available', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz' }, visible: true, action: 'apply-plugin-update', enabled: true },
+		{ name: 'available', pluginUpdate: { state: 'available', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz' }, visible: false },
+		{ name: 'downloading', pluginUpdate: { state: 'downloading', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, tarballUrl: 'https://registry.npmjs.org/a.tgz' }, visible: false },
+		{ name: 'ready', pluginUpdate: { state: 'ready', currentVersion: '0.6.11', latestVersion: '0.6.12', compatible: true, stagedVersion: '0.6.12', stagedReady: true }, visible: true, action: 'apply-plugin-update', enabled: true },
 		{ name: 'updating', pluginUpdate: { state: 'updating', currentVersion: '0.6.11', latestVersion: '0.6.12' }, visible: true, action: null, enabled: false },
 		{ name: 'updated', pluginUpdate: { state: 'updated', currentVersion: '0.6.12', latestVersion: '0.6.12' }, visible: false },
 		{ name: 'error-check', pluginUpdate: { state: 'error', currentVersion: '0.6.11', errorCode: 'registry-unavailable' }, visible: false },
@@ -584,4 +596,134 @@ test('tray-model: hides plugin-update row unless actionable across all 13 locale
 			}
 		}
 	}
+})
+
+/* ---------------- Pre-Download (autoStage) & Async Non-Blocking IPC ---------------- */
+
+test('createPluginUpdater: autoStage pre-downloads in background and applyUpdate swaps with zero extra downloads', async t => {
+	const root = makeTempDir(t, 'narwal-updater-autostage-')
+	const pluginDir = join(root, 'plugin')
+	const stagingRoot = join(root, 'staging')
+	installFakePlugin(pluginDir, { version: '0.6.11' })
+
+	const { bytes, integrity } = buildRealTgz(t, { version: '0.6.12' })
+	let downloadCount = 0
+	let restarted = 0
+	const seenStates = []
+
+	const updater = createPluginUpdater({
+		pluginDir,
+		stagingRoot,
+		platform: 'darwin',
+		autoStage: true,
+		isDshRunning: () => true,
+		restartDsh: async () => { restarted += 1; return { ok: true } },
+		onStateChange: (snap) => seenStates.push(snap.state),
+		fetchImpl: async (url) => {
+			if (url.endsWith('/latest')) {
+				return streamResponse(Buffer.from(JSON.stringify({
+					name: 'narwal-dsh-remote',
+					version: '0.6.12',
+					engines: { dsh: '>=0.2.1-rc.1 <0.4.0-0' },
+					dist: {
+						tarball: 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.12.tgz',
+						integrity,
+					},
+				}), 'utf8'))
+			}
+			downloadCount += 1
+			return streamResponse(bytes)
+		},
+	})
+
+	await updater.checkForUpdate({ force: true })
+	for (let i = 0; i < 100 && updater.snapshot().state !== 'ready'; i += 1) {
+		await new Promise(resolve => setTimeout(resolve, 20))
+	}
+	assert.equal(updater.snapshot().state, 'ready')
+	assert.equal(updater.snapshot().stagedReady, true)
+	assert.equal(updater.snapshot().stagedVersion, '0.6.12')
+	assert.equal(downloadCount, 1)
+	assert.equal(seenStates.includes('downloading'), true)
+	assert.equal(seenStates.includes('ready'), true)
+	assert.equal('stageDir' in updater.snapshot(), false)
+
+	const downloadsBeforeApply = downloadCount
+	const res = await updater.applyUpdate()
+	assert.equal(res.ok, true)
+	assert.equal(res.from, '0.6.11')
+	assert.equal(res.to, '0.6.12')
+	assert.equal(restarted, 1)
+	assert.equal(downloadCount, downloadsBeforeApply, 'applyUpdate must reuse pre-staged package with 0 network downloads')
+	assert.equal(readInstalledPluginMeta(pluginDir).version, '0.6.12')
+	assert.equal(updater.snapshot().state, 'updated')
+	assert.equal(updater.snapshot().stagedReady, false)
+})
+
+test('NarwalDaemon: apply-plugin-update with async:true returns accepted immediately without blocking IPC', async t => {
+	const dir = makeTempDir(t, 'narwal-daemon-updater-async-')
+	const paths = makePaths(dir)
+	let finishApply
+	const gate = new Promise(resolve => { finishApply = resolve })
+	let state = {
+		state: 'ready',
+		currentVersion: '0.6.11',
+		latestVersion: '0.6.12',
+		compatible: true,
+		stagedVersion: '0.6.12',
+		stagedReady: true,
+		tarballUrl: 'https://registry.npmjs.org/a.tgz',
+		integrity: null,
+		shasum: null,
+		checkedAt: Date.now(),
+		updatedAt: null,
+		error: null,
+		errorCode: null,
+		isGitCheckout: false,
+	}
+
+	const daemon = new NarwalDaemon({
+		paths,
+		platform: 'darwin',
+		bridgePort: 0,
+		pollIntervalMs: 60_000,
+		enableTray: false,
+		enableStandby: false,
+		enableAutoUpdateCheck: false,
+		launchOnBoot: false,
+		pluginUpdater: {
+			snapshot: () => ({ ...state }),
+			checkForUpdate: async () => ({ ...state }),
+			applyUpdate: async () => {
+				state = { ...state, state: 'updating' }
+				await gate
+				state = { ...state, state: 'updated', currentVersion: '0.6.12', stagedVersion: null, stagedReady: false }
+				return { ok: true, updated: true, from: '0.6.11', to: '0.6.12' }
+			},
+		},
+		launcher: {
+			probeProcess: async () => ({ running: false, pid: null, source: 'mock' }),
+			probeHealth: async () => ({ healthy: false, deviceCount: 0, devices: [] }),
+			launchDsh: async () => ({ ok: true }),
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: () => false,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+	await daemon.start()
+
+	const client = createIpcClient({ stateFile: paths.stateFile })
+	const startedAt = Date.now()
+	const resp = await client.sendAction('apply-plugin-update', { async: true })
+	const elapsedMs = Date.now() - startedAt
+	assert.equal(resp.ok, true)
+	assert.equal(resp.result.accepted, true)
+	assert.ok(elapsedMs < 1_000, `expected immediate non-blocking IPC response, got ${elapsedMs}ms`)
+
+	finishApply()
+	for (let i = 0; i < 50 && state.state !== 'updated'; i += 1) {
+		await new Promise(resolve => setTimeout(resolve, 10))
+	}
+	assert.equal(state.state, 'updated')
 })

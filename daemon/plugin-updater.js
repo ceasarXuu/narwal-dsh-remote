@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -230,6 +230,8 @@ export function createPluginUpdater({
 	checkTimeoutMs = CHECK_TIMEOUT_MS,
 	downloadTimeoutMs = DOWNLOAD_TIMEOUT_MS,
 	maxTarballBytes = MAX_TARBALL_BYTES,
+	autoStage = false,
+	onStateChange = null,
 } = {}) {
 	const resolvedDir = resolve(pluginDir)
 	const initialMeta = readInstalledPluginMeta(resolvedDir)
@@ -241,6 +243,8 @@ export function createPluginUpdater({
 		tarballUrl: null,
 		integrity: null,
 		shasum: null,
+		stagedVersion: null,
+		stagedReady: false,
 		checkedAt: null,
 		updatedAt: null,
 		error: null,
@@ -249,14 +253,59 @@ export function createPluginUpdater({
 	}
 
 	let checkInFlight = null
+	let prepareInFlight = null
+	let prepareTargetVersion = null
 	let updateInFlight = null
 	let lastCheckFinishedAt = null
+	let stagedInfo = null // { version, stageDir, packageDir } — internal only, never exposed in snapshot()
 
 	const snapshot = () => ({ ...state })
 
 	const setState = (patch) => {
 		state = { ...state, ...patch }
-		return snapshot()
+		const snap = snapshot()
+		try { onStateChange?.(snap) } catch { /* ignore listener errors */ }
+		return snap
+	}
+
+	const getStagingParentDir = () => stagingRoot ? resolve(stagingRoot) : dirname(resolvedDir)
+
+	function hasValidStagedPackage(targetVersion) {
+		if (!stagedInfo || !targetVersion || stagedInfo.version !== targetVersion) return false
+		const manifestPath = join(stagedInfo.packageDir, 'package.json')
+		const indexPath = join(stagedInfo.packageDir, 'index.js')
+		const cliPath = join(stagedInfo.packageDir, 'daemon', 'cli.js')
+		if (!existsSync(manifestPath) || !existsSync(indexPath) || !existsSync(cliPath)) return false
+		try {
+			const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+			return manifest?.name === PACKAGE && manifest?.version === targetVersion
+		} catch {
+			return false
+		}
+	}
+
+	async function cleanupStaleStagedDirs(keepDir = null) {
+		const parent = getStagingParentDir()
+		let entries
+		try {
+			entries = readdirSync(parent)
+		} catch {
+			return
+		}
+		for (const entry of entries) {
+			if (!entry.startsWith('.narwal-plugin-staged-')) continue
+			const fullPath = join(parent, entry)
+			if (keepDir && resolve(fullPath) === resolve(keepDir)) continue
+			await rm(fullPath, { recursive: true, force: true }).catch(() => {})
+		}
+	}
+
+	async function clearStaged() {
+		const current = stagedInfo
+		stagedInfo = null
+		if (current?.stageDir) {
+			await rm(current.stageDir, { recursive: true, force: true }).catch(() => {})
+		}
 	}
 
 	async function fetchLatestMetadata() {
@@ -361,6 +410,7 @@ export function createPluginUpdater({
 			const latestVersion = latest.version.trim()
 			const isNewer = newerVersion(latestVersion, meta.version)
 			if (!isNewer) {
+				await clearStaged()
 				return setState({
 					state: 'up-to-date',
 					currentVersion: meta.version,
@@ -369,6 +419,8 @@ export function createPluginUpdater({
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					checkedAt: finishedAt,
 					error: null,
 					errorCode: null,
@@ -378,6 +430,7 @@ export function createPluginUpdater({
 
 			const compatible = isDshVersionCompatible(latest.engines?.dsh, getDshVersion())
 			if (!compatible) {
+				await clearStaged()
 				return setState({
 					state: 'error',
 					currentVersion: meta.version,
@@ -386,6 +439,8 @@ export function createPluginUpdater({
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					checkedAt: finishedAt,
 					errorCode: 'dsh-incompatible',
 					error: `Plugin v${latestVersion} requires DSH ${latest.engines?.dsh}`,
@@ -395,6 +450,7 @@ export function createPluginUpdater({
 
 			const tarballUrl = typeof latest.dist?.tarball === 'string' ? latest.dist.tarball.trim() : ''
 			if (!isTarballUrlAllowed(tarballUrl)) {
+				await clearStaged()
 				return setState({
 					state: 'error',
 					currentVersion: meta.version,
@@ -403,6 +459,8 @@ export function createPluginUpdater({
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					checkedAt: finishedAt,
 					errorCode: 'tarball-url-disallowed',
 					error: 'Tarball URL is missing or not on an allowed HTTPS registry host',
@@ -417,6 +475,7 @@ export function createPluginUpdater({
 				? latest.dist.shasum.trim()
 				: null
 			if (!integrity && !shasum) {
+				await clearStaged()
 				return setState({
 					state: 'error',
 					currentVersion: meta.version,
@@ -425,6 +484,8 @@ export function createPluginUpdater({
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					checkedAt: finishedAt,
 					errorCode: 'integrity-missing',
 					error: 'Registry metadata lacks dist.integrity and dist.shasum',
@@ -432,7 +493,25 @@ export function createPluginUpdater({
 				})
 			}
 
-			return setState({
+			if (hasValidStagedPackage(latestVersion)) {
+				return setState({
+					state: 'ready',
+					currentVersion: meta.version,
+					latestVersion,
+					compatible: true,
+					tarballUrl,
+					integrity,
+					shasum,
+					stagedVersion: latestVersion,
+					stagedReady: true,
+					checkedAt: finishedAt,
+					error: null,
+					errorCode: null,
+					isGitCheckout: meta.isGitCheckout,
+				})
+			}
+
+			const availableSnap = setState({
 				state: 'available',
 				currentVersion: meta.version,
 				latestVersion,
@@ -440,11 +519,19 @@ export function createPluginUpdater({
 				tarballUrl,
 				integrity,
 				shasum,
+				stagedVersion: null,
+				stagedReady: false,
 				checkedAt: finishedAt,
 				error: null,
 				errorCode: null,
 				isGitCheckout: meta.isGitCheckout,
 			})
+			if (autoStage && !meta.isGitCheckout) {
+				void prepareUpdate().catch(err => {
+					logSafely(logger, 'warn', `background plugin pre-download failed: ${err?.message ?? err}`)
+				})
+			}
+			return availableSnap
 		})()
 
 		checkInFlight = task
@@ -496,6 +583,189 @@ export function createPluginUpdater({
 		}
 	}
 
+	async function downloadAndExtractToStage({ targetVersion, tarballUrl, integrity, shasum, stageDir }) {
+		const tgzPath = join(stageDir, 'pkg.tgz')
+		const extractDir = join(stageDir, 'extract')
+		const bytes = await downloadTarball(tarballUrl)
+		if (!verifyTarballIntegrity(bytes, { integrity, shasum })) {
+			throw Object.assign(new Error('Downloaded tarball integrity check failed'), { code: 'integrity-mismatch' })
+		}
+
+		await mkdir(extractDir, { recursive: true, mode: 0o700 })
+		await writeFile(tgzPath, bytes, { mode: 0o600 })
+
+		const tarCmd = resolveTarCommand(platform)
+		// Validate entry types via verbose listing: allow ONLY regular files ('-') and directories ('d').
+		const { stdout: verboseStdout } = await defaultRunExecFile(
+			execFileImpl,
+			tarCmd,
+			['-tvzf', tgzPath],
+			{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
+		)
+		const verboseLines = String(verboseStdout ?? '').split(/\r?\n/).filter(Boolean)
+		if (verboseLines.length === 0 || verboseLines.some(line => line[0] !== '-' && line[0] !== 'd')) {
+			throw Object.assign(new Error('Tarball contains disallowed non-regular entry types (symlinks/hardlinks/devices)'), { code: 'tar-entry-type-unsafe' })
+		}
+
+		const { stdout: listStdout } = await defaultRunExecFile(
+			execFileImpl,
+			tarCmd,
+			['-tzf', tgzPath],
+			{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
+		)
+		const entries = String(listStdout ?? '').split(/\r?\n/).filter(Boolean)
+		if (!validateTarEntries(entries)) {
+			throw Object.assign(new Error('Tarball contains unsafe or empty entry paths'), { code: 'tar-path-unsafe' })
+		}
+
+		const extractArgs = platform === 'win32'
+			? ['-xzf', tgzPath, '-C', extractDir]
+			: ['--no-same-owner', '-xzf', tgzPath, '-C', extractDir]
+		await defaultRunExecFile(execFileImpl, tarCmd, extractArgs, { maxBuffer: TAR_LIST_MAX_BUFFER })
+
+		const stagedPackageDir = join(extractDir, 'package')
+		const stagedManifestPath = join(stagedPackageDir, 'package.json')
+		const stagedIndexPath = join(stagedPackageDir, 'index.js')
+		const stagedCliPath = join(stagedPackageDir, 'daemon', 'cli.js')
+		if (!existsSync(stagedManifestPath) || !existsSync(stagedIndexPath) || !existsSync(stagedCliPath)) {
+			throw Object.assign(new Error('Extracted package is missing required files'), { code: 'version-mismatch' })
+		}
+		const stagedManifest = JSON.parse(readFileSync(stagedManifestPath, 'utf8'))
+		if (stagedManifest?.name !== PACKAGE || stagedManifest?.version !== targetVersion) {
+			throw Object.assign(
+				new Error(`Extracted package version mismatch (expected ${targetVersion}, got ${stagedManifest?.version ?? 'unknown'})`),
+				{ code: 'version-mismatch' },
+			)
+		}
+		await rm(tgzPath, { force: true }).catch(() => {})
+		return stagedPackageDir
+	}
+
+	async function prepareUpdate() {
+		if (updateInFlight) return { ok: false, errorCode: 'update-in-progress', error: 'Update already in progress' }
+		const meta = readInstalledPluginMeta(resolvedDir)
+		if (meta.isGitCheckout) {
+			return { ok: false, skipped: true, errorCode: 'git-checkout-protected' }
+		}
+		if (
+			!meta.version
+			|| !state.latestVersion
+			|| !state.tarballUrl
+			|| (!state.integrity && !state.shasum)
+			|| state.compatible === false
+			|| !newerVersion(state.latestVersion, meta.version)
+		) {
+			return { ok: false, skipped: true, errorCode: 'no-candidate' }
+		}
+		const targetVersion = state.latestVersion
+		if (hasValidStagedPackage(targetVersion)) {
+			setState({
+				state: 'ready',
+				stagedVersion: targetVersion,
+				stagedReady: true,
+				error: null,
+				errorCode: null,
+			})
+			return { ok: true, alreadyReady: true, version: targetVersion }
+		}
+		if (prepareInFlight && prepareTargetVersion === targetVersion) {
+			return prepareInFlight
+		}
+
+		const candidate = snapshot()
+		const task = (async () => {
+			if (!isTarballUrlAllowed(candidate.tarballUrl)) {
+				setState({
+					state: 'error',
+					tarballUrl: null,
+					integrity: null,
+					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
+					errorCode: 'tarball-url-disallowed',
+					error: 'Tarball URL is not on an allowed HTTPS registry host',
+				})
+				return { ok: false, errorCode: 'tarball-url-disallowed', error: state.error }
+			}
+
+			const runId = randomBytes(6).toString('hex')
+			const stageDir = join(getStagingParentDir(), `.narwal-plugin-staged-${targetVersion}-${runId}`)
+			setState({
+				state: 'downloading',
+				currentVersion: meta.version,
+				latestVersion: targetVersion,
+				stagedVersion: null,
+				stagedReady: false,
+				error: null,
+				errorCode: null,
+			})
+			try {
+				await cleanupStaleStagedDirs()
+				const packageDir = await downloadAndExtractToStage({
+					targetVersion,
+					tarballUrl: candidate.tarballUrl,
+					integrity: candidate.integrity,
+					shasum: candidate.shasum,
+					stageDir,
+				})
+				stagedInfo = { version: targetVersion, stageDir, packageDir }
+				setState({
+					state: 'ready',
+					currentVersion: meta.version,
+					latestVersion: targetVersion,
+					stagedVersion: targetVersion,
+					stagedReady: true,
+					error: null,
+					errorCode: null,
+				})
+				logSafely(logger, 'info', `plugin v${targetVersion} pre-downloaded and ready for instant restart`)
+				return { ok: true, ready: true, version: targetVersion }
+			} catch (error) {
+				await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+				const errorCode = typeof error?.code === 'string' && error.code ? error.code : 'download-failed'
+				const message = String(error?.message ?? error)
+				const nonRetryable = NON_RETRYABLE_ERROR_CODES.has(errorCode)
+				logSafely(logger, 'warn', `plugin pre-download failed (${errorCode}): ${message}`)
+				if (nonRetryable) {
+					setState({
+						state: 'error',
+						currentVersion: meta.version,
+						latestVersion: targetVersion,
+						tarballUrl: null,
+						integrity: null,
+						shasum: null,
+						stagedVersion: null,
+						stagedReady: false,
+						errorCode,
+						error: message,
+					})
+				} else {
+					setState({
+						state: 'available',
+						currentVersion: meta.version,
+						latestVersion: targetVersion,
+						stagedVersion: null,
+						stagedReady: false,
+						errorCode: null,
+						error: null,
+					})
+				}
+				return { ok: false, errorCode, error: message }
+			}
+		})()
+
+		prepareTargetVersion = targetVersion
+		prepareInFlight = task
+		try {
+			return await task
+		} finally {
+			if (prepareInFlight === task) {
+				prepareInFlight = null
+				prepareTargetVersion = null
+			}
+		}
+	}
+
 	async function applyUpdate() {
 		if (updateInFlight) return updateInFlight
 		const task = (async () => {
@@ -518,37 +788,47 @@ export function createPluginUpdater({
 			const hasRetryableCandidate = Boolean(
 				meta.version
 				&& state.latestVersion
-				&& state.tarballUrl
-				&& (state.integrity || state.shasum)
+				&& (state.tarballUrl || hasValidStagedPackage(state.latestVersion))
+				&& (state.integrity || state.shasum || hasValidStagedPackage(state.latestVersion))
 				&& state.compatible !== false
 				&& newerVersion(state.latestVersion, meta.version)
-				&& (state.state === 'available' || state.state === 'error'),
+				&& (state.state === 'ready' || state.state === 'available' || state.state === 'downloading' || state.state === 'error'),
 			)
 			let candidate = hasRetryableCandidate ? snapshot() : await checkForUpdate({ force: true })
 			if (candidate.state === 'up-to-date') {
 				return { ok: true, alreadyLatest: true, version: candidate.currentVersion }
 			}
-			if (candidate.state !== 'available' && !hasRetryableCandidate) {
+			if (candidate.state !== 'ready' && candidate.state !== 'available' && candidate.state !== 'downloading' && !hasRetryableCandidate) {
 				return {
 					ok: false,
 					errorCode: candidate.errorCode ?? 'update-unavailable',
 					error: candidate.error ?? 'No compatible plugin update available',
 				}
 			}
-			if (!isTarballUrlAllowed(candidate.tarballUrl)) {
+			const previousVersion = meta.version
+			const targetVersion = candidate.latestVersion
+
+			// If a background pre-download is already running for this version, wait for it instead of double-downloading.
+			if (prepareInFlight && prepareTargetVersion === targetVersion) {
+				await prepareInFlight.catch(() => {})
+				candidate = snapshot()
+			}
+
+			const usePreStaged = hasValidStagedPackage(targetVersion)
+			if (!usePreStaged && !isTarballUrlAllowed(candidate.tarballUrl)) {
 				setState({
 					state: 'error',
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					errorCode: 'tarball-url-disallowed',
 					error: 'Tarball URL is not on an allowed HTTPS registry host',
 				})
 				return { ok: false, errorCode: 'tarball-url-disallowed', error: state.error }
 			}
 
-			const previousVersion = meta.version
-			const targetVersion = candidate.latestVersion
 			const lockPath = join(dirname(resolvedDir), '.narwal-plugin-update.lock')
 			const lock = acquireSingletonLock(lockPath, { now: clock() })
 			if (!lock.ok) {
@@ -562,12 +842,10 @@ export function createPluginUpdater({
 			}
 
 			const runId = randomBytes(6).toString('hex')
-			const stageDir = stagingRoot
-				? join(resolve(stagingRoot), `.narwal-plugin-update-${runId}`)
-				: join(dirname(resolvedDir), `.narwal-plugin-update-${runId}`)
+			const stageDir = usePreStaged
+				? stagedInfo.stageDir
+				: join(getStagingParentDir(), `.narwal-plugin-update-${runId}`)
 			const backupDir = join(dirname(resolvedDir), `.narwal-plugin-backup-${runId}`)
-			const tgzPath = join(stageDir, 'pkg.tgz')
-			const extractDir = join(stageDir, 'extract')
 			let stoppedForSwap = false
 			let movedOld = false
 			let movedNew = false
@@ -580,63 +858,23 @@ export function createPluginUpdater({
 				tarballUrl: candidate.tarballUrl,
 				integrity: candidate.integrity,
 				shasum: candidate.shasum,
+				stagedVersion: usePreStaged ? targetVersion : null,
+				stagedReady: usePreStaged,
 				error: null,
 				errorCode: null,
 				isGitCheckout: false,
 			})
 
 			try {
-				const bytes = await downloadTarball(candidate.tarballUrl)
-				if (!verifyTarballIntegrity(bytes, { integrity: candidate.integrity, shasum: candidate.shasum })) {
-					throw Object.assign(new Error('Downloaded tarball integrity check failed'), { code: 'integrity-mismatch' })
-				}
-
-				await mkdir(extractDir, { recursive: true, mode: 0o700 })
-				await writeFile(tgzPath, bytes, { mode: 0o600 })
-
-				const tarCmd = resolveTarCommand(platform)
-				// Validate entry types via verbose listing: allow ONLY regular files ('-') and directories ('d').
-				const { stdout: verboseStdout } = await defaultRunExecFile(
-					execFileImpl,
-					tarCmd,
-					['-tvzf', tgzPath],
-					{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
-				)
-				const verboseLines = String(verboseStdout ?? '').split(/\r?\n/).filter(Boolean)
-				if (verboseLines.length === 0 || verboseLines.some(line => line[0] !== '-' && line[0] !== 'd')) {
-					throw Object.assign(new Error('Tarball contains disallowed non-regular entry types (symlinks/hardlinks/devices)'), { code: 'tar-entry-type-unsafe' })
-				}
-
-				const { stdout: listStdout } = await defaultRunExecFile(
-					execFileImpl,
-					tarCmd,
-					['-tzf', tgzPath],
-					{ maxBuffer: TAR_LIST_MAX_BUFFER, encoding: 'utf8' },
-				)
-				const entries = String(listStdout ?? '').split(/\r?\n/).filter(Boolean)
-				if (!validateTarEntries(entries)) {
-					throw Object.assign(new Error('Tarball contains unsafe or empty entry paths'), { code: 'tar-path-unsafe' })
-				}
-
-				const extractArgs = platform === 'win32'
-					? ['-xzf', tgzPath, '-C', extractDir]
-					: ['--no-same-owner', '-xzf', tgzPath, '-C', extractDir]
-				await defaultRunExecFile(execFileImpl, tarCmd, extractArgs, { maxBuffer: TAR_LIST_MAX_BUFFER })
-
-				const stagedPackageDir = join(extractDir, 'package')
-				const stagedManifestPath = join(stagedPackageDir, 'package.json')
-				const stagedIndexPath = join(stagedPackageDir, 'index.js')
-				const stagedCliPath = join(stagedPackageDir, 'daemon', 'cli.js')
-				if (!existsSync(stagedManifestPath) || !existsSync(stagedIndexPath) || !existsSync(stagedCliPath)) {
-					throw Object.assign(new Error('Extracted package is missing required files'), { code: 'version-mismatch' })
-				}
-				const stagedManifest = JSON.parse(readFileSync(stagedManifestPath, 'utf8'))
-				if (stagedManifest?.name !== PACKAGE || stagedManifest?.version !== targetVersion) {
-					throw Object.assign(
-						new Error(`Extracted package version mismatch (expected ${targetVersion}, got ${stagedManifest?.version ?? 'unknown'})`),
-						{ code: 'version-mismatch' },
-					)
-				}
+				const stagedPackageDir = usePreStaged
+					? stagedInfo.packageDir
+					: await downloadAndExtractToStage({
+						targetVersion,
+						tarballUrl: candidate.tarballUrl,
+						integrity: candidate.integrity,
+						shasum: candidate.shasum,
+						stageDir,
+					})
 
 				const wasRunning = Boolean(await isDshRunning())
 				if (platform === 'win32' && wasRunning) {
@@ -672,6 +910,10 @@ export function createPluginUpdater({
 					)
 				}
 
+				if (usePreStaged) {
+					stagedInfo = null
+				}
+
 				let restartErrorMessage = null
 				if (wasRunning) {
 					try {
@@ -696,6 +938,8 @@ export function createPluginUpdater({
 						tarballUrl: null,
 						integrity: null,
 						shasum: null,
+						stagedVersion: null,
+						stagedReady: false,
 						updatedAt,
 						errorCode: 'restart-failed',
 						error: `Updated to v${targetVersion}, but DSH restart failed: ${restartErrorMessage}`,
@@ -720,6 +964,8 @@ export function createPluginUpdater({
 					tarballUrl: null,
 					integrity: null,
 					shasum: null,
+					stagedVersion: null,
+					stagedReady: false,
 					updatedAt,
 					error: null,
 					errorCode: null,
@@ -739,12 +985,15 @@ export function createPluginUpdater({
 				const errorCode = typeof error?.code === 'string' && error.code ? error.code : 'apply-failed'
 				const message = String(error?.message ?? error)
 				const clearCandidate = NON_RETRYABLE_ERROR_CODES.has(errorCode)
+				if (clearCandidate && usePreStaged) {
+					stagedInfo = null
+				}
 				logSafely(logger, 'warn', `plugin update failed (${errorCode}): ${message}`)
 				setState({
 					state: 'error',
 					currentVersion: previousVersion,
 					latestVersion: targetVersion,
-					...(clearCandidate ? { tarballUrl: null, integrity: null, shasum: null } : {}),
+					...(clearCandidate ? { tarballUrl: null, integrity: null, shasum: null, stagedVersion: null, stagedReady: false } : {}),
 					...(error?.backupPath ? { backupPath: error.backupPath } : {}),
 					errorCode,
 					error: message,
@@ -757,7 +1006,9 @@ export function createPluginUpdater({
 				}
 			} finally {
 				releaseSingletonLock(lockPath)
-				await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+				if (!usePreStaged || movedNew) {
+					await rm(stageDir, { recursive: true, force: true }).catch(() => {})
+				}
 				if (movedNew || (!movedOld && existsSync(backupDir))) {
 					await rm(backupDir, { recursive: true, force: true }).catch(() => {})
 				}
@@ -775,6 +1026,7 @@ export function createPluginUpdater({
 	return {
 		snapshot,
 		checkForUpdate,
+		prepareUpdate,
 		applyUpdate,
 	}
 }

@@ -177,7 +177,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pollInFlight = false
     private var stateEpoch = 0
     private var menuIsOpen = false
-    private var actionInFlight = false
+    private var inFlightActions: Set<String> = []
     private var switchBindingsById: [String: SwitchBinding] = [:]
     private var switchIdByControl: [ObjectIdentifier: String] = [:]
 
@@ -414,7 +414,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func makeActionItem(_ model: TrayMenuItemModel) -> NSMenuItem {
         let actionName = model.action ?? ""
-        let isClickable = !actionName.isEmpty && (model.enabled ?? true) && !actionInFlight
+        let isThisActionInFlight = !actionName.isEmpty && inFlightActions.contains(actionName)
+        let isClickable = !actionName.isEmpty && (model.enabled ?? true) && !isThisActionInFlight
         let item = NSMenuItem(
             title: model.label ?? "",
             action: isClickable ? #selector(handleActionItemClicked(_:)) : nil,
@@ -439,8 +440,8 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // Avoid tearing down an open menu while the user is interacting with NSSwitch or an action.
-        if menuIsOpen && (anySwitchInFlight || actionInFlight) {
+        // Avoid tearing down an open menu while the user is interacting with NSSwitch.
+        if menuIsOpen && anySwitchInFlight {
             return
         }
         if menuIsOpen, let prev = lastAppliedModel, let prevItems = prev.items, let nextItems = model.items {
@@ -537,7 +538,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             DispatchQueue.main.async {
-                if requestEpoch != self.stateEpoch || self.anySwitchInFlight || self.actionInFlight {
+                if requestEpoch != self.stateEpoch || self.anySwitchInFlight {
                     return
                 }
                 self.consecutiveFailures = 0
@@ -594,21 +595,24 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleActionItemClicked(_ sender: NSMenuItem) {
-        guard !actionInFlight,
-              let action = sender.representedObject as? String,
-              !action.isEmpty else {
+        guard let action = sender.representedObject as? String,
+              !action.isEmpty,
+              !inFlightActions.contains(action) else {
             return
         }
-        actionInFlight = true
+        inFlightActions.insert(action)
         sender.isEnabled = false
 
         var request = URLRequest(url: ipcURL.appendingPathComponent("v1/action"))
         request.httpMethod = "POST"
-        request.timeoutInterval = (action == "apply-plugin-update") ? 90.0 : 25.0
+        request.timeoutInterval = (action == "apply-plugin-update") ? 10.0 : 25.0
         request.setValue("Bearer \(ipcToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = (action == "apply-plugin-update")
+            ? ["action": action, "async": true]
+            : ["action": action]
         request.httpBody = try? JSONSerialization.data(
-            withJSONObject: ["action": action],
+            withJSONObject: payload,
             options: []
         )
 
@@ -622,7 +626,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 fputs("narwal-tray: action \(action) failed: \(detail)\n", stderr)
             }
             DispatchQueue.main.async {
-                self.actionInFlight = false
+                self.inFlightActions.remove(action)
                 if action == "quit-daemon" && actionOK {
                     NSApp.terminate(nil)
                     return
@@ -630,6 +634,14 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.stateEpoch += 1
                 self.lastAppliedModel = nil
                 self.pollStatus()
+                if action == "apply-plugin-update" {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        self?.pollStatus()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                        self?.pollStatus()
+                    }
+                }
             }
         }.resume()
     }
