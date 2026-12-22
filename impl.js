@@ -35,6 +35,7 @@ import { TodayTokenUsage } from './token-usage.js'
 import { openQuestionEvents, watchPendingQuestions } from './user-questions.js?event-result-args'
 import { WatchCompanionManager } from './watch-companion.js'
 const SESSION_EVENTS = ['api-session/added', 'api-session/removed', 'api-session/status', 'api-session/activity', 'api-session/error']
+const PUSH_FOREGROUND_FRESH_MS = 35_000
 const PLUGIN_EVENTS = [
 	'plugin-manager/changed',
 	'plugin-manager/install-log',
@@ -460,6 +461,9 @@ class NarwalBridge {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
 			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(),
 			terminalSubscriptions: new Map(), terminalUnsubEpochs: new Map(), explicitTerminalSubs: false, connectedAt: Date.now(),
+			pushForeground: tokenRecord.pushForeground === true,
+			focusedSessionId: null,
+			pushPresenceAt: tokenRecord.pushForeground === true ? Date.now() : 0,
 		}
 		this.devices.set(sessionId, device)
 		this.refreshQuestionWatcher()
@@ -501,6 +505,22 @@ class NarwalBridge {
 		device.disposed = true
 		this.refreshQuestionWatcher()
 		try { device.socket?.close?.() } catch { /* nop */ }
+	}
+
+	phonePushPresence(pairId, now = Date.now()) {
+		if (!pairId) return { foreground: false, focusedSessionId: null }
+		let foreground = false
+		let focusedSessionId = null
+		for (const device of this.devices.values()) {
+			if (device.disposed || !device.transport || device.tokenId !== pairId || device.pushForeground !== true) continue
+			const lastSeen = Math.max(device.pushPresenceAt || 0, device.socket?.lastInboundAt || 0, device.connectedAt || 0)
+			if (now - lastSeen > PUSH_FOREGROUND_FRESH_MS) continue
+			foreground = true
+			if (typeof device.focusedSessionId === 'string' && device.focusedSessionId.length > 0) {
+				focusedSessionId = device.focusedSessionId
+			}
+		}
+		return { foreground, focusedSessionId }
 	}
 
 	setDeviceActive(device, id, active, lazyAvatar) {

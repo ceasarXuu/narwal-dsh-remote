@@ -159,9 +159,10 @@ function load(file) {
 }
 
 export class PushNotifications {
-	constructor({ ctx, directory, pairings, log }) {
+	constructor({ ctx, directory, pairings, log, presence }) {
 		this.pairings = pairings
 		this.log = log
+		this.presence = typeof presence === 'function' ? presence : null
 		this.file = join(directory, 'push-sinks-v2.json')
 		Object.assign(this, load(this.file))
 		this.activities = new Map()
@@ -247,6 +248,10 @@ export class PushNotifications {
 		const time = Date.now()
 		const sink = this.sinks.get(id)
 		if (!sink || !this.pairings().paired(id)) return
+		const phone = this.presence?.(id)
+		const phoneForeground = phone?.foreground === true
+		if (phoneForeground && phone?.focusedSessionId === payload.sessionId) return
+		const watchSuppressed = phoneForeground
 		const identity = JSON.stringify([payload.kind, payload.sessionId, payload.eventId])
 		const eventKey = derive(sink.seal, identity)
 		if (this.events.has(eventKey)) return
@@ -261,7 +266,7 @@ export class PushNotifications {
 		if (sink.previewKey) {
 			const content = previewContent(payload)
 			if (content) {
-				if (sink.watchEnabled === true) {
+				if (sink.watchEnabled === true && !watchSuppressed) {
 					watchAlert = buildWatchAlert(content)
 				}
 				preview = sealPreview(sink.previewKey, sink.binding, eventKey, content)
@@ -272,10 +277,14 @@ export class PushNotifications {
 			}
 		}
 		const baseData = { eventKey, envelope, expiresAt, ...(preview ? { preview } : {}) }
-		const data = watchAlert ? { ...baseData, watchAlert } : baseData
+		const data = {
+			...baseData,
+			...(watchSuppressed ? { watchSuppressed: true } : {}),
+			...(watchAlert ? { watchAlert } : {}),
+		}
 		let response = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, data)
-		if ((response.status === 422 || response.status === 413 || response.status === 400) && watchAlert) {
-			// Older gateways reject watchAlert or have a smaller 4 KiB body limit.
+		if ((response.status === 422 || response.status === 413 || response.status === 400) && (watchAlert || watchSuppressed)) {
+			// Older gateways reject watchAlert/watchSuppressed or have a smaller 4 KiB body limit.
 			response = await this.request(sink.url, sink.binding, '/deliveries', 'POST', sink.token, baseData)
 		}
 		if ((response.status === 422 || response.status === 413) && preview) {
@@ -355,6 +364,9 @@ export function createPushNotifications(bridge) {
 			directory: bridge.store.dir,
 			log: bridge.log,
 			pairings: () => bridge.relayV2.pairings,
+			presence: typeof bridge.phonePushPresence === 'function'
+				? id => bridge.phonePushPresence(id)
+				: undefined,
 		})
 	} catch { bridge.log.warn('Unable to initialize Narwal Push') }
 }

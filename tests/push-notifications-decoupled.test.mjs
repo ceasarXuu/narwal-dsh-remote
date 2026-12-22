@@ -296,3 +296,103 @@ test('push.deliver sends watchAlert only when previewKey is enabled and falls ba
 		assert.equal(deliveries[before + 1].watchAlert, undefined)
 	}
 })
+
+test('push.deliver suppresses Watch fan-out when phone is foreground and skips delivery for focused session', async t => {
+	const dir = mkdtempSync(join(tmpdir(), 'narwal-push-presence-'))
+	t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+	let handler = () => 202
+	const deliveries = []
+	const server = createServer(async (req, res) => {
+		let body = ''
+		for await (const chunk of req) body += chunk
+		const parsed = JSON.parse(body)
+		deliveries.push(parsed)
+		res.statusCode = handler(parsed)
+		res.end()
+	})
+	await once(server.listen(0, '127.0.0.1'), 'listening')
+	t.after(() => server.close())
+	const { port } = server.address()
+
+	let presence = { foreground: false, focusedSessionId: null }
+	const push = createPushNotifications({
+		ctx: { get: () => null },
+		store: { dir },
+		log: { warn() {} },
+		relayV2: { pairings: { paired: id => id === 'pair-1', list: () => [{ id: 'pair-1', phoneKey: 'k' }] } },
+		phonePushPresence: () => presence,
+	})
+	t.after(() => push.close())
+
+	const device = { tokenId: 'pair-1', transport: 'lan', peer: {}, active: true }
+	const sink = {
+		url: `http://127.0.0.1:${port}`,
+		binding: 'a'.repeat(32),
+		token: 'b'.repeat(64),
+		seal: 'c'.repeat(64),
+		previewKey: 'd'.repeat(64),
+		watchEnabled: true,
+	}
+	assert.equal(push.handle(device, 'setPushSink', { sink }), true)
+
+	// 1. Phone foreground viewing the exact same session -> skip delivery completely (0 HTTP calls).
+	presence = { foreground: true, focusedSessionId: 's-focused' }
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's-focused',
+		eventId: 'e-focused',
+		sessionTitle: 'Reading Now',
+		preview: 'Already read',
+	})
+	assert.equal(deliveries.length, 0)
+
+	// 2. Phone foreground viewing a different session -> send watchSuppressed: true, omit watchAlert, keep preview.
+	presence = { foreground: true, focusedSessionId: 'other-session' }
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's-other',
+		eventId: 'e-fg-other',
+		sessionTitle: 'Other Chat',
+		preview: 'Done',
+	})
+	assert.equal(deliveries.length, 1)
+	assert.equal(deliveries[0].watchSuppressed, true)
+	assert.equal(deliveries[0].watchAlert, undefined)
+	assert.ok(deliveries[0].preview)
+
+	// 3. Phone background / locked / stale -> omit watchSuppressed and include watchAlert.
+	presence = { foreground: false, focusedSessionId: null }
+	await push.deliver('pair-1', {
+		kind: 'task-complete',
+		sessionId: 's-other',
+		eventId: 'e-bg',
+		sessionTitle: 'Background Chat',
+		preview: 'Done while locked',
+	})
+	assert.equal(deliveries.length, 2)
+	assert.equal(deliveries[1].watchSuppressed, undefined)
+	assert.deepEqual(deliveries[1].watchAlert, {
+		title: 'Background Chat',
+		body: 'Done while locked',
+	})
+
+	// 4. Older gateway rejecting watchSuppressed with 422/400 falls back to baseData.
+	presence = { foreground: true, focusedSessionId: null }
+	for (const rejectCode of [422, 400]) {
+		const before = deliveries.length
+		handler = parsed => (parsed.watchSuppressed ? rejectCode : 202)
+		await push.deliver('pair-1', {
+			kind: 'task-complete',
+			sessionId: 's-fallback',
+			eventId: `e-fb-${rejectCode}`,
+			sessionTitle: 'Fallback',
+			preview: 'Body',
+		})
+		assert.equal(deliveries.length, before + 2)
+		assert.equal(deliveries[before].watchSuppressed, true)
+		assert.equal(deliveries[before + 1].watchSuppressed, undefined)
+		assert.equal(deliveries[before + 1].watchAlert, undefined)
+		assert.ok(deliveries[before + 1].preview)
+	}
+})

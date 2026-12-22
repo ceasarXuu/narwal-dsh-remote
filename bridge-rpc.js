@@ -165,6 +165,19 @@ export function handleDeviceFrame(bridge, device, text) {
 			.then(reply, () => reply(false))
 		return
 	}
+	if (ns === 'narwal' && method === 'setPushPresence' && request?.stream !== true) {
+		device.pushForeground = args.foreground === true
+		device.focusedSessionId = device.pushForeground && typeof args.focusedSessionId === 'string' && args.focusedSessionId.trim()
+			? args.focusedSessionId.trim().slice(0, 512)
+			: null
+		device.pushPresenceAt = Date.now()
+		bridge.send(
+			device,
+			{ id, ok: true, value: { foreground: device.pushForeground, focusedSessionId: device.focusedSessionId } },
+			{ unary: true, compress: false },
+		)
+		return
+	}
 	if (((ns === 'narwal' && (method === 'billing.prepareRoute' || method === 'prepareRoute'))
 		|| (ns === 'narwal.billing' && method === 'prepareRoute')) && request?.stream !== true) {
 		const sendDirect = frame => {

@@ -103,6 +103,7 @@ export class RelaySecureSocket extends EventEmitter {
 		this.outboundBytes = 0
 		this.nextSend = 0
 		this.lastWasCompact = false
+		this.lastInboundAt = Date.now()
 		this.closed = false
 	}
 
@@ -139,6 +140,7 @@ export class RelaySecureSocket extends EventEmitter {
 		this.fragmentCompressed = null
 		const message = compressedFlag ? decompressMessage(payload) : payload
 		const value = JSON.parse(message.toString('utf8'))
+		this.lastInboundAt = Date.now()
 		if (value?.type === 'ping' && Number.isSafeInteger(value.id) && value.id >= 0) {
 			this.send(JSON.stringify({ type: 'pong', id: value.id }))
 			return
@@ -173,6 +175,7 @@ export class RelaySecureSocket extends EventEmitter {
 		 */
 		if (body.length === 1) {
 			if (body[0] !== COMPACT_PING_OPCODE) return
+			this.lastInboundAt = Date.now()
 			sendProtected(this.noise, this.session, this.socket,
 				Buffer.from([LIVENESS_FLAG, COMPACT_PONG_OPCODE]))
 			return
@@ -186,6 +189,7 @@ export class RelaySecureSocket extends EventEmitter {
 		let value
 		try { value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) } catch { return }
 		if (value?.type !== 'ping' || !Number.isSafeInteger(value.id) || value.id < 0) return
+		this.lastInboundAt = Date.now()
 		const pong = Buffer.concat([Buffer.from([LIVENESS_FLAG]), Buffer.from(JSON.stringify({ type: 'pong', id: value.id }))])
 		sendProtected(this.noise, this.session, this.socket, pong)
 	}
