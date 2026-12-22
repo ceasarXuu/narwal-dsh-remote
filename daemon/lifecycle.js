@@ -70,7 +70,11 @@ export function isCleanExit({
 	}
 	if (cleanMarker && CLEAN_SHUTDOWN_KINDS.has(cleanMarker.kind)) {
 		const markerAge = now - Number(cleanMarker.atMs ?? 0)
-		const pidMatches = cleanMarker.pid === null || cleanMarker.pid === undefined || pid === null || cleanMarker.pid === pid
+		const pidMatches = cleanMarker.pid === null
+			|| cleanMarker.pid === undefined
+			|| pid === null
+			|| cleanMarker.pid === pid
+			|| (cleanMarker.kind === 'plugin-dispose' && cleanMarker.ppid === pid)
 		const isFresh = Number.isFinite(markerAge) && markerAge <= markerTtlMs
 		if (pidMatches && isFresh) {
 			return { clean: true, reason: `shutdown-marker:${cleanMarker.kind}` }

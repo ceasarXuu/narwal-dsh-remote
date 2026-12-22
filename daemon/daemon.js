@@ -224,6 +224,13 @@ export class NarwalDaemon {
 				this.logger.info(`cleared expired plugin-dispose marker (pid=${marker.pid ?? 'unknown'}, age=${ageMs}ms)`)
 				return null
 			}
+			if (expectedPid && marker.pid && marker.pid !== expectedPid) {
+				const statusPid = readJsonSafe(this.paths.pluginStatusFile)?.pid
+				const matchesWorker = (marker.ppid && marker.ppid === expectedPid) || (statusPid && statusPid === marker.pid)
+				if (!matchesWorker) return null
+				return { ...marker, pid: expectedPid, workerPid: marker.pid }
+			}
+			return marker
 		}
 		if (expectedPid && marker.pid && marker.pid !== expectedPid) {
 			return null

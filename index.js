@@ -81,7 +81,7 @@ function writePluginDisposeMarker(reason = 'cordis-dispose') {
 		const now = Date.now()
 		writeFileSync(
 			join(daemonDir, 'shutdown-marker.json'),
-			JSON.stringify({ kind: 'plugin-dispose', pid: process.pid, reason, at: new Date(now).toISOString(), atMs: now }, null, 2),
+			JSON.stringify({ kind: 'plugin-dispose', pid: process.pid, ppid: process.ppid ?? null, reason, at: new Date(now).toISOString(), atMs: now }, null, 2),
 			{ encoding: 'utf8', mode: 0o600 },
 		)
 	} catch { /* shutdown marker must not block plugin teardown */ }
@@ -490,8 +490,14 @@ export async function apply(ctx, config) {
 		}
 	}
 
+	const onProcessExit = code => {
+		if (code === 0 && !stopped) writePluginDisposeMarker('process-exit-0')
+	}
+	process.once('exit', onProcessExit)
+
 	return async () => {
 		stopped = true
+		process.removeListener('exit', onProcessExit)
 		writePluginDisposeMarker('cordis-dispose')
 		clearTimeout(debounce)
 		scheduler?.disarm()

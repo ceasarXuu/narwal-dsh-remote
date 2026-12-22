@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readdirSync, statSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, statSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -118,6 +118,20 @@ test('lifecycle: clean user quit, clean marker, and exit code 0 never auto-resta
 		code: 1,
 		pid: 1234,
 		cleanMarker: { kind: 'user-quit', pid: 9999, atMs: now - 1_000 },
+		now,
+	}).clean, false)
+
+	// Electron multi-process: plugin-dispose from Cordis worker whose ppid matches main DSH pid counts as clean.
+	assert.equal(isCleanExit({
+		code: null,
+		pid: 12076,
+		cleanMarker: { kind: 'plugin-dispose', pid: 30104, ppid: 12076, atMs: now - 2_000 },
+		now,
+	}).clean, true)
+	assert.equal(isCleanExit({
+		code: null,
+		pid: 12076,
+		cleanMarker: { kind: 'plugin-dispose', pid: 30104, ppid: 99999, atMs: now - 2_000 },
 		now,
 	}).clean, false)
 	assert.equal(isCleanExit({
@@ -1696,4 +1710,58 @@ test('bridge-panel /daemon enforces localWebPanel, supports GET/start/stop, and 
 	assert.equal(sFail.json.ok, false)
 	assert.equal(sFail.json.error, 'daemon-start-failed')
 	assert.deepEqual(calls, ['status', 'start', 'status', 'stop', 'start'])
+})
+
+test('NarwalDaemon: Electron multi-process plugin-dispose marker suppresses auto-restart on clean quit', async t => {
+	const dir = makeTempDir(t, 'narwal-electron-quit-')
+	const paths = makePaths(dir)
+	let clockMs = 2_000_000
+	let dshRunning = true
+	let launches = 0
+	const mainPid = 12076
+	const workerPid = 30104
+
+	mkdirSync(paths.pluginStatusDir, { recursive: true })
+	writeFileSync(paths.pluginStatusFile, JSON.stringify({ ok: true, version: '0.6.28', pid: workerPid }), 'utf8')
+
+	const daemon = new NarwalDaemon({
+		paths,
+		enableTray: false,
+		enableStandby: false,
+		enableSleepGuard: false,
+		enableWakeWatchdog: false,
+		enableAutoUpdateCheck: false,
+		launchOnBoot: false,
+		pollIntervalMs: 60_000,
+		clock: () => clockMs,
+		launcher: {
+			probeProcess: async () => ({ running: dshRunning, pid: dshRunning ? mainPid : null, source: 'fake' }),
+			probeHealth: async () => ({ healthy: dshRunning, reachable: dshRunning, port: 48317, deviceCount: 0, devices: [] }),
+			launchDsh: async () => { launches += 1; dshRunning = true; return { ok: true, pid: mainPid } },
+			openDsh: async () => ({ ok: true }),
+			stopDsh: async () => ({ ok: true }),
+			isPidAlive: () => false,
+		},
+	})
+	t.after(() => daemon.stop({ writeMarker: false }))
+
+	await daemon.start()
+	assert.equal(daemon.lifecycle.snapshot(clockMs).state, DAEMON_STATES.RUNNING)
+
+	// Simulate user closing Electron DSH: main PID 12076 exits and Cordis child worker PID 30104 writes plugin-dispose.
+	dshRunning = false
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: workerPid, ppid: 99999, now: clockMs })
+	const decisionByStatus = await daemon.tick()
+	assert.equal(decisionByStatus.action, 'stay-stopped', 'must honor plugin-dispose matching status.json worker pid')
+	assert.equal(daemon.lifecycle.snapshot(clockMs).state, DAEMON_STATES.DSH_STOPPED_CLEAN)
+	assert.equal(launches, 0, 'must NOT auto-restart DSH after clean Electron quit')
+
+	// Unrelated stale worker marker (neither ppid nor status.json pid matches) must NOT suppress crash recovery.
+	dshRunning = true
+	await daemon.tick()
+	dshRunning = false
+	clockMs += 1_000
+	writeShutdownMarker(paths.shutdownMarkerFile, { kind: 'plugin-dispose', pid: 44444, ppid: 55555, now: clockMs })
+	const decisionCrash = await daemon.tick()
+	assert.equal(decisionCrash.action, 'schedule-restart', 'unrelated stale marker must still allow crash recovery')
 })
