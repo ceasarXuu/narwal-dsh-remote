@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
@@ -63,6 +64,49 @@ export function resolveDaemonPaths({ env = process.env, home = homedir() } = {})
 		logFile: join(daemonHome, 'daemon.log'),
 		binDir: join(daemonHome, 'bin'),
 	}
+}
+
+/**
+ * Resolve candidate Narwal server data directories for a given `profileDir`.
+ * Supports:
+ * 1. Explicit profile home (e.g. `~/.dsh/profiles/desktop` -> `.../narwal-server`)
+ * 2. DSH root home with default `desktop` profile (`~/.dsh/profiles/desktop/narwal-server`)
+ * 3. Any other DSH profile under `~/.dsh/profiles/<name>/narwal-server` (sorted)
+ * 4. Legacy / fixture layout where `relay-v2/` sits directly under `profileDir`
+ */
+export function resolveProfileDataDirs(profileDir) {
+	if (!profileDir || typeof profileDir !== 'string') return []
+	const seen = new Set()
+	const dirs = []
+	const pushIfDir = (candidate) => {
+		if (!candidate || seen.has(candidate)) return
+		try {
+			if (!existsSync(candidate) || !statSync(candidate).isDirectory()) return
+		} catch {
+			return
+		}
+		seen.add(candidate)
+		dirs.push(candidate)
+	}
+
+	pushIfDir(join(profileDir, 'narwal-server'))
+	pushIfDir(join(profileDir, 'profiles', 'desktop', 'narwal-server'))
+
+	const profilesDir = join(profileDir, 'profiles')
+	try {
+		if (existsSync(profilesDir) && statSync(profilesDir).isDirectory()) {
+			const entries = readdirSync(profilesDir, { withFileTypes: true })
+				.filter(entry => entry.isDirectory() && entry.name !== 'desktop')
+				.map(entry => entry.name)
+				.sort()
+			for (const name of entries) {
+				pushIfDir(join(profilesDir, name, 'narwal-server'))
+			}
+		}
+	} catch { /* ignore unreadable profiles dir */ }
+
+	pushIfDir(profileDir)
+	return dirs
 }
 
 export function ensureDir(dir, mode = 0o700) {

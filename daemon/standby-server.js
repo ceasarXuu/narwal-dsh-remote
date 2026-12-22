@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { DEFAULT_BRIDGE_PORT } from './dsh-launcher.js'
-import { readJsonSafe } from './paths.js'
+import { readJsonSafe, resolveProfileDataDirs } from './paths.js'
 
 export const STANDBY_MAX_SKEW_MS = 60_000
 
@@ -73,42 +73,50 @@ function verifyV2Hmac({ headers, method, path, profileDir, now }) {
 		return { attempted: true, ok: false, reason: 'invalid-signature' }
 	}
 
-	const pairings = readJsonSafe(join(profileDir, 'relay-v2', 'pairings.json'))
-	const records = Array.isArray(pairings?.records) ? pairings.records : []
-	const record = records.find(item => item && typeof item.id === 'string' && item.id === pairId)
-	if (!record) {
-		return { attempted: true, ok: false, reason: 'unknown-pair-id' }
-	}
-	// Fail-closed: only completed v2 pairings with a 64-char hex X25519 phoneKey may wake.
-	if (typeof record.phoneKey !== 'string' || !HEX_64_RE.test(record.phoneKey)) {
-		return { attempted: true, ok: false, reason: 'pairing-unclaimed' }
-	}
-	const desktopPrivateKey = pairings?.identity?.privateKey
-	if (typeof desktopPrivateKey !== 'string' || !HEX_64_RE.test(desktopPrivateKey)) {
-		return { attempted: true, ok: false, reason: 'identity-key-unavailable' }
-	}
+	const dataDirs = resolveProfileDataDirs(profileDir)
+	let lastReason = null
+	for (const dataDir of dataDirs) {
+		const pairings = readJsonSafe(join(dataDir, 'relay-v2', 'pairings.json'))
+		const records = Array.isArray(pairings?.records) ? pairings.records : []
+		const record = records.find(item => item && typeof item.id === 'string' && item.id === pairId)
+		if (!record) continue
 
-	let wakeKey = null
-	try {
-		wakeKey = deriveV2WakeKey({
-			desktopPrivateKeyHex: desktopPrivateKey,
-			phonePublicKeyHex: record.phoneKey,
-			pairId,
-		})
-	} catch {
-		return { attempted: true, ok: false, reason: 'key-derivation-failed' }
-	}
-	if (!wakeKey) {
-		return { attempted: true, ok: false, reason: 'invalid-shared-secret' }
-	}
+		// Fail-closed: only completed v2 pairings with a 64-char hex X25519 phoneKey may wake.
+		if (typeof record.phoneKey !== 'string' || !HEX_64_RE.test(record.phoneKey)) {
+			lastReason = 'pairing-unclaimed'
+			continue
+		}
+		const desktopPrivateKey = pairings?.identity?.privateKey
+		if (typeof desktopPrivateKey !== 'string' || !HEX_64_RE.test(desktopPrivateKey)) {
+			lastReason = 'identity-key-unavailable'
+			continue
+		}
 
-	const message = `${pairId}\n${rawTs}\n${String(method || 'POST').toUpperCase()}\n${path}`
-	const expectedBuf = createHmac('sha256', wakeKey).update(message).digest()
-	const actualBuf = Buffer.from(sig, 'hex')
-	if (!safeEqualBytes(actualBuf, expectedBuf)) {
-		return { attempted: true, ok: false, reason: 'signature-mismatch' }
+		let wakeKey = null
+		try {
+			wakeKey = deriveV2WakeKey({
+				desktopPrivateKeyHex: desktopPrivateKey,
+				phonePublicKeyHex: record.phoneKey,
+				pairId,
+			})
+		} catch {
+			lastReason = 'key-derivation-failed'
+			continue
+		}
+		if (!wakeKey) {
+			lastReason = 'invalid-shared-secret'
+			continue
+		}
+
+		const message = `${pairId}\n${rawTs}\n${String(method || 'POST').toUpperCase()}\n${path}`
+		const expectedBuf = createHmac('sha256', wakeKey).update(message).digest()
+		const actualBuf = Buffer.from(sig, 'hex')
+		if (safeEqualBytes(actualBuf, expectedBuf)) {
+			return { attempted: true, ok: true, auth: 'v2-hmac', pairId }
+		}
+		lastReason = 'signature-mismatch'
 	}
-	return { attempted: true, ok: true, auth: 'v2-hmac', pairId }
+	return { attempted: true, ok: false, reason: lastReason ?? 'unknown-pair-id' }
 }
 
 function verifyV1Bearer({ headers, profileDir }) {
@@ -119,15 +127,17 @@ function verifyV1Bearer({ headers, profileDir }) {
 	const providedBuf = Buffer.from(match[1], 'utf8')
 	if (providedBuf.length === 0) return { attempted: true, ok: false, reason: 'empty-token' }
 
-	const data = readJsonSafe(join(profileDir, 'narwal-server', 'tokens.json'))
-	const tokens = Array.isArray(data?.tokens) ? data.tokens : []
-	for (const entry of tokens) {
-		if (!entry || typeof entry.secret !== 'string' || !entry.secret) continue
-		// Strictly accept completed v1 pairings only (deviceId must be present).
-		if (typeof entry.deviceId !== 'string' || entry.deviceId.length === 0) continue
-		const expectedBuf = Buffer.from(entry.secret, 'utf8')
-		if (safeEqualBytes(providedBuf, expectedBuf)) {
-			return { attempted: true, ok: true, auth: 'v1-bearer', tokenId: entry.id ?? null }
+	for (const dataDir of resolveProfileDataDirs(profileDir)) {
+		const data = readJsonSafe(join(dataDir, 'tokens.json'))
+		const tokens = Array.isArray(data?.tokens) ? data.tokens : []
+		for (const entry of tokens) {
+			if (!entry || typeof entry.secret !== 'string' || !entry.secret) continue
+			// Strictly accept completed v1 pairings only (deviceId must be present).
+			if (typeof entry.deviceId !== 'string' || entry.deviceId.length === 0) continue
+			const expectedBuf = Buffer.from(entry.secret, 'utf8')
+			if (safeEqualBytes(providedBuf, expectedBuf)) {
+				return { attempted: true, ok: true, auth: 'v1-bearer', tokenId: entry.id ?? null }
+			}
 		}
 	}
 	return { attempted: true, ok: false, reason: 'invalid-token' }

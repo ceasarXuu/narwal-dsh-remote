@@ -14,7 +14,7 @@ import { probePluginHealth, readPersistedPairedDevices } from '../daemon/dsh-lau
 import { createIpcClient } from '../daemon/ipc.js'
 import { DAEMON_STATES } from '../daemon/lifecycle.js'
 import { createRelayStandby, readActiveRelayStandbyTargets } from '../daemon/relay-standby.js'
-import { createStandbyServer } from '../daemon/standby-server.js'
+import { createStandbyServer, verifyStandbyWakeAuth } from '../daemon/standby-server.js'
 import {
 	SUPPORTED_TRAY_LOCALES,
 	buildTrayModel,
@@ -821,4 +821,125 @@ test('tray-windows.ps1 parses with zero syntax errors under Windows PowerShell',
 	].join('; ')
 	const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' })
 	assert.match(output, /PS1_PARSE_OK/)
+})
+
+test('daemon resolves DSH desktop and custom profile narwal-server dirs for v2/v1 wake auth, relay standby, and paired devices', t => {
+	const rootDir = makeTempDir(t, 'narwal-dsh-root-')
+	const desktopDataDir = join(rootDir, 'profiles', 'desktop', 'narwal-server')
+	const workDataDir = join(rootDir, 'profiles', 'work', 'narwal-server')
+	const desktop = generateX25519HexPair()
+	const phone = generateX25519HexPair()
+	const wrongPhone = generateX25519HexPair()
+	const v1Secret = 'desktop-profile-v1-secret-987654'
+	const nowMs = 1_700_000_000_000
+	const ts = String(Math.floor(nowMs / 1000))
+
+	writeJson(join(desktopDataDir, 'relay-v2', 'pairings.json'), {
+		format: 3,
+		identity: { privateKey: desktop.privateKey, publicKey: desktop.publicKey },
+		records: [
+			{ id: 'win-pair-001', label: 'iPhone 14', phoneKey: phone.publicKey },
+		],
+	})
+	writeJson(join(desktopDataDir, 'tokens.json'), {
+		tokens: [
+			{ id: 'win-v1-001', label: 'Legacy iPad', deviceId: '11111111-1111-1111-1111-111111111111', secret: v1Secret },
+		],
+	})
+	writeJson(join(desktopDataDir, 'relay-v2', 'access-v1.json'), {
+		format: 1,
+		policy: { enabled: true, defaultAllowRelay: true },
+		accountsByOrigin: {
+			'https://astropath.work': {
+				ownerId: 'owner-d',
+				relayDesktopId: 'desk-d',
+				desktopToken: 'tok-desktop-active',
+			},
+		},
+		accessRoutes: {
+			r1: {
+				origin: 'https://astropath.work',
+				routeId: 'route-win-1',
+				ownerId: 'owner-d',
+				relayDesktopId: 'desk-d',
+				remoteState: 'active',
+				expiresAt: nowMs + 60_000,
+			},
+		},
+	})
+	writeJson(join(workDataDir, 'relay-v2', 'pairings.json'), {
+		format: 3,
+		identity: { privateKey: desktop.privateKey, publicKey: desktop.publicKey },
+		records: [
+			{ id: 'work-pair-002', label: 'Work iPhone', phoneKey: phone.publicKey },
+		],
+	})
+
+	// v2 HMAC wake auth against root ~/.dsh
+	const goodHeaders = {
+		'x-narwal-pair-id': 'win-pair-001',
+		'x-narwal-ts': ts,
+		'x-narwal-sig': signV2({
+			pairId: 'win-pair-001',
+			phonePrivateKeyHex: phone.privateKey,
+			desktopPublicKeyHex: desktop.publicKey,
+			ts,
+		}),
+	}
+	assert.deepEqual(
+		verifyStandbyWakeAuth({ headers: goodHeaders, method: 'POST', path: '/daemon/wake', profileDir: rootDir, now: nowMs }),
+		{ attempted: true, ok: true, auth: 'v2-hmac', pairId: 'win-pair-001' },
+	)
+
+	// Wrong signature and unknown pairId remain fail-closed
+	const badHeaders = {
+		'x-narwal-pair-id': 'win-pair-001',
+		'x-narwal-ts': ts,
+		'x-narwal-sig': signV2({
+			pairId: 'win-pair-001',
+			phonePrivateKeyHex: wrongPhone.privateKey,
+			desktopPublicKeyHex: desktop.publicKey,
+			ts,
+		}),
+	}
+	assert.equal(
+		verifyStandbyWakeAuth({ headers: badHeaders, method: 'POST', path: '/daemon/wake', profileDir: rootDir, now: nowMs }).ok,
+		false,
+	)
+	const unknownHeaders = {
+		'x-narwal-pair-id': 'missing-pair-999',
+		'x-narwal-ts': ts,
+		'x-narwal-sig': signV2({
+			pairId: 'missing-pair-999',
+			phonePrivateKeyHex: phone.privateKey,
+			desktopPublicKeyHex: desktop.publicKey,
+			ts,
+		}),
+	}
+	assert.equal(
+		verifyStandbyWakeAuth({ headers: unknownHeaders, method: 'POST', path: '/daemon/wake', profileDir: rootDir, now: nowMs }).ok,
+		false,
+	)
+
+	// v1 Bearer auth against profiles/desktop/narwal-server/tokens.json
+	assert.deepEqual(
+		verifyStandbyWakeAuth({ headers: { authorization: `Bearer ${v1Secret}` }, profileDir: rootDir, now: nowMs }),
+		{ attempted: true, ok: true, auth: 'v1-bearer', tokenId: 'win-v1-001' },
+	)
+
+	// Relay standby targets from profiles/desktop/narwal-server/relay-v2/access-v1.json
+	assert.deepEqual(readActiveRelayStandbyTargets(rootDir, { now: nowMs }), [
+		{ origin: 'https://astropath.work', routeId: 'route-win-1', desktopToken: 'tok-desktop-active' },
+	])
+
+	// Paired devices across desktop + custom work profiles
+	const devices = readPersistedPairedDevices(rootDir)
+	assert.deepEqual(
+		devices.map(d => ({ id: d.id, label: d.label })),
+		[
+			{ id: 'win-pair-001', label: 'iPhone 14' },
+			{ id: 'work-pair-002', label: 'Work iPhone' },
+			{ id: 'win-v1-001', label: 'Legacy iPad' },
+		],
+	)
 })

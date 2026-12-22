@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { readJsonSafe } from './paths.js'
+import { readJsonSafe, resolveProfileDataDirs } from './paths.js'
 
 export const DEFAULT_STANDBY_WAIT_MS = 25_000
 export const DEFAULT_BACKOFF_MIN_MS = 2_000
@@ -42,39 +42,41 @@ function sendWakeAckBestEffort({ fetchImpl, endpoint, target, wakeId, logger, ti
  */
 export function readActiveRelayStandbyTargets(profileDir, { now = Date.now() } = {}) {
 	if (!profileDir || typeof profileDir !== 'string') return []
-	const state = readJsonSafe(join(profileDir, 'relay-v2', 'access-v1.json'))
-	if (!state || typeof state !== 'object') return []
-	if (state.policy?.enabled === false) return []
-
-	const accountsByOrigin = (state.accountsByOrigin && typeof state.accountsByOrigin === 'object')
-		? state.accountsByOrigin
-		: {}
-	const accessRoutes = (state.accessRoutes && typeof state.accessRoutes === 'object')
-		? state.accessRoutes
-		: {}
-
 	const seen = new Set()
 	const targets = []
-	for (const route of Object.values(accessRoutes)) {
-		if (!route || typeof route !== 'object') continue
-		if (route.remoteState !== 'active') continue
-		if (typeof route.origin !== 'string' || !route.origin) continue
-		if (typeof route.routeId !== 'string' || !route.routeId) continue
-		if (Number.isFinite(route.expiresAt) && route.expiresAt <= now) continue
+	for (const dataDir of resolveProfileDataDirs(profileDir)) {
+		const state = readJsonSafe(join(dataDir, 'relay-v2', 'access-v1.json'))
+		if (!state || typeof state !== 'object') continue
+		if (state.policy?.enabled === false) continue
 
-		const account = accountsByOrigin[route.origin]
-		if (!account || typeof account !== 'object') continue
-		if (typeof account.desktopToken !== 'string' || !account.desktopToken.trim()) continue
-		if (account.ownerId !== route.ownerId || account.relayDesktopId !== route.relayDesktopId) continue
+		const accountsByOrigin = (state.accountsByOrigin && typeof state.accountsByOrigin === 'object')
+			? state.accountsByOrigin
+			: {}
+		const accessRoutes = (state.accessRoutes && typeof state.accessRoutes === 'object')
+			? state.accessRoutes
+			: {}
 
-		const key = `${route.origin}\n${route.routeId}`
-		if (seen.has(key)) continue
-		seen.add(key)
-		targets.push({
-			origin: route.origin.replace(/\/$/, ''),
-			routeId: route.routeId,
-			desktopToken: account.desktopToken.trim(),
-		})
+		for (const route of Object.values(accessRoutes)) {
+			if (!route || typeof route !== 'object') continue
+			if (route.remoteState !== 'active') continue
+			if (typeof route.origin !== 'string' || !route.origin) continue
+			if (typeof route.routeId !== 'string' || !route.routeId) continue
+			if (Number.isFinite(route.expiresAt) && route.expiresAt <= now) continue
+
+			const account = accountsByOrigin[route.origin]
+			if (!account || typeof account !== 'object') continue
+			if (typeof account.desktopToken !== 'string' || !account.desktopToken.trim()) continue
+			if (account.ownerId !== route.ownerId || account.relayDesktopId !== route.relayDesktopId) continue
+
+			const key = `${route.origin}\n${route.routeId}`
+			if (seen.has(key)) continue
+			seen.add(key)
+			targets.push({
+				origin: route.origin.replace(/\/$/, ''),
+				routeId: route.routeId,
+				desktopToken: account.desktopToken.trim(),
+			})
+		}
 	}
 	return targets
 }

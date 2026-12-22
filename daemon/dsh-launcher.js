@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
-import { readJsonSafe, writeShutdownMarker } from './paths.js'
+import { readJsonSafe, resolveProfileDataDirs, writeShutdownMarker } from './paths.js'
 
 export const DEFAULT_BRIDGE_PORT = 48317
 export const MAC_DSH_BUNDLE_ID = 'com.deepseek.dsh'
@@ -318,21 +318,26 @@ export function readPersistedPairedDevices(profileDir) {
 		})
 	}
 
-	const pairings = readJsonSafe(join(profileDir, 'relay-v2', 'pairings.json'))
-	if (Array.isArray(pairings?.records)) {
-		for (const record of pairings.records) {
-			if (!record || typeof record !== 'object') continue
-			if (typeof record.phoneKey !== 'string' || !record.phoneKey) continue
-			pushOffline(record.id, record.label)
+	const dataDirs = resolveProfileDataDirs(profileDir)
+	for (const dataDir of dataDirs) {
+		const pairings = readJsonSafe(join(dataDir, 'relay-v2', 'pairings.json'))
+		if (Array.isArray(pairings?.records)) {
+			for (const record of pairings.records) {
+				if (!record || typeof record !== 'object') continue
+				if (typeof record.phoneKey !== 'string' || !record.phoneKey) continue
+				pushOffline(record.id, record.label)
+			}
 		}
 	}
 
-	const tokenData = readJsonSafe(join(profileDir, 'narwal-server', 'tokens.json'))
-	if (Array.isArray(tokenData?.tokens)) {
-		for (const token of tokenData.tokens) {
-			if (!token || typeof token !== 'object') continue
-			if (typeof token.deviceId !== 'string' || !token.deviceId) continue
-			pushOffline(token.id, token.label)
+	for (const dataDir of dataDirs) {
+		const tokenData = readJsonSafe(join(dataDir, 'tokens.json'))
+		if (Array.isArray(tokenData?.tokens)) {
+			for (const token of tokenData.tokens) {
+				if (!token || typeof token !== 'object') continue
+				if (typeof token.deviceId !== 'string' || !token.deviceId) continue
+				pushOffline(token.id, token.label)
+			}
 		}
 	}
 
