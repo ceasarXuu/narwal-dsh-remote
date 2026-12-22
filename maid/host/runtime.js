@@ -84,14 +84,14 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     const session = sessionArg ?? ctx.sessions.get(main)
     if (!session) return false
     const botName = desiredMainTitle()
-    const rename = ctx.get?.('sessionTitle')?.rename
-    if (typeof rename !== 'function') return false
+    const sessionTitle = ctx.get?.('sessionTitle')
+    if (typeof sessionTitle?.rename !== 'function') return false
     let currentTitle
     try {
       currentTitle = ctx.get?.('sessionProjections')?.snapshot?.(session, ['title'])?.values?.title
     } catch { /* Proceed to rename if projection snapshot is unavailable. */ }
     if (currentTitle === botName) return false
-    rename(session, botName)
+    sessionTitle.rename(session, botName)
     await ctx.sessions.flush(session).catch(() => {})
     return true
   }
