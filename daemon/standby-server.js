@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DEFAULT_BRIDGE_PORT } from './dsh-launcher.js'
 import { readJsonSafe, resolveProfileDataDirs } from './paths.js'
 
-export const STANDBY_MAX_SKEW_MS = 60_000
+export const STANDBY_MAX_SKEW_MS = 5 * 60_000
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i
 const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex')

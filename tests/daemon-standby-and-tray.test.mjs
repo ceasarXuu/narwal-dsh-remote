@@ -14,7 +14,7 @@ import { probePluginHealth, readPersistedPairedDevices } from '../daemon/dsh-lau
 import { createIpcClient } from '../daemon/ipc.js'
 import { DAEMON_STATES } from '../daemon/lifecycle.js'
 import { createRelayStandby, readActiveRelayStandbyTargets } from '../daemon/relay-standby.js'
-import { createStandbyServer, verifyStandbyWakeAuth } from '../daemon/standby-server.js'
+import { STANDBY_MAX_SKEW_MS, createStandbyServer, verifyStandbyWakeAuth } from '../daemon/standby-server.js'
 import {
 	SUPPORTED_TRAY_LOCALES,
 	buildTrayModel,
@@ -378,8 +378,8 @@ test('standby-server: serves /daemon/status, enforces X25519 ECDH v2 & completed
 		},
 	})).status, 401)
 
-	// Expired v2 timestamp (> 60s skew) -> 401
-	const staleTs = String(nowMs - 61_000)
+	// Expired v2 timestamp (> STANDBY_MAX_SKEW_MS skew) -> 401
+	const staleTs = String(nowMs - (STANDBY_MAX_SKEW_MS + 1_000))
 	assert.equal((await fetch(`${base}/daemon/wake`, {
 		method: 'POST',
 		headers: {
@@ -875,7 +875,7 @@ test('daemon resolves DSH desktop and custom profile narwal-server dirs for v2/v
 		],
 	})
 
-	// v2 HMAC wake auth against root ~/.dsh
+	// v2 HMAC wake auth against root ~/.dsh (including 90s clock drift tolerated by 5m skew window)
 	const goodHeaders = {
 		'x-narwal-pair-id': 'win-pair-001',
 		'x-narwal-ts': ts,
@@ -888,6 +888,21 @@ test('daemon resolves DSH desktop and custom profile narwal-server dirs for v2/v
 	}
 	assert.deepEqual(
 		verifyStandbyWakeAuth({ headers: goodHeaders, method: 'POST', path: '/daemon/wake', profileDir: rootDir, now: nowMs }),
+		{ attempted: true, ok: true, auth: 'v2-hmac', pairId: 'win-pair-001' },
+	)
+	const driftedTs = String(Math.floor((nowMs - 90_000) / 1000))
+	const driftedHeaders = {
+		'x-narwal-pair-id': 'win-pair-001',
+		'x-narwal-ts': driftedTs,
+		'x-narwal-sig': signV2({
+			pairId: 'win-pair-001',
+			phonePrivateKeyHex: phone.privateKey,
+			desktopPublicKeyHex: desktop.publicKey,
+			ts: driftedTs,
+		}),
+	}
+	assert.deepEqual(
+		verifyStandbyWakeAuth({ headers: driftedHeaders, method: 'POST', path: '/daemon/wake', profileDir: rootDir, now: nowMs }),
 		{ attempted: true, ok: true, auth: 'v2-hmac', pairId: 'win-pair-001' },
 	)
 
