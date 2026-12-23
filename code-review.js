@@ -56,6 +56,7 @@ const KNOWN_FORGE_ERRORS = new Set([
 	'forgePanel/branch-exists',
 	'forgePanel/session-started',
 	'forgePanel/no-worktree',
+	'forgePanel/restore-failed',
 	'forgePanel/not-a-checkout',
 	'forgePanel/base-missing',
 	'forgePanel/head-missing',
@@ -270,6 +271,16 @@ function normalizeQuery(args) {
 	}
 }
 
+function isWorktreeUiUnavailable(error) {
+	if (isMethodNotFoundError(error)) return true
+	const code = typeof error?.code === 'string' ? error.code : ''
+	if (code === 'gateway/unknown-namespace' || code === 'gateway/unknown-method') {
+		return true
+	}
+	const message = typeof error?.message === 'string' ? error.message : ''
+	return /\bworktreeUi\b[^\n]*(?:not\s+found|unknown|unavailable|not\s+registered)/i.test(message)
+}
+
 function isUnavailableError(error) {
 	if (isMethodNotFoundError(error)) return true
 	const code = typeof error?.code === 'string' ? error.code : ''
@@ -277,13 +288,23 @@ function isUnavailableError(error) {
 		return true
 	}
 	const message = typeof error?.message === 'string' ? error.message : ''
-	return /\bforgePanel\b[^\n]*(?:not\s+found|unknown|unavailable|not\s+registered)/i.test(message)
+	return /\b(?:forgePanel|worktreeUi)\b[^\n]*(?:not\s+found|unknown|unavailable|not\s+registered)/i.test(message)
 }
 
 function normalizeForgeError(error) {
 	const code = typeof error?.code === 'string' ? error.code : ''
 	if (KNOWN_FORGE_ERRORS.has(code) || code === 'narwal/bad-request') {
 		return codeReviewError(code, error?.message ?? '代码审查请求失败。', error?.details ?? {})
+	}
+	if (code.startsWith('worktreeUi/')) {
+		const mapped = `forgePanel/${code.slice('worktreeUi/'.length)}`
+		if (KNOWN_FORGE_ERRORS.has(mapped)) {
+			const baseDetails = error?.details && typeof error.details === 'object' ? error.details : {}
+			return codeReviewError(mapped, error?.message ?? '工作树操作失败。', {
+				...baseDetails,
+				causeCode: code,
+			})
+		}
 	}
 	return codeReviewError('narwal/code-review', error?.message ?? '桌面端无法读取代码审查数据。', {
 		causeCode: code || 'unknown',
@@ -364,6 +385,21 @@ function invokeForge(deps, peer, method, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
 		deps.invoke({ namespace: 'forgePanel', method, args, peer }),
 		timeoutMs,
 	)
+}
+
+async function invokeWorktree(deps, peer, method, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
+	if (typeof deps?.invoke !== 'function') {
+		throw codeReviewError('narwal/bridge', 'invoke() bridge not wired')
+	}
+	try {
+		return await withTimeout(
+			deps.invoke({ namespace: 'worktreeUi', method, args, peer }),
+			timeoutMs,
+		)
+	} catch (error) {
+		if (!isWorktreeUiUnavailable(error)) throw error
+		return await invokeForge(deps, peer, method, args, timeoutMs)
+	}
 }
 
 function normalizeSummary(item) {
@@ -708,7 +744,7 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 					throw codeReviewError('narwal/bad-request', '无效的分支搜索关键字。', { field: 'query' })
 				}
 				const query = typeof args?.query === 'string' ? args.query : ''
-				const result = await invokeForge(deps, peer, 'worktreeBases', { sessionId, query }, timeoutMs)
+				const result = await invokeWorktree(deps, peer, 'worktreeBases', { sessionId, query }, timeoutMs)
 				return { kind: 'ok', result: result ?? null }
 			}
 			case 'requestWorktree': {
@@ -719,7 +755,7 @@ export async function handleCodeReviewRpc({ ctx, deps, peer, method, args = {}, 
 				const name = args?.name === null || args?.name === undefined
 					? null
 					: requireNonEmptyString(args.name, 'name', 256)
-				const result = await invokeForge(deps, peer, 'requestWorktree', { sessionId, from, name }, timeoutMs)
+				const result = await invokeWorktree(deps, peer, 'requestWorktree', { sessionId, from, name }, timeoutMs)
 				return { kind: 'ok', result: result ?? null }
 			}
 			default:

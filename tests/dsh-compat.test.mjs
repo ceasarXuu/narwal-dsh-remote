@@ -278,10 +278,10 @@ test('DSH <= 0.2.0 floor self-check: boots degraded upgrade-notice mode and retu
 test('DSH 0.3.0-rc.1 compatibility: manifest range, catalog shim, tools.getAll, and sessionProjections.getProjectionsFromCache', async () => {
 	const { readFileSync } = await import('node:fs')
 	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-	assert.equal(pkg.engines.dsh, '>=0.2.1-rc.1 <0.4.0-0')
-	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.1-rc.1 <0.4.0-0')
-	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-storage-domain'], '>=0.2.1-rc.1 <0.4.0-0')
-	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-deepseek-auth'], '>=0.2.1-rc.1 <0.4.0-0')
+	assert.equal(pkg.engines.dsh, '>=0.2.1-rc.1 <0.5.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.1-rc.1 <0.5.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-storage-domain'], '>=0.2.1-rc.1 <0.5.0-0')
+	assert.equal(pkg.peerDependencies['@deepseek-ai/dsh-deepseek-auth'], '>=0.2.1-rc.1 <0.5.0-0')
 
 	const { isHostFloorCompatible, probeDshCapabilities } = await import('../dsh-compat.js')
 	const { handleDeviceFrame } = await import('../bridge-rpc.js')

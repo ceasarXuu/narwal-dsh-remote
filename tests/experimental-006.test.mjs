@@ -355,7 +355,11 @@ test('#5 code-review: trackCodeReview uses sessionId, all 8 new write/worktree a
 	const prUrl = 'https://github.com/acme/web/pull/42'
 	const deps = {
 		invoke: async ({ namespace, method, args }) => {
-			assert.equal(namespace, 'forgePanel')
+			if (method === 'worktreeBases' || method === 'requestWorktree') {
+				assert.equal(namespace, 'worktreeUi')
+			} else {
+				assert.equal(namespace, 'forgePanel')
+			}
 			calls.push({ method, args })
 			if (method === 'localDiff') {
 				return {

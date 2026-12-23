@@ -74,6 +74,17 @@ export function createWorkspaceBranchIndex(options = {}) {
   let lastError = null
 
   /** Workspace id → directory, in registry order; empty without a registry. */
+  function resolveWorkspaceDirectory(registry, workspace) {
+    if (!workspace || typeof workspace !== 'object') return ''
+    if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId) {
+      try {
+        const dir = registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+        if (typeof dir === 'string' && dir) return dir
+      } catch { /* fall back to legacy workspace.path */ }
+    }
+    return typeof workspace.path === 'string' ? workspace.path : ''
+  }
+
   function workspacesNow() {
     const registry = getRegistry()
     if (registry === null || registry === undefined || typeof registry.list !== 'function') return []
@@ -86,7 +97,7 @@ export function createWorkspaceBranchIndex(options = {}) {
     const result = []
     for (const entity of Array.isArray(list) ? list : []) {
       const id = typeof entity?.id === 'string' ? entity.id : ''
-      const path = typeof entity?.path === 'string' ? entity.path : ''
+      const path = resolveWorkspaceDirectory(registry, entity)
       if (id === '' || path === '') continue
       result.push({ id, path })
     }

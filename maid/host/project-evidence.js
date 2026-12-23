@@ -20,6 +20,17 @@ function compact(value, limit = maxText) {
     : ''
 }
 
+function resolveWorkspaceDirectory(registry, workspace) {
+  if (!workspace || typeof workspace !== 'object') return ''
+  if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId) {
+    try {
+      const dir = registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+      if (typeof dir === 'string' && dir) return dir
+    } catch { /* fall back to legacy workspace.path */ }
+  }
+  return typeof workspace.path === 'string' ? workspace.path : ''
+}
+
 function contentText(content) {
   let text = ''
   for (const block of content ?? []) {
@@ -54,13 +65,14 @@ async function git(path, args, signal) {
   }
 }
 
-async function gitSource(workspace, signal) {
-  const result = await git(workspace.path, ['rev-parse', '--show-toplevel', '--verify', 'HEAD'], signal)
+async function gitSource(workspacePath, signal) {
+  if (!workspacePath) return undefined
+  const result = await git(workspacePath, ['rev-parse', '--show-toplevel', '--verify', 'HEAD'], signal)
   const [root, head] = result?.split(/\r?\n/) ?? []
   if (!root || !OID.test(head ?? '')) return undefined
-  const [repoRoot, registeredRoot] = await Promise.all([realpath(root), realpath(workspace.path)])
+  const [repoRoot, registeredRoot] = await Promise.all([realpath(root), realpath(workspacePath)])
   if (repoRoot !== registeredRoot) return undefined
-  return { id: 'git', kind: 'git', title: '本地版本', revision: head, path: workspace.path }
+  return { id: 'git', kind: 'git', title: '本地版本', revision: head, path: workspacePath }
 }
 
 function taskSource(task) {
@@ -205,8 +217,9 @@ export function createProjectEvidence(ctx, store) {
     const projects = []
     for (const workspace of workspaces) {
       signal?.throwIfAborted()
+      const workspacePath = resolveWorkspaceDirectory(ctx.workspaceRegistry, workspace)
       const sources = tasks.filter(task => task.workspaceId === workspace.id).map(taskSource)
-      const version = await gitSource(workspace, signal).catch(error => {
+      const version = await gitSource(workspacePath, signal).catch(error => {
         signal?.throwIfAborted()
         ctx.logger?.warn('Narwal 无法读取项目版本：' + error.message)
       })
@@ -219,7 +232,7 @@ export function createProjectEvidence(ctx, store) {
         })
         if (source) sources.push(source)
       }
-      projects.push({ id: workspace.id, title: workspace.title || workspace.path, path: workspace.path, sources })
+      projects.push({ id: workspace.id, title: workspace.title || workspacePath || workspace.id, path: workspacePath, sources })
     }
     return projects
   }

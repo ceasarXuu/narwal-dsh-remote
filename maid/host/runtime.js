@@ -16,6 +16,17 @@ const addNotice = (task, kind, text) => {
   task.notices.push({ id: randomUUID(), at: now(), text, taskId: task.id, kind })
 }
 
+function resolveWorkspaceDirectory(registry, workspace) {
+  if (!workspace || typeof workspace !== 'object') return ''
+  if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId) {
+    try {
+      const dir = registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+      if (typeof dir === 'string' && dir) return dir
+    } catch { /* fall back to legacy workspace.path */ }
+  }
+  return typeof workspace.path === 'string' ? workspace.path : ''
+}
+
 export function createRuntime(ctx, { store, persona, memory, profile }) {
   const main = store.read().sessionId
   const closing = new AbortController()
@@ -36,7 +47,10 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
   }
 
   function workspaces() {
-    return ctx.workspaceRegistry.list().map(item => ({ id: item.id, title: item.title || item.path }))
+    return ctx.workspaceRegistry.list().map(item => ({
+      id: item.id,
+      title: item.title || resolveWorkspaceDirectory(ctx.workspaceRegistry, item) || item.id,
+    }))
   }
 
   function belongs(id) {

@@ -1453,12 +1453,25 @@ export function apply(ctx, config) {
     logFault,
   })
   /** Workspace id → its registered directory, for the auto-bind route. */
+  const resolveWorkspaceDirectory = (registry, workspace) => {
+    if (!workspace || typeof workspace !== 'object') return ''
+    if (typeof workspace.defaultEnvironmentId === 'string' && workspace.defaultEnvironmentId) {
+      try {
+        const dir = registry?.environments?.mainDirectory?.(workspace.defaultEnvironmentId)
+        if (typeof dir === 'string' && dir) return dir
+      } catch { /* fall back to legacy workspace.path */ }
+    }
+    return typeof workspace.path === 'string' ? workspace.path : ''
+  }
   const resolveWorkspacePath = (workspaceId) => {
     const registry = serviceOf(ctx, 'workspaceRegistry')
     if (registry === null || registry === undefined || typeof registry.list !== 'function') return null
     try {
       for (const entity of registry.list() ?? []) {
-        if (entity?.id === workspaceId && typeof entity.path === 'string') return entity.path
+        if (entity?.id === workspaceId) {
+          const dir = resolveWorkspaceDirectory(registry, entity)
+          if (dir) return dir
+        }
       }
     } catch (error) {
       logFault(error)
@@ -1488,8 +1501,8 @@ export function apply(ctx, config) {
             let entries = []
             try {
               entries = (registry.list() ?? [])
-                .map(entity => ({ id: entity?.id, path: entity?.path }))
-                .filter(entry => typeof entry.id === 'string' && typeof entry.path === 'string')
+                .map(entity => ({ id: entity?.id, path: resolveWorkspaceDirectory(registry, entity) }))
+                .filter(entry => typeof entry.id === 'string' && entry.id !== '' && typeof entry.path === 'string' && entry.path !== '')
             } catch (error) {
               logFault(error)
               return
