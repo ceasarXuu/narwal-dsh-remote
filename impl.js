@@ -137,9 +137,50 @@ class NarwalBridge {
 		this.maidRequests = new Set()
 		this.stopping = false
 		this.fanoutOffs = []
-		this.watchPendingQuestions = watchPendingQuestions(ctx.get?.('typertGateway') ?? null, sessionId => {
-			sendLegacyNotice(this, { kind: 'agent-question', sessionId, ...notificationTitles(ctx, sessionId) })
+		this._hostIncompatibleOverride = undefined
+		this._maidIncompatibleOverride = undefined
+		this._hostInjectDispose = null
+		this._hostReadyHandled = false
+		Object.defineProperties(this, {
+			hostIncompatible: {
+				enumerable: true,
+				configurable: true,
+				get: () => (this._hostIncompatibleOverride !== undefined
+					? this._hostIncompatibleOverride
+					: !isHostFloorCompatible(this.ctx)),
+				set: (value) => {
+					this._hostIncompatibleOverride = value
+				},
+			},
+			maidIncompatible: {
+				enumerable: true,
+				configurable: true,
+				get: () => (this._maidIncompatibleOverride !== undefined
+					? this._maidIncompatibleOverride
+					: (!this.ctx.get?.('maidConversation') || !hasMaidSessionServices(this.ctx))),
+				set: (value) => {
+					this._maidIncompatibleOverride = value
+				},
+			},
 		})
+		this._watchGateway = null
+		this._watchPendingQuestions = null
+		this.watchPendingQuestions = (enabled) => {
+			if (!enabled) {
+				this._watchPendingQuestions?.(false)
+				return
+			}
+			const gateway = this.ctx.get?.('typertGateway') ?? null
+			if (!gateway) return
+			if (this._watchGateway !== gateway) {
+				this._watchPendingQuestions?.(false)
+				this._watchGateway = gateway
+				this._watchPendingQuestions = watchPendingQuestions(gateway, sessionId => {
+					sendLegacyNotice(this, { kind: 'agent-question', sessionId, ...notificationTitles(this.ctx, sessionId) })
+				})
+			}
+			this._watchPendingQuestions?.(true)
+		}
 	}
 
 	startRelayDialer(relay) {
@@ -281,6 +322,20 @@ class NarwalBridge {
 	disposeAll() {
 		if (this.stopping) return this.stopTask
 		this.stopping = true
+		let stopHostInject
+		if (this._hostInjectDispose) {
+			const disposeHostInject = this._hostInjectDispose
+			this._hostInjectDispose = null
+			stopHostInject = (async () => {
+				try {
+					if (typeof disposeHostInject === 'function') await disposeHostInject()
+					else if (typeof disposeHostInject?.dispose === 'function') {
+						await disposeHostInject.dispose()
+						await disposeHostInject.await?.().catch(() => {})
+					}
+				} catch { /* ignore */ }
+			})()
+		}
 		closeAllLocalWeb(this)
 		this.watchPendingQuestions(false)
 		this.push?.close()
@@ -314,6 +369,7 @@ class NarwalBridge {
 			this.attachmentUploads.close(),
 			this.artifacts.close(),
 			this.remoteTerminal.close(),
+			...(stopHostInject ? [stopHostInject] : []),
 			...this.maidRequests,
 		])
 			.then(([server, _meters, uploads, artifacts, terminal]) => {
@@ -580,16 +636,24 @@ async function build(ctx, config, runtime) {
 	try {
 		ctx.logger('narwal-server').info('token store: %s (%d tokens)', store.file, store.memory.length)
 	} catch { /* logger unavailable */ }
-	const connection = ctx.get?.('connection') ?? null
-	const gateway = ctx.get?.('typertGateway') ?? null
-	const questionRpc = connection?.createSharedFetchHandler?.('/api')
+	const getConnection = () => ctx.get?.('connection') ?? null
+	const getGateway = () => ctx.get?.('typertGateway') ?? null
+	const questionRpcCache = new WeakMap()
+	const getQuestionRpc = () => {
+		const conn = getConnection()
+		if (!conn || (typeof conn !== 'object' && typeof conn !== 'function')) return undefined
+		if (questionRpcCache.has(conn)) return questionRpcCache.get(conn)
+		const rpc = conn.createSharedFetchHandler?.('/api')
+		if (rpc != null) questionRpcCache.set(conn, rpc)
+		return rpc
+	}
 	const bridge = new NarwalBridge(ctx, config, {
 		WS: wsMod.WebSocket,
 		WebSocketServer: wsMod.WebSocketServer,
-		createPeer: (o) => connection?.createPeer?.(o) ?? null,
-		invoke: (request) => gateway?.invoke?.(request),
-		stream: (request) => gateway?.stream?.(request),
-		openQuestionEvents: (device) => openQuestionEvents(gateway, questionRpc, device),
+		createPeer: (o) => getConnection()?.createPeer?.(o) ?? null,
+		invoke: (request) => getGateway()?.invoke?.(request),
+		stream: (request) => getGateway()?.stream?.(request),
+		openQuestionEvents: (device) => openQuestionEvents(getGateway(), getQuestionRpc(), device),
 		githubProjectsInstaller: createGitHubProjectsInstaller(() => ctx.get('pluginManager')), store,
 	})
 	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
@@ -597,8 +661,6 @@ async function build(ctx, config, runtime) {
 	bridge.hostManagedUpdates = Boolean(runtime.hostManagedUpdates ?? runtime.updates?.snapshot?.()?.hostManaged)
 	bridge.dshVersion = runtime.dshVersion ?? detectDshVersion(ctx)
 	bridge.pluginVersion = runtime.version ?? null
-	bridge.hostIncompatible = !isHostFloorCompatible(ctx)
-	bridge.maidIncompatible = !ctx.get?.('maidConversation') || !hasMaidSessionServices(ctx)
 	if (bridge.hostIncompatible) {
 		ctx.logger?.('narwal-server')?.warn?.(
 			'DeepSeek Harness host %s is below minimum required version %s (missing createPeer/typertGateway.invoke); running in degraded upgrade-notice mode',
@@ -612,6 +674,42 @@ async function build(ctx, config, runtime) {
 		await Promise.race([detectDefaultName, new Promise(resolve => setTimeout(resolve, 800))])
 		bridge.relayV2 = await loadRelayV2(bridge, runtime.bundledNoiseDirectory, runtime.requireNative, runtime.relayUpgradeOptions)
 		await bridge.start()
+		if (!bridge.stopping && !bridge._hostReadyHandled && typeof ctx.inject === 'function' && bridge.hostIncompatible) {
+			let disposeHandle
+			const onHostReady = () => {
+				if (bridge._hostReadyHandled || bridge.stopping || bridge.hostIncompatible) return
+				bridge._hostReadyHandled = true
+				const toDispose = disposeHandle ?? bridge._hostInjectDispose
+				bridge._hostInjectDispose = null
+				if (toDispose) {
+					try {
+						if (typeof toDispose === 'function') void toDispose()
+						else if (typeof toDispose?.dispose === 'function') void Promise.resolve(toDispose.dispose()).catch(() => {})
+					} catch { /* ignore */ }
+				}
+				ctx.logger?.('narwal-server')?.info?.(
+					'DeepSeek Harness host %s services (connection/typertGateway) are now ready; clearing degraded mode',
+					bridge.dshVersion ?? 'unknown',
+				)
+				bridge.refreshQuestionWatcher()
+				for (const device of [...bridge.devices.values()]) {
+					if (device.disposed || device.peer) continue
+					try {
+						device.socket?.close?.(4000, 'host-ready')
+					} catch { /* closing */ }
+				}
+			}
+			try {
+				disposeHandle = ctx.inject(['connection', 'typertGateway'], onHostReady)
+				if (!bridge._hostReadyHandled) {
+					bridge._hostInjectDispose = disposeHandle ?? null
+				} else if (typeof disposeHandle === 'function') {
+					try { void disposeHandle() } catch { /* ignore */ }
+				} else if (typeof disposeHandle?.dispose === 'function') {
+					try { void Promise.resolve(disposeHandle.dispose()).catch(() => {}) } catch { /* ignore */ }
+				}
+			} catch { /* ignore */ }
+		}
 		/*
 		 * 拨号必须晚于迁移：`loadRelayV2` 已经通过 `RelayV2.open` 把旧 profile 的 format 2
 		 * 原子迁移成 format 3 并重开 store，这里再读到的记录才不是迁移前快照。access

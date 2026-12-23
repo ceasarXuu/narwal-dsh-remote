@@ -614,3 +614,165 @@ test('DSH 0.3.0 staggered boot: Maid waits for sessionController and injects all
 	assert.equal(typeof prepared.sessionId, 'string')
 	assert.ok(prepared.sessionId.length > 0)
 })
+
+test('DSH 0.2.2-rc.5 staggered boot: dynamically resolves connection/typertGateway, clears hostIncompatible, and closes degraded sockets', async t => {
+	const ws = await import('ws')
+	const { start, helloCapabilities } = await import('../impl.js')
+	const port = await freePort()
+
+	const services = new Map([
+		['dshVersion', '0.2.2-rc.5'],
+		['profileContext', { dir: PROFILE_HOME }],
+		['webServer', { register: () => () => {}, port: 3000 }],
+	])
+	const injectHandlers = []
+	let disposedInjects = 0
+	const ctx = {
+		get: key => services.get(key),
+		on: () => () => {},
+		logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+		inject(deps, cb) {
+			if (Array.isArray(deps) && deps.includes('connection') && deps.includes('typertGateway')) {
+				injectHandlers.push(cb)
+			}
+			return {
+				dispose: async () => { disposedInjects += 1 },
+				await: async () => {},
+			}
+		},
+	}
+
+	const handle = await start(ctx, { port }, { ws, maid: null, version: '0.6.31', updates: null })
+	t.after(() => handle.stop())
+
+	// Initially degraded because connection and typertGateway have not mounted yet
+	assert.equal(handle.bridge.hostIncompatible, true)
+	assert.equal(helloCapabilities(handle.bridge, 'direct').hostIncompatible, true)
+	assert.equal(handle.bridge.deps.createPeer({}), null)
+	assert.equal(handle.bridge.deps.invoke({ namespace: 'session', method: 'list' }), undefined)
+	assert.equal(injectHandlers.length, 1, 'should register one-shot inject for connection/typertGateway')
+
+	// Track a degraded socket (no peer) and a healthy socket (with peer)
+	const degradedCloses = []
+	const healthyCloses = []
+	handle.bridge.devices.set('dev-degraded', {
+		sessionId: 'dev-degraded',
+		tokenId: 'tok-1',
+		transport: 'direct',
+		peer: null,
+		disposed: false,
+		active: true,
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		socket: { close: (code, reason) => degradedCloses.push({ code, reason }) },
+	})
+	handle.bridge.devices.set('dev-healthy', {
+		sessionId: 'dev-healthy',
+		tokenId: 'tok-2',
+		transport: 'direct',
+		peer: { dispose() {} },
+		disposed: false,
+		active: true,
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		socket: { close: (code, reason) => healthyCloses.push({ code, reason }) },
+	})
+
+	// Mount connection and typertGateway late (staggered boot)
+	let sharedFetchCalls = 0
+	let watchPolls = 0
+	const fakePeer = { id: 'peer-live', dispose() {} }
+	const fakeQuestionRpc = { fetch: async () => ({ ok: true }) }
+	const fakeConnection = {
+		createPeer: () => fakePeer,
+		createSharedFetchHandler: () => {
+			sharedFetchCalls += 1
+			return fakeQuestionRpc
+		},
+	}
+	const fakeStream = { stream: true }
+	const fakeGateway = {
+		invoke: async req => ({ invoked: `${req.namespace}/${req.method}` }),
+		stream: () => fakeStream,
+		getPendingRemoteEvents: () => {
+			watchPolls += 1
+			return []
+		},
+		wireStream: { open: async () => (async function* () {})() },
+	}
+	services.set('connection', fakeConnection)
+	services.set('typertGateway', fakeGateway)
+
+	// Live getter immediately reflects newly mounted services
+	assert.equal(handle.bridge.hostIncompatible, false)
+	assert.equal(helloCapabilities(handle.bridge, 'direct').hostIncompatible, undefined)
+	assert.equal(handle.bridge.deps.createPeer({}), fakePeer)
+	assert.deepEqual(await handle.bridge.deps.invoke({ namespace: 'session', method: 'list' }), { invoked: 'session/list' })
+	assert.equal(handle.bridge.deps.stream({}), fakeStream)
+
+	// openQuestionEvents caches questionRpc per connection object in WeakMap
+	const qDeviceA = { peer: fakePeer, tokenId: 'tok-a' }
+	const qDeviceB = { peer: fakePeer, tokenId: 'tok-b' }
+	const evA = handle.bridge.deps.openQuestionEvents(qDeviceA)
+	const evB = handle.bridge.deps.openQuestionEvents(qDeviceB)
+	assert.equal(sharedFetchCalls, 1)
+	evA.dispose()
+	evB.dispose()
+
+	// Fire inject callback once -> logs recovery, disposes inject handle, kicks only !device.peer sockets
+	injectHandlers[0]()
+	assert.equal(disposedInjects, 1)
+	assert.deepEqual(degradedCloses, [{ code: 4000, reason: 'host-ready' }])
+	assert.deepEqual(healthyCloses, [])
+
+	// Second invocation is a no-op (one-shot guard)
+	injectHandlers[0]()
+	assert.deepEqual(degradedCloses, [{ code: 4000, reason: 'host-ready' }])
+
+	// Override setter still works for tests that assign hostIncompatible directly
+	handle.bridge.hostIncompatible = true
+	assert.equal(handle.bridge.hostIncompatible, true)
+	handle.bridge.hostIncompatible = false
+	assert.equal(handle.bridge.hostIncompatible, false)
+	assert.equal(watchPolls, 0)
+
+	// Stopping guard: if bridge is stopping when inject callback fires, sockets are not closed
+	const port2 = await freePort()
+	const services2 = new Map([
+		['dshVersion', '0.2.2-rc.5'],
+		['profileContext', { dir: PROFILE_HOME }],
+		['webServer', { register: () => () => {}, port: 3000 }],
+	])
+	const injectHandlers2 = []
+	const ctx2 = {
+		get: key => services2.get(key),
+		on: () => () => {},
+		logger: () => ({ info() {}, warn() {}, error() {}, debug() {} }),
+		inject(deps, cb) {
+			if (Array.isArray(deps) && deps.includes('connection') && deps.includes('typertGateway')) {
+				injectHandlers2.push(cb)
+			}
+			return { dispose: async () => {}, await: async () => {} }
+		},
+	}
+	const handle2 = await start(ctx2, { port: port2 }, { ws, maid: null, version: '0.6.31', updates: null })
+	const stopCloses = []
+	handle2.bridge.devices.set('dev-stop', {
+		sessionId: 'dev-stop',
+		tokenId: 'tok-stop',
+		transport: 'direct',
+		peer: null,
+		disposed: false,
+		active: true,
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		socket: { close: (code, reason) => stopCloses.push({ code, reason }) },
+	})
+	handle2.bridge.stopping = true
+	services2.set('connection', fakeConnection)
+	services2.set('typertGateway', fakeGateway)
+	injectHandlers2[0]()
+	assert.deepEqual(stopCloses, [])
+	handle2.bridge.stopping = false
+	await handle2.stop()
+})
