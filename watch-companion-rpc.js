@@ -1,6 +1,7 @@
 // Least-privilege Watch RPC dispatch (Issue #35 Stage 3).
 // Matches NarwalWatchApp.swift (Snapshot, WatchMessage, applyRelayMessages, sendReply)
 // and DSH session/page address schema ({ kind: 'session', sessionId } / subagent).
+import { invokeSessionPageCompat } from './dsh-compat.js'
 import { QuickReplyHandler } from './quick-reply.js'
 import { projectTranscriptPage } from './session-transcript.js'
 
@@ -271,11 +272,8 @@ export async function handleWatchAction({
 		const { peer, dispose } = acquirePeer(bridge, pairId)
 		if (!peer) return { action, ok: false, error: 'watch_unavailable', ...reqTag }
 		try {
-			const page = await bridge.deps.invoke({
-				namespace: 'session',
-				method: 'page',
-				args: { request: { address: buildWatchSessionAddress(sessionId, parentSessionId), maxMessages } },
-				peer,
+			const page = await invokeSessionPageCompat(bridge, peer, {
+				request: { address: buildWatchSessionAddress(sessionId, parentSessionId), maxMessages },
 			})
 			const normalized = normalizeWatchMessages(page, maxMessages)
 			return { action, ok: true, sessionId, scope, ...normalized, ...reqTag }

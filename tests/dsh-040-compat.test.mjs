@@ -3,9 +3,12 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { handleCodeReviewRpc } from '../code-review.js'
+import { handleDeviceFrame } from '../bridge-rpc.js'
+import { invokeSessionPageCompat, isMethodNotFoundError } from '../dsh-compat.js'
 import { createWorkspaceBranchIndex } from '../github-projects/branch-index.js'
 import { createProjectEvidence } from '../maid/host/project-evidence.js'
 import { createRuntime } from '../maid/host/runtime.js'
+import { handleWatchAction } from '../watch-companion-rpc.js'
 
 function makeError(code, message) {
 	const err = new Error(message)
@@ -13,9 +16,9 @@ function makeError(code, message) {
 	return err
 }
 
-test('package.json declares 0.6.31 and DSH <0.5.0-0 range for 0.4.0-alpha.1', () => {
+test('package.json declares 0.6.32 and DSH <0.5.0-0 range for 0.4.0-alpha.1', () => {
 	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-	assert.equal(pkg.version, '0.6.31')
+	assert.equal(pkg.version, '0.6.32')
 	assert.equal(pkg.engines?.dsh, '>=0.2.1-rc.1 <0.5.0-0')
 	for (const dep of [
 		'@deepseek-ai/dsh-deepseek-auth',
@@ -198,4 +201,117 @@ test('github-projects branch-index resolves workspace directories from DSH 0.4.0
 	assert.equal(snap.workspaces['w-v4']?.path, '/repo/v4-app')
 	assert.equal(snap.workspaces['w-v3']?.branch, 'dev')
 	assert.equal(snap.workspaces['w-v3']?.path, '/repo/v3-app')
+})
+
+test('isMethodNotFoundError recognizes DSH gateway unavailable codes', () => {
+	assert.equal(isMethodNotFoundError(makeError('gateway/invocation-unavailable', 'no active Remote method exports this endpoint')), true)
+	assert.equal(isMethodNotFoundError(makeError('gateway/method-unavailable', 'method missing')), true)
+	assert.equal(isMethodNotFoundError(makeError('gateway/definition-unavailable', 'def missing')), true)
+	assert.equal(isMethodNotFoundError(makeError('gateway/lookup-not-found', 'lookup missing')), true)
+	assert.equal(isMethodNotFoundError(makeError('session/not-found', 'session missing')), false)
+})
+
+test('invokeSessionPageCompat routes session/page to session/events on DSH 0.4.x and caches selection', async () => {
+	// 1. Unknown version falls back on gateway/invocation-unavailable and caches 'events'
+	const fallbackCalls = []
+	const bridgeFallback = {
+		deps: {
+			invoke: async req => {
+				fallbackCalls.push(`${req.namespace}/${req.method}`)
+				if (req.method === 'page') throw makeError('gateway/invocation-unavailable', 'no active Remote method exports this endpoint')
+				return { cursor: 5, records: [] }
+			},
+		},
+	}
+	assert.deepEqual(await invokeSessionPageCompat(bridgeFallback, 'p1', { request: { address: { kind: 'session', sessionId: 's1' } } }), { cursor: 5, records: [] })
+	assert.deepEqual(await invokeSessionPageCompat(bridgeFallback, 'p1', { request: { address: { kind: 'session', sessionId: 's1' } } }), { cursor: 5, records: [] })
+	assert.equal(bridgeFallback._sessionPageMethod, 'events')
+	assert.deepEqual(fallbackCalls, ['session/page', 'session/events', 'session/events'])
+
+	// 2. DSH 0.4.0-alpha.1 calls session/events directly on first attempt
+	const v4Calls = []
+	const bridgeV4 = {
+		dshVersion: '0.4.0-alpha.1',
+		deps: {
+			invoke: async req => {
+				v4Calls.push(`${req.namespace}/${req.method}`)
+				return { cursor: 9, records: [] }
+			},
+		},
+	}
+	assert.deepEqual(await invokeSessionPageCompat(bridgeV4, 'p2', { request: {} }), { cursor: 9, records: [] })
+	assert.deepEqual(v4Calls, ['session/events'])
+
+	// 3. DSH 0.3.0-rc.5 stays on session/page
+	const v3Calls = []
+	const bridgeV3 = {
+		dshVersion: '0.3.0-rc.5',
+		deps: {
+			invoke: async req => {
+				v3Calls.push(`${req.namespace}/${req.method}`)
+				return { cursor: 3, records: [] }
+			},
+		},
+	}
+	assert.deepEqual(await invokeSessionPageCompat(bridgeV3, 'p3', { request: {} }), { cursor: 3, records: [] })
+	assert.deepEqual(v3Calls, ['session/page'])
+})
+
+test('bridge-rpc and watch-companion-rpc handle session/page on DSH 0.4.0-alpha.1 exporting only session/events', async () => {
+	const seen = []
+	const sampleRecords = [
+		{ type: 'event', event: { seq: 1, type: 'user/message', time: 100, data: { content: [{ type: 'text', text: 'hi' }] } } },
+		{ type: 'event', event: { seq: 2, type: 'assistant/message', time: 200, data: { message: { content: [{ type: 'text', text: 'hello' }] } } } },
+	]
+	const bridge = {
+		dshVersion: '0.4.0-alpha.1',
+		stopping: false,
+		ctx: {},
+		deps: {
+			createPeer: () => ({ principal: { kind: 'owner' }, dispose() {} }),
+			invoke: async req => {
+				seen.push(`${req.namespace}/${req.method}`)
+				if (req.namespace === 'session' && req.method === 'page') {
+					throw makeError('gateway/invocation-unavailable', 'no active Remote method exports this endpoint')
+				}
+				if (req.namespace === 'session' && req.method === 'events') {
+					return { cursor: 2, records: sampleRecords }
+				}
+				throw new Error(`unexpected ${req.namespace}/${req.method}`)
+			},
+		},
+		send(dev, payload) { dev.sent.push(payload) },
+	}
+	const device = {
+		active: true,
+		disposed: false,
+		peer: { principal: { kind: 'owner' } },
+		tokenId: 't1',
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		socket: { readyState: 1, send(raw) { device.sent.push(JSON.parse(raw)) } },
+		sent: [],
+	}
+	// Raw session/page
+	handleDeviceFrame(bridge, device, JSON.stringify({ id: 'r1', ns: 'session', method: 'page', args: { request: { address: { kind: 'session', sessionId: 's1' } } } }))
+	// Transcript summary session/page
+	handleDeviceFrame(bridge, device, JSON.stringify({ id: 'r2', ns: 'session', method: 'page', args: { request: { address: { kind: 'session', sessionId: 's1' } }, narwalTranscript: { mode: 'summary' } } }))
+	await new Promise(resolve => setTimeout(resolve, 25))
+	const r1 = device.sent.find(m => m.id === 'r1')
+	const r2 = device.sent.find(m => m.id === 'r2')
+	assert.equal(r1?.ok, true)
+	assert.equal(r2?.ok, true)
+	assert.equal(r1?.value?.cursor, 2)
+
+	// Watch companion watch/messages
+	const watchRes = await handleWatchAction({
+		bridge,
+		pairId: 'p1',
+		scopes: ['read'],
+		request: { action: 'watch/messages', sessionId: 's1', maxMessages: 10 },
+		stillPaired: () => true,
+		isOpen: () => true,
+	})
+	assert.equal(watchRes.ok, true)
+	assert.ok(seen.length >= 3 && seen.every(ep => ep === 'session/events'))
 })

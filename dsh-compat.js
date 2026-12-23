@@ -282,8 +282,34 @@ export function dshUpgradeError(feature = 'core', currentDshVersion = null, minD
 export function isMethodNotFoundError(error) {
 	const code = typeof error?.code === 'string' ? error.code.trim() : ''
 	const message = typeof error?.message === 'string' ? error.message : String(error ?? '')
-	if (/^(?:(?:method|procedure|rpc|route|namespace|handler)[-_]?not[-_]?found|unknown[-_]?(?:method|namespace|route|procedure)|unimplemented|method[-_]?unsupported|err[-_]?method[-_]?not[-_]?found)$/i.test(code)) {
+	if (/^(?:(?:method|procedure|rpc|route|namespace|handler)[-_]?not[-_]?found|unknown[-_]?(?:method|namespace|route|procedure)|unimplemented|method[-_]?unsupported|err[-_]?method[-_]?not[-_]?found|gateway\/(?:invocation|method|definition)-unavailable|gateway\/lookup-not-found)$/i.test(code)) {
 		return true
 	}
 	return /(?:unknown\s+(?:method|namespace|route|procedure)|(?:method|procedure|route)\b[^\n]*\bnot\s+found|no\s+(?:such\s+)?(?:handler|method|route|procedure)|no\s+active\s+remote\s+method|method\s+not\s+implemented)/i.test(message)
+}
+
+/**
+ * DSH 0.4.0-alpha.1 将 `session/page` 重命名为 `session/events`（请求/响应结构一致）。
+ * 自动探测并缓存当前宿主可用的方法名，同时兼容 DSH 0.2.x / 0.3.x / 0.4.x。
+ */
+export async function invokeSessionPageCompat(bridge, peer, args) {
+	const cached = bridge?._sessionPageMethod
+	let primary
+	if (cached === 'events' || cached === 'page') {
+		primary = cached
+	} else {
+		const cmp = compareDshVersion(bridge?.dshVersion ?? detectDshVersion(bridge?.ctx), '0.4.0-0')
+		primary = cmp !== null && cmp >= 0 ? 'events' : 'page'
+	}
+	const fallback = primary === 'events' ? 'page' : 'events'
+	try {
+		const value = await bridge.deps.invoke({ namespace: 'session', method: primary, args, peer })
+		if (bridge && typeof bridge === 'object') bridge._sessionPageMethod = primary
+		return value
+	} catch (firstError) {
+		if (!isMethodNotFoundError(firstError)) throw firstError
+		const value = await bridge.deps.invoke({ namespace: 'session', method: fallback, args, peer })
+		if (bridge && typeof bridge === 'object') bridge._sessionPageMethod = fallback
+		return value
+	}
 }

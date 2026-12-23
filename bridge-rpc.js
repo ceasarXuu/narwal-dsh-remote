@@ -4,7 +4,7 @@ import { TIMELINE_METHODS, handleTimelineRpc } from './timeline.js'
 import { SIDE_CHAT_METHODS, invokeSideChatRpc } from './side-chat.js'
 import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
-import { dshUpgradeError, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
+import { dshUpgradeError, invokeSessionPageCompat, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
 import { readGitHubProjects, readWorkspaceBranches } from './github-projects.js'
 import { REMOTE_TERMINAL_METHODS } from './remote-terminal.js'
 import { listDesktopDirectory } from './workspace-fs.js'
@@ -64,7 +64,7 @@ async function questionNamesBefore(bridge, device, transcript, page, pending) {
 		const args = { ...transcript.hostArgs, request: { ...transcript.hostArgs?.request, beforeSeq } }
 		let older
 		try {
-			older = await bridge.deps.invoke({ namespace: 'session', method: 'page', args, peer: device.peer })
+			older = await invokeSessionPageCompat(bridge, device.peer, args)
 		} catch { break }
 		const records = Array.isArray(older?.records) ? older.records : []
 		for (const record of records) {
@@ -727,10 +727,12 @@ export function handleDeviceFrame(bridge, device, text) {
 	let result
 	const transcript = ns === 'session' && method === 'page' ? transcriptRequest(args, ['summary', 'process']) : undefined
 	if (transcript) {
-		const load = bridge.deps.invoke({ namespace: ns, method, args: transcript.hostArgs, peer: device.peer })
+		const load = invokeSessionPageCompat(bridge, device.peer, transcript.hostArgs)
 		result = transcript.selection.mode === 'summary'
 			? load.then(page => projectSummaryPage(bridge, device, transcript, page))
 			: load.then(page => projectTranscriptPage(page, transcript.selection))
+	} else if (ns === 'session' && method === 'page') {
+		result = invokeSessionPageCompat(bridge, device.peer, args)
 	} else if (ns === 'narwal' && method === 'getTodayTokenUsage') {
 		result = bridge.todayTokenUsage.read(args)
 	} else if (ns === 'narwal' && method === 'answerUserQuestion') {
