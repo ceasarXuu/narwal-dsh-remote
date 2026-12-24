@@ -9,10 +9,10 @@ import { openMemory } from '../maid/host/memory.js'
 import { openPersona, openStore } from '../maid/host/store.js'
 import { invokeMaidCompanion } from '../maid-companion.js'
 
-test('companion and invokeMaidCompanion support full Bot Todo and plain-text Memory CRUD', async () => {
+test('companion and invokeMaidCompanion support full Bot Todo and plain-text Memory CRUD', async t => {
   const root = await mkdtemp(join(tmpdir(), 'narwal-maid-crud-'))
-  try {
-    const store = await openStore(root)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = await openStore(root)
     const memory = await openMemory(root)
     const persona = await openPersona(root)
     const companion = createCompanion({
@@ -95,7 +95,4 @@ test('companion and invokeMaidCompanion support full Bot Todo and plain-text Mem
       () => invokeMaidCompanion(companion, 'deleteMaidTask', { id: 'missing-id' }),
       err => err.code === 'narwal/maid-invalid-input',
     )
-  } finally {
-    await rm(root, { recursive: true, force: true })
-  }
 })
