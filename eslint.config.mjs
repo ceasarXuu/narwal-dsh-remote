@@ -6,8 +6,8 @@ export default [{
     sourceType: 'module',
     parserOptions: { ecmaFeatures: { jsx: true } },
     globals: Object.fromEntries([
-      'AbortController', 'Blob', 'CSS', 'FileReader', 'MutationObserver', 'ResizeObserver', 'crypto',
-      'URL', 'URLSearchParams', 'window', 'document', 'location', 'navigator', 'fetch', 'console',
+      'AbortController', 'Blob', 'CSS', 'EventSource', 'FileReader', 'MutationObserver', 'ResizeObserver', 'crypto',
+      'localStorage', 'URL', 'URLSearchParams', 'window', 'document', 'location', 'navigator', 'fetch', 'console',
       'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
       'requestAnimationFrame', 'cancelAnimationFrame', '__NARWAL_CLIENT_VERSION__', '__MAID_VERSION__',
     ].map(name => [name, 'readonly'])),

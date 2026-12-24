@@ -13,6 +13,8 @@ export const snapshot = JSON.parse(await readFile(new URL('ui/maid/snapshot.json
 export const baselineModules = ['react', 'react-dom']
 export const externalModules = [...baselineModules, ...(manifest.dsh.client.external ?? [])]
 
+const bundledClientModules = new Set(['@xterm/xterm', '@xterm/xterm/css/xterm.css'])
+
 function options({ minify = false } = {}) {
   return {
     absWorkingDir: fileURLToPath(root), entryPoints: ['ui/client.jsx'],
@@ -28,6 +30,7 @@ function options({ minify = false } = {}) {
         build.onResolve({ filter: /^[^./]/ }, ({ kind, path }) => {
           if (kind === 'entry-point') return
           if (externalModules.includes(path)) return { path, external: true }
+          if (bundledClientModules.has(path)) return null
           return { errors: [{ text: `Unexpected client external: ${path}` }] }
         })
       },

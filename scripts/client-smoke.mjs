@@ -34,6 +34,7 @@ export async function verifyClient(source, { id, externals, maidVersion }) {
   const routes = new Map([
     ['/plugin/maid/attention', { sessionId, count: 1 }],
     ['/plugin/maid/profile', { name: 'Maid', version: null }],
+    ['/plugin/narwal-terminal/sessions', { terminals: [] }],
   ])
   runInNewContext(source, {
     window: { __ModuleLoader__: { load: mod => loads.push(mod) } }, require: requireHost,
@@ -42,7 +43,8 @@ export async function verifyClient(source, { id, externals, maidVersion }) {
       return { ok: true, json: async () => routes.get(url) }
     },
     AbortController, CSS: { escape: value => value },
-    MutationObserver: class { disconnect() {} }, queueMicrotask,
+    navigator: { userAgent: 'Mozilla/5.0', platform: 'MacIntel', language: 'zh-CN', maxTouchPoints: 0 },
+    MutationObserver: class { disconnect() {} observe() {} }, queueMicrotask,
     document: { createElement: tag, head: { append: value => styles.add(value) } },
     setTimeout() { const timer = Symbol(); timers.add(timer); return timer },
     clearTimeout: timer => timers.delete(timer),
@@ -83,12 +85,26 @@ export async function verifyClient(source, { id, externals, maidVersion }) {
         mounted: { getSnapshot: () => undefined, subscribe },
         openTabs: { getSnapshot: () => [], subscribe },
       },
+      layout: {
+        panelInfo: { getSnapshot: () => ({ activePanelId: null }), subscribe },
+        selectPanel: () => {},
+      },
+      workspaces: {
+        list: { getSnapshot: () => ({ items: [] }), subscribe },
+      },
+      contextMenus: {
+        register: () => () => {},
+      },
       uiConversation: { views: { register: () => () => {} } },
     })
     await new Promise(resolve => setImmediate(resolve))
     slot('settings.section', 'narwal')
     slot('settings.section.icon', 'narwal')
     slot('main', 'maid')
+    slot('main', 'narwal-remote-terminal')
+    slot('contextMenu.icon', 'narwal.terminal')
+    assert.ok(!entries.some(entry => entry.name === 'sidebar.panellist' && entry.id === 'narwal-remote-terminal'),
+      'remote terminal must not register a standalone sidebar.panellist entry')
     const sidebarEntry = entries.find(entry => entry.name === 'sidebar.panellist' && entry.id === 'maid')
     assert.ok(sidebarEntry, 'sidebar.panellist:maid must register')
     assert.equal(sidebarEntry.label(), 'Maid', 'sidebar entry label must sync with bot profile name')

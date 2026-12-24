@@ -215,13 +215,17 @@ async function resolveCwd(rawCwd) {
 }
 
 class HeadlessTerminal {
-	constructor(baseInfo, handle, { onOutput, onMeta, onPersist, onFlushHistory, initialHistory = '', pendingStartupCommand = null, isStartupCancelled = null }) {
+	constructor(baseInfo, handle, { onOutput, onMeta, onPersist, onFlushHistory, getRemoteViewerCount = null, initialHistory = '', pendingStartupCommand = null, isStartupCancelled = null }) {
 		this.baseInfo = baseInfo
 		this.handle = handle
 		this.onOutput = onOutput
 		this.onMeta = onMeta
 		this.onPersist = onPersist
 		this.onFlushHistory = onFlushHistory
+		this.getRemoteViewerCount = getRemoteViewerCount
+		this.remoteCols = baseInfo.remoteCols ?? baseInfo.cols
+		this.remoteRows = baseInfo.remoteRows ?? baseInfo.rows
+		this.sizeSource = baseInfo.sizeSource === 'desktop' ? 'desktop' : 'remote'
 		this.seq = 0
 		this.ring = []
 		this.ringBytes = 0
@@ -409,6 +413,9 @@ class HeadlessTerminal {
 
 	get info() {
 		const sig = this.signals.snapshot(this.baseInfo.state)
+		const viewerCount = typeof this.getRemoteViewerCount === 'function'
+			? Math.max(0, Number(this.getRemoteViewerCount(this.baseInfo.id)) || 0)
+			: 0
 		return {
 			id: this.baseInfo.id,
 			workspaceId: this.baseInfo.workspaceId ?? null,
@@ -417,6 +424,10 @@ class HeadlessTerminal {
 			cwd: sig.cwd || this.baseInfo.cwd,
 			cols: this.baseInfo.cols,
 			rows: this.baseInfo.rows,
+			remoteCols: this.remoteCols,
+			remoteRows: this.remoteRows,
+			sizeSource: this.sizeSource,
+			remoteViewerCount: viewerCount,
 			state: this.baseInfo.state,
 			exitCode: this.baseInfo.exitCode ?? null,
 			createdAt: this.baseInfo.createdAt,
@@ -610,13 +621,28 @@ class HeadlessTerminal {
 		})
 	}
 
-	resize(cols, rows) {
+	resize(cols, rows, { sizeSource = 'remote' } = {}) {
 		return this.#enqueue(async () => {
 			if (this.closed || this.baseInfo.state !== 'running') return { terminal: this.info, resized: false }
-			if (cols !== this.baseInfo.cols || rows !== this.baseInfo.rows) {
+			const prevSource = this.sizeSource
+			const prevRemoteCols = this.remoteCols
+			const prevRemoteRows = this.remoteRows
+			if (sizeSource === 'desktop') {
+				this.sizeSource = 'desktop'
+			} else {
+				this.remoteCols = cols
+				this.remoteRows = rows
+				this.sizeSource = 'remote'
+			}
+			const dimsChanged = cols !== this.baseInfo.cols || rows !== this.baseInfo.rows
+			if (dimsChanged) {
 				this.signals.noteResize()
 				await this.handle.resize(cols, rows)
 				this.baseInfo = { ...this.baseInfo, cols, rows }
+			}
+			if (dimsChanged || this.sizeSource !== prevSource || this.remoteCols !== prevRemoteCols || this.remoteRows !== prevRemoteRows) {
+				this.updatedAt = Date.now()
+				this.onPersist?.()
 			}
 			return { terminal: this.info, resized: true }
 		})
@@ -648,19 +674,51 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 	let spawning = 0
 	const lifetime = new AbortController()
 	const emitMeta = typeof publishMeta === 'function' ? publishMeta : () => {}
+	const getRemoteViewerCount = typeof options.getRemoteViewerCount === 'function'
+		? id => Math.max(0, Number(options.getRemoteViewerCount(id)) || 0)
+		: () => 0
 	const store = createTerminalResumeStore(options.stateDir)
+	const validDim = (val, min, max) => (typeof val === 'number' && Number.isInteger(val) && val >= min && val <= max ? val : null)
+	let lastKnownRemoteSize = { cols: 52, rows: 28 }
+
+	function rememberRemoteSize(cols, rows) {
+		const c = validDim(cols, MIN_COLS, MAX_COLS)
+		const r = validDim(rows, MIN_ROWS, MAX_ROWS)
+		if (c !== null && r !== null) lastKnownRemoteSize = { cols: c, rows: r }
+	}
+
+	function dormantInfo(item) {
+		return { ...item, remoteViewerCount: getRemoteViewerCount(item.id) }
+	}
 
 	// Warp 式持久化：DSH 重启后恢复所有未手动关闭的终端记录（含历史输出与可选 Agent 自动 resume）
-	for (const saved of store.load()) {
+	const loadedRecords = store.load()
+	let newestSizeAt = -1
+	for (const saved of loadedRecords) {
+		const rCols = validDim(saved.remoteCols, MIN_COLS, MAX_COLS)
+		const rRows = validDim(saved.remoteRows, MIN_ROWS, MAX_ROWS)
+		const ts = Number(saved.updatedAt ?? saved.createdAt ?? 0)
+		if (rCols !== null && rRows !== null && ts >= newestSizeAt) {
+			newestSizeAt = ts
+			lastKnownRemoteSize = { cols: rCols, rows: rRows }
+		}
+	}
+	for (const saved of loadedRecords) {
 		const customTitle = typeof saved.customTitle === 'string' && saved.customTitle.trim() ? saved.customTitle.trim() : null
+		const rCols = validDim(saved.remoteCols, MIN_COLS, MAX_COLS) ?? lastKnownRemoteSize.cols
+		const rRows = validDim(saved.remoteRows, MIN_ROWS, MAX_ROWS) ?? lastKnownRemoteSize.rows
 		dormant.set(saved.id, {
 			id: saved.id,
 			workspaceId: saved.workspaceId ?? null,
 			title: customTitle || saved.lastAgentResume?.agentName || saved.title || 'Terminal',
 			customTitle,
 			cwd: saved.lastAgentResume?.cwd || saved.cwd || homedir(),
-			cols: 80,
-			rows: 24,
+			cols: rCols,
+			rows: rRows,
+			remoteCols: rCols,
+			remoteRows: rRows,
+			sizeSource: 'remote',
+			remoteViewerCount: 0,
 			state: 'dormant',
 			exitCode: null,
 			createdAt: saved.createdAt ?? saved.updatedAt ?? Date.now(),
@@ -689,6 +747,9 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				title: info.title,
 				customTitle: info.customTitle ?? null,
 				cwd: info.cwd,
+				remoteCols: info.remoteCols,
+				remoteRows: info.remoteRows,
+				sizeSource: info.sizeSource,
 				createdAt: info.createdAt,
 				updatedAt: info.updatedAt,
 				autoResume: info.autoResume,
@@ -702,6 +763,9 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				title: item.title,
 				customTitle: item.customTitle ?? null,
 				cwd: item.cwd,
+				remoteCols: item.remoteCols ?? lastKnownRemoteSize.cols,
+				remoteRows: item.remoteRows ?? lastKnownRemoteSize.rows,
+				sizeSource: item.sizeSource ?? 'remote',
 				createdAt: item.createdAt,
 				updatedAt: item.updatedAt,
 				autoResume: item.autoResume,
@@ -804,6 +868,9 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				cwd: resolvedCwd,
 				cols,
 				rows,
+				remoteCols: cols,
+				remoteRows: rows,
+				sizeSource: 'remote',
 				state: 'running',
 				exitCode: null,
 				createdAt: Date.now(),
@@ -816,6 +883,7 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				onMeta: payload => emitMeta(payload),
 				onPersist: persistAll,
 				onFlushHistory: (termId, text) => store.writeHistory(termId, text),
+				getRemoteViewerCount,
 				initialHistory: store.readHistory(id),
 				pendingStartupCommand: safeStartup,
 				isStartupCancelled: isCancelled,
@@ -835,6 +903,7 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 		lifetime.signal.throwIfAborted()
 		const cols = parseDimension(args?.cols, MIN_COLS, MAX_COLS, 'cols')
 		const rows = parseDimension(args?.rows, MIN_ROWS, MAX_ROWS, 'rows')
+		if (opts?.fromDesktop !== true) rememberRemoteSize(cols, rows)
 		const workspaceId = typeof args?.workspaceId === 'string' && args.workspaceId.trim()
 			? args.workspaceId.trim().slice(0, 256)
 			: null
@@ -906,7 +975,7 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 			case 'listRemoteTerminals': {
 				const list = [
 					...Array.from(sessions.values(), s => s.info),
-					...Array.from(dormant.values()),
+					...Array.from(dormant.values(), item => dormantInfo(item)),
 				]
 				return { terminals: list }
 			}
@@ -916,13 +985,22 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				const id = typeof args?.terminalId === 'string' ? args.terminalId.trim() : ''
 				const cols = parseDimension(args?.cols, MIN_COLS, MAX_COLS, 'cols')
 				const rows = parseDimension(args?.rows, MIN_ROWS, MAX_ROWS, 'rows')
+				rememberRemoteSize(cols, rows)
 				if (!sessions.has(id) && dormant.has(id)) {
 					const item = dormant.get(id)
 					item.cols = cols
 					item.rows = rows
-					return { terminal: item, resized: false }
+					item.remoteCols = cols
+					item.remoteRows = rows
+					item.sizeSource = 'remote'
+					persistAll()
+					const snap = dormantInfo(item)
+					emitMeta({ kind: 'updated', terminal: snap })
+					return { terminal: snap, resized: false }
 				}
-				return getSession(id).resize(cols, rows)
+				const result = await getSession(id).resize(cols, rows, { sizeSource: 'remote' })
+				emitMeta({ kind: 'updated', terminal: result.terminal })
+				return result
 			}
 			case 'writeRemoteTerminal':
 				return getSession(args?.terminalId).write(args?.data, opts)
@@ -930,7 +1008,16 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 				const id = typeof args?.terminalId === 'string' ? args.terminalId.trim() : ''
 				if (!sessions.has(id) && dormant.has(id)) {
 					const saved = dormant.get(id)
-					const revived = await reviveDormant(id, args?.cols ?? saved.cols, args?.rows ?? saved.rows, saved.autoResume === true, opts?.isCancelled ?? null)
+					const reqCols = validDim(args?.cols, MIN_COLS, MAX_COLS)
+					const reqRows = validDim(args?.rows, MIN_ROWS, MAX_ROWS)
+					if (reqCols !== null && reqRows !== null) rememberRemoteSize(reqCols, reqRows)
+					const revived = await reviveDormant(
+						id,
+						reqCols ?? saved.remoteCols ?? saved.cols,
+						reqRows ?? saved.remoteRows ?? saved.rows,
+						saved.autoResume === true,
+						opts?.isCancelled ?? null,
+					)
 					return revived.read(0)
 				}
 				const session = getSession(id)
@@ -1123,5 +1210,149 @@ export function createRemoteTerminalManager(ctx, publishEvent, publishMeta, opti
 		return { seq: 0, createdAt: null, dormant: false }
 	}
 
-	return { invoke, close, getCwd, getPlainOutput, currentSeq, subscriptionState }
+	function list() {
+		return [
+			...Array.from(sessions.values(), s => s.info),
+			...Array.from(dormant.values(), item => dormantInfo(item)),
+		]
+	}
+
+	function readForDesktop(id, sinceSeq = 0) {
+		if (typeof id !== 'string' || !id.trim()) return null
+		const key = id.trim()
+		const active = sessions.get(key)
+		if (active) {
+			const page = active.read(sinceSeq)
+			return { terminal: page.terminal, chunks: page.chunks, latestSeq: page.latestSeq, dormant: false }
+		}
+		const saved = dormant.get(key)
+		if (!saved) return null
+		const history = store.readHistory(key)
+		return {
+			terminal: dormantInfo(saved),
+			chunks: history ? [{ seq: 0, data: history }] : [],
+			latestSeq: 0,
+			dormant: true,
+		}
+	}
+
+	function openForDesktop({ workspaceId = null, cwd } = {}) {
+		return open(
+			{
+				workspaceId,
+				cwd,
+				cols: lastKnownRemoteSize.cols,
+				rows: lastKnownRemoteSize.rows,
+			},
+			{ fromDesktop: true },
+		)
+	}
+
+	async function reviveForDesktop(id) {
+		if (typeof id !== 'string' || !id.trim()) {
+			throw terminalError('narwal/remote-terminal-not-found', '缺少终端 ID。')
+		}
+		const key = id.trim()
+		const active = sessions.get(key)
+		if (active) return { terminal: active.info }
+		const saved = dormant.get(key)
+		if (!saved) throw terminalError('narwal/remote-terminal-not-found', '该远程终端不存在或已关闭。')
+		const revived = await reviveDormant(
+			key,
+			saved.remoteCols ?? lastKnownRemoteSize.cols,
+			saved.remoteRows ?? lastKnownRemoteSize.rows,
+			saved.autoResume === true,
+			null,
+		)
+		return { terminal: revived.info }
+	}
+
+	async function resizeFromDesktop(id, { mode = 'remote', cols, rows } = {}) {
+		if (typeof id !== 'string' || !id.trim()) {
+			throw terminalError('narwal/remote-terminal-not-found', '缺少终端 ID。')
+		}
+		const key = id.trim()
+		const active = sessions.get(key)
+		const saved = !active ? dormant.get(key) : null
+		if (!active && !saved) throw terminalError('narwal/remote-terminal-not-found', '该远程终端不存在或已关闭。')
+		const viewers = getRemoteViewerCount(key)
+		if (mode === 'desktop') {
+			if (viewers > 0) {
+				return {
+					resized: false,
+					lockedByRemote: true,
+					terminal: active ? active.info : dormantInfo(saved),
+				}
+			}
+			const c = parseDimension(cols, MIN_COLS, MAX_COLS, 'cols')
+			const r = parseDimension(rows, MIN_ROWS, MAX_ROWS, 'rows')
+			if (active) {
+				const result = await active.resize(c, r, { sizeSource: 'desktop' })
+				emitMeta({ kind: 'updated', terminal: result.terminal })
+				return { resized: result.resized, lockedByRemote: false, terminal: result.terminal }
+			}
+			saved.cols = c
+			saved.rows = r
+			saved.sizeSource = 'desktop'
+			persistAll()
+			const snap = dormantInfo(saved)
+			emitMeta({ kind: 'updated', terminal: snap })
+			return { resized: false, lockedByRemote: false, terminal: snap }
+		}
+		if (active) {
+			const result = await active.resize(active.remoteCols, active.remoteRows, { sizeSource: 'remote' })
+			emitMeta({ kind: 'updated', terminal: result.terminal, reason: 'restored-remote' })
+			return { resized: result.resized, lockedByRemote: false, terminal: result.terminal }
+		}
+		saved.cols = saved.remoteCols ?? lastKnownRemoteSize.cols
+		saved.rows = saved.remoteRows ?? lastKnownRemoteSize.rows
+		saved.sizeSource = 'remote'
+		persistAll()
+		const snap = dormantInfo(saved)
+		emitMeta({ kind: 'updated', terminal: snap, reason: 'restored-remote' })
+		return { resized: false, lockedByRemote: false, terminal: snap }
+	}
+
+	async function notifyRemoteViewersChanged(id) {
+		if (typeof id !== 'string' || !id.trim()) return
+		const key = id.trim()
+		const viewers = getRemoteViewerCount(key)
+		const active = sessions.get(key)
+		if (active) {
+			if (viewers > 0 && active.sizeSource === 'desktop') {
+				const result = await active.resize(active.remoteCols, active.remoteRows, { sizeSource: 'remote' })
+				emitMeta({ kind: 'updated', terminal: result.terminal, reason: 'remote-reclaimed' })
+				return
+			}
+			emitMeta({ kind: 'updated', terminal: active.info })
+			return
+		}
+		const saved = dormant.get(key)
+		if (saved) {
+			if (viewers > 0 && saved.sizeSource === 'desktop') {
+				saved.cols = saved.remoteCols ?? lastKnownRemoteSize.cols
+				saved.rows = saved.remoteRows ?? lastKnownRemoteSize.rows
+				saved.sizeSource = 'remote'
+				persistAll()
+				emitMeta({ kind: 'updated', terminal: dormantInfo(saved), reason: 'remote-reclaimed' })
+				return
+			}
+			emitMeta({ kind: 'updated', terminal: dormantInfo(saved) })
+		}
+	}
+
+	return {
+		invoke,
+		close,
+		getCwd,
+		getPlainOutput,
+		currentSeq,
+		subscriptionState,
+		list,
+		readForDesktop,
+		openForDesktop,
+		reviveForDesktop,
+		resizeFromDesktop,
+		notifyRemoteViewersChanged,
+	}
 }

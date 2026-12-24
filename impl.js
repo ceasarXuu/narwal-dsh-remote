@@ -3,6 +3,7 @@ import { createServer, STATUS_CODES } from 'node:http'
 import { hostname } from 'node:os'
 import { createArtifactDownloads, supportsArtifactDownloads } from './artifact-downloads.js'
 import { createRemoteTerminalManager } from './remote-terminal.js'
+import { createRemoteTerminalPanel, TERMINAL_PANEL_BASE } from './remote-terminal-panel.js'
 import { createSessionReadSync } from './session-read-sync.js'
 import { deliverTerminalOutputOverRelay, flushTerminalRelayMeters, isRelayTransport } from './relay-billing-transfer.js'
 import { AttachmentUploads } from './attachment-uploads.js'
@@ -102,9 +103,19 @@ class NarwalBridge {
 		this.attachmentUploads = new AttachmentUploads(this)
 		this.artifacts = createArtifactDownloads()
 		this.watchCompanion = new WatchCompanionManager(this)
+		this.devices = new Map()
+		this.terminalPanel = createRemoteTerminalPanel({
+			remoteTerminal: null,
+			authorize: () => this._terminalPanelAuth ?? this.ctx,
+			logger: this.log,
+		})
+		this._terminalPanelAuth = null
+		this._terminalPanelAuthDispose = null
+		this._terminalPanelRouteDispose = null
 		this.remoteTerminal = createRemoteTerminalManager(
 			ctx,
 			payload => {
+				this.terminalPanel.publishOutput(payload)
 				const dataBytes = typeof payload?.data === 'string' && payload.data.length > 0
 					? Buffer.byteLength(payload.data, 'utf8')
 					: 0
@@ -135,15 +146,24 @@ class NarwalBridge {
 				}
 			},
 			payload => {
+				this.terminalPanel.publishMeta(payload)
 				for (const device of this.devices.values()) {
 					if (device.active && device.transport && device.peer) {
 						this.send(device, { event: 'narwal/remoteTerminalMeta', payload })
 					}
 				}
 			},
-			{ stateDir: this.store.dir },
+			{
+				stateDir: this.store.dir,
+				getRemoteViewerCount: id => this.countRemoteTerminalViewers(id),
+			},
 		)
-		this.devices = new Map()
+		this.terminalPanel = createRemoteTerminalPanel({
+			remoteTerminal: this.remoteTerminal,
+			authorize: () => this._terminalPanelAuth ?? this.ctx,
+			logger: this.log,
+		})
+		this.#mountTerminalPanelRoute()
 		this.maidRequests = new Set()
 		this.stopping = false
 		this.fanoutOffs = []
@@ -373,6 +393,15 @@ class NarwalBridge {
 		this.traffic.close()
 		this.todayTokenUsage.close()
 		this.sessionReadSync?.close()
+		try { this._terminalPanelRouteDispose?.() } catch { /* ignore */ }
+		this._terminalPanelRouteDispose = null
+		try {
+			if (typeof this._terminalPanelAuthDispose === 'function') this._terminalPanelAuthDispose()
+			else this._terminalPanelAuthDispose?.dispose?.()
+		} catch { /* ignore */ }
+		this._terminalPanelAuthDispose = null
+		this._terminalPanelAuth = null
+		this.terminalPanel?.close?.()
 		this.log.info('bridge stopped; devices disposed')
 		return this.stopTask = Promise.allSettled([
 			this.stopTask,
@@ -563,13 +592,56 @@ class NarwalBridge {
 		}, { compress: false })
 		if (!transport) this.log.info('device %s (%s) connected', sessionId, device.label)
 	}
+	countRemoteTerminalViewers(id) {
+		if (!id) return 0
+		let count = 0
+		for (const device of this.devices.values()) {
+			if (device.disposed || !device.active || !device.transport || !device.peer) continue
+			const subs = device.terminalSubscriptions
+			if (subs instanceof Map || subs instanceof Set) {
+				if (subs.has(id)) count += 1
+			}
+		}
+		return count
+	}
+
+	#mountTerminalPanelRoute() {
+		const webServer = this.ctx?.get?.('webServer') ?? this.ctx?.webServer
+		if (!webServer || typeof webServer.register !== 'function') return
+		try {
+			if (typeof this.ctx?.inject === 'function') {
+				this._terminalPanelAuthDispose = this.ctx.inject(['connection.authentication'], inner => {
+					this._terminalPanelAuth = inner
+					return () => { this._terminalPanelAuth = null }
+				})
+			}
+		} catch { /* optional on pre-0.2.3 hosts */ }
+		try {
+			const unregister = webServer.register({
+				kind: 'prefix',
+				path: TERMINAL_PANEL_BASE,
+				handler: (...args) => this.terminalPanel.handler(...args),
+			})
+			if (typeof unregister === 'function') this._terminalPanelRouteDispose = unregister
+		} catch (error) {
+			this.log?.warn?.('Failed to register %s route: %s', TERMINAL_PANEL_BASE, error?.message ?? String(error))
+		}
+	}
+
 	teardown(device) {
 		if (device?.tokenId) void flushTerminalRelayMeters(this, device.tokenId)
+		const affectedTerminals = device?.terminalSubscriptions
+			? [...device.terminalSubscriptions.keys()]
+			: []
+		device?.terminalSubscriptions?.clear?.()
 		closeLocalWebDevice(this, device)
 		for (const [id, task] of device.streams) this.disposeStream(device, id, task)
 		device.streams.clear()
 		try { device.peer?.dispose?.() } catch { /* idempotent */ }
 		device.disposed = true
+		for (const tid of affectedTerminals) {
+			void this.remoteTerminal?.notifyRemoteViewersChanged?.(tid)?.catch?.(() => {})
+		}
 		this.refreshQuestionWatcher()
 		try { device.socket?.close?.() } catch { /* nop */ }
 	}
@@ -606,7 +678,11 @@ class NarwalBridge {
 					this.disposeStream(device, streamId, task)
 				}
 				device.pendingUnsub.clear()
+				const affectedTerminals = device.terminalSubscriptions ? [...device.terminalSubscriptions.keys()] : []
 				device.terminalSubscriptions?.clear()
+				for (const tid of affectedTerminals) {
+					void this.remoteTerminal?.notifyRemoteViewersChanged?.(tid)?.catch?.(() => {})
+				}
 			}
 			this.refreshQuestionWatcher()
 		}

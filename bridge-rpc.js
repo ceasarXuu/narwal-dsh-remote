@@ -360,6 +360,7 @@ export function handleDeviceFrame(bridge, device, text) {
 						dormant: false,
 					}
 					subs.set(subId, { minSeq: state.seq, createdAt: state.createdAt ?? null })
+					void bridge.remoteTerminal.notifyRemoteViewersChanged?.(subId)?.catch?.(() => {})
 					sendResult({
 						id,
 						ok: true,
@@ -375,6 +376,7 @@ export function handleDeviceFrame(bridge, device, text) {
 					queue.items.length = 0
 					device._terminalRelayQueues.delete(subId)
 				}
+				void bridge.remoteTerminal.notifyRemoteViewersChanged?.(subId)?.catch?.(() => {})
 			}
 			sendResult({ id, ok: true, value: { ok: true } })
 			return
@@ -422,6 +424,7 @@ export function handleDeviceFrame(bridge, device, text) {
 						} else if (device.terminalSubscriptions instanceof Set) {
 							device.terminalSubscriptions.add(subscribedId)
 						}
+						void bridge.remoteTerminal.notifyRemoteViewersChanged?.(subscribedId)?.catch?.(() => {})
 					} else if (method === 'readRemoteTerminal' && device.terminalSubscriptions instanceof Map
 						&& device.terminalSubscriptions.has(subscribedId)) {
 						const cur = device.terminalSubscriptions.get(subscribedId)
