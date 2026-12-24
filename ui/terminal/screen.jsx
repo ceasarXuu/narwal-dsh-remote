@@ -1,9 +1,11 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useCallback, useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { terminalApi } from './api.js'
 
 const TERM_FONT_FAMILY = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace'
 const TERM_FONT_SIZE = 13
+const TERM_LINE_HEIGHT = 1.35
+const FIT_DEBOUNCE_MS = 80
 
 // Filter automatic xterm.js protocol/query replies (DA1/DA2, DSR/CPR, DECRQM, OSC 10/11/12, focus I/O)
 // so the desktop viewer never echoes duplicate answers back into the host PTY.
@@ -11,6 +13,10 @@ const PROTOCOL_REPLY_RE = /^(?:\x1b\[\?[\d;]*c|\x1b\[>[\d;]*c|\x1b\[[\d;]*[Rn]|\
 
 export function isTerminalProtocolReply(data) {
   return typeof data === 'string' && data.length > 0 && PROTOCOL_REPLY_RE.test(data)
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value))
 }
 
 function readCssColor(name, fallback) {
@@ -92,33 +98,84 @@ function buildTheme() {
   }
 }
 
+function measureCell(term) {
+  const cell = term?._core?._renderService?.dimensions?.css?.cell
+  if (cell && cell.width > 0 && cell.height > 0) {
+    return { width: cell.width, height: cell.height }
+  }
+  return { width: TERM_FONT_SIZE * 0.602, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) }
+}
+
 /**
- * Pure full-bleed xterm.js viewer synced strictly at the host's authoritative `cols × rows`
- * (remote canvas width priority, zero FitAddon fighting the phone, zero extra chrome).
+ * Pure full-bleed xterm.js viewer with automatic dual-canvas sizing:
+ * - Phone offline (`remoteViewerCount === 0`): auto-fits the full desktop pane via ResizeObserver.
+ * - Phone online (`remoteViewerCount > 0`): stops desktop resize and mirrors remote `(cols × rows)`.
  */
 export function TerminalScreen({ terminal, onMeta, onError }) {
+  const bodyRef = useRef(null)
   const hostRef = useRef(null)
   const termRef = useRef(null)
   const interactiveRef = useRef(false)
   const suppressRepliesRef = useRef(true)
+  const remoteViewersRef = useRef(0)
+  const lastRequestedRef = useRef('')
+  const fitTimerRef = useRef(undefined)
+  const onMetaRef = useRef(onMeta)
+  onMetaRef.current = onMeta
 
   const terminalId = terminal?.id
   const createdAt = terminal?.createdAt
   const cols = Number(terminal?.cols) || 52
   const rows = Number(terminal?.rows) || 28
   const state = terminal?.state || 'running'
+  const remoteViewerCount = Number(terminal?.remoteViewerCount) || 0
+
   interactiveRef.current = state === 'running'
+  remoteViewersRef.current = remoteViewerCount
+
+  const fitToDesktop = useCallback(() => {
+    const term = termRef.current
+    const el = bodyRef.current
+    if (!terminalId || !term || !el) return
+    if (!interactiveRef.current || remoteViewersRef.current > 0) return
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+    if (!rect || rect.width < 120 || rect.height < 80) return
+    const cell = measureCell(term)
+    const availW = Math.max(160, rect.width - 28)
+    const availH = Math.max(100, rect.height - 20)
+    const nextCols = clamp(Math.floor(availW / cell.width), 20, 400)
+    const nextRows = clamp(Math.floor(availH / cell.height), 5, 200)
+    const key = `${nextCols}x${nextRows}`
+    if ((nextCols === term.cols && nextRows === term.rows) || lastRequestedRef.current === key) return
+    lastRequestedRef.current = key
+    void terminalApi.resize(terminalId, { mode: 'desktop', cols: nextCols, rows: nextRows })
+      .then(res => {
+        if (res?.terminal) onMetaRef.current?.({ kind: 'updated', terminal: res.terminal })
+      })
+      .catch(() => {
+        if (lastRequestedRef.current === key) lastRequestedRef.current = ''
+      })
+  }, [terminalId])
+
+  const scheduleFit = useCallback(() => {
+    clearTimeout(fitTimerRef.current)
+    fitTimerRef.current = setTimeout(() => {
+      fitTimerRef.current = undefined
+      fitToDesktop()
+    }, FIT_DEBOUNCE_MS)
+  }, [fitToDesktop])
 
   useEffect(() => {
     const el = hostRef.current
     if (!el || !terminalId) return
     suppressRepliesRef.current = true
+    lastRequestedRef.current = ''
     const term = new Terminal({
       cols,
       rows,
       fontSize: TERM_FONT_SIZE,
       fontFamily: TERM_FONT_FAMILY,
-      lineHeight: 1.35,
+      lineHeight: TERM_LINE_HEIGHT,
       cursorBlink: state === 'running',
       scrollback: 5000,
       convertEol: false,
@@ -126,7 +183,6 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       allowProposedApi: false,
     })
     termRef.current = term
-    // Consume OSC 10/11 color queries locally — host TerminalSignals already replies to the PTY.
     const osc10 = term.parser?.registerOscHandler?.(10, () => true)
     const osc11 = term.parser?.registerOscHandler?.(11, () => true)
     term.open(el)
@@ -146,7 +202,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
         try {
           const data = JSON.parse(event.data)
           if (data?.terminal) {
-            onMeta?.({ kind: 'updated', terminal: data.terminal })
+            onMetaRef.current?.({ kind: 'updated', terminal: data.terminal })
             const nextCols = Number(data.terminal.cols)
             const nextRows = Number(data.terminal.rows)
             if (nextCols >= 20 && nextRows >= 5 && (term.cols !== nextCols || term.rows !== nextRows)) {
@@ -164,7 +220,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
           if (typeof data?.data === 'string' && data.data.length > 0) {
             term.write(data.data)
           }
-          if (data?.terminal) onMeta?.({ kind: 'updated', terminal: data.terminal })
+          if (data?.terminal) onMetaRef.current?.({ kind: 'updated', terminal: data.terminal })
         } catch { /* ignore */ }
       })
       es.addEventListener('replay-end', () => {
@@ -175,7 +231,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       es.addEventListener('meta', event => {
         try {
           const payload = JSON.parse(event.data)
-          onMeta?.(payload)
+          onMetaRef.current?.(payload)
           const next = payload?.terminal
           if (next) {
             const nextCols = Number(next.cols)
@@ -190,7 +246,16 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       suppressRepliesRef.current = false
     }
 
+    const bodyEl = bodyRef.current
+    const ro = typeof ResizeObserver !== 'undefined' && bodyEl
+      ? new ResizeObserver(() => scheduleFit())
+      : null
+    ro?.observe?.(bodyEl)
+
     return () => {
+      clearTimeout(fitTimerRef.current)
+      fitTimerRef.current = undefined
+      ro?.disconnect?.()
       osc10?.dispose?.()
       osc11?.dispose?.()
       inputSub?.dispose?.()
@@ -215,7 +280,14 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
     if (state === 'running') term.focus()
   }, [state])
 
-  return <div className="nrt-body" onClick={() => termRef.current?.focus()}>
+  useEffect(() => {
+    if (state === 'running' && remoteViewerCount === 0) {
+      lastRequestedRef.current = ''
+      scheduleFit()
+    }
+  }, [terminalId, createdAt, state, remoteViewerCount, scheduleFit])
+
+  return <div className="nrt-body" ref={bodyRef} onClick={() => termRef.current?.focus()}>
     <div ref={hostRef} />
   </div>
 }

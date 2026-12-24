@@ -20,6 +20,7 @@ export const terminalApi = {
   }),
   revive: id => request(`sessions/${encodeURIComponent(id)}/revive`, { method: 'POST', body: {} }),
   input: (id, data) => request(`sessions/${encodeURIComponent(id)}/input`, { method: 'POST', body: { data } }),
+  resize: (id, body) => request(`sessions/${encodeURIComponent(id)}/size`, { method: 'POST', body }),
   close: id => request(`sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sessionEventsUrl: id => `${BASE}/sessions/${encodeURIComponent(id)}/events`,
 }
