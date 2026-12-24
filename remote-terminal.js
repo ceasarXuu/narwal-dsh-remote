@@ -246,8 +246,10 @@ class HeadlessTerminal {
 		this._discoveryGen = 0
 
 		// Warp 式历史恢复：按严格 JSON 字节上限切片回放进环形缓冲，确保单块绝不超过分页与 Relay 发送上限。
+		// 回放尾部强制重置鼠标/焦点/备用屏/括号粘贴模式，避免历史 TUI 状态污染新 Shell 或触发多余协议应答。
 		if (typeof initialHistory === 'string' && initialHistory.length > 0) {
-			const seeded = `${initialHistory}\r\n\x1b[2m─── 已恢复历史记录 ───\x1b[0m\r\n`
+			const modeReset = '\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1049l\x1b[?2004l\x1b[0m'
+			const seeded = `${initialHistory}${modeReset}\r\n\x1b[2m─── 已恢复历史记录 ───\x1b[0m\r\n`
 			for (const part of splitByMaxJsonBytes(seeded, MAX_CHUNK_JSON_BYTES)) {
 				const bytes = Buffer.byteLength(part, 'utf8')
 				this.seq += 1

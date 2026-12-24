@@ -5,6 +5,14 @@ import { terminalApi } from './api.js'
 const TERM_FONT_FAMILY = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace'
 const TERM_FONT_SIZE = 13
 
+// Filter automatic xterm.js protocol/query replies (DA1/DA2, DSR/CPR, DECRQM, OSC 10/11/12, focus I/O)
+// so the desktop viewer never echoes duplicate answers back into the host PTY.
+const PROTOCOL_REPLY_RE = /^(?:\x1b\[\?[\d;]*c|\x1b\[>[\d;]*c|\x1b\[[\d;]*[Rn]|\x1b\[[?>=]?[\d;]*\$y|\x1b\](?:10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[IO])+$/
+
+export function isTerminalProtocolReply(data) {
+  return typeof data === 'string' && data.length > 0 && PROTOCOL_REPLY_RE.test(data)
+}
+
 function readCssColor(name, fallback) {
   try {
     if (typeof window?.getComputedStyle !== 'function' || !document?.documentElement) return fallback
@@ -92,6 +100,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
   const hostRef = useRef(null)
   const termRef = useRef(null)
   const interactiveRef = useRef(false)
+  const suppressRepliesRef = useRef(true)
 
   const terminalId = terminal?.id
   const createdAt = terminal?.createdAt
@@ -103,6 +112,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
   useEffect(() => {
     const el = hostRef.current
     if (!el || !terminalId) return
+    suppressRepliesRef.current = true
     const term = new Terminal({
       cols,
       rows,
@@ -116,11 +126,15 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       allowProposedApi: false,
     })
     termRef.current = term
+    // Consume OSC 10/11 color queries locally — host TerminalSignals already replies to the PTY.
+    const osc10 = term.parser?.registerOscHandler?.(10, () => true)
+    const osc11 = term.parser?.registerOscHandler?.(11, () => true)
     term.open(el)
     if (state === 'running') term.focus()
 
     const inputSub = term.onData(data => {
-      if (!interactiveRef.current) return
+      if (suppressRepliesRef.current || !interactiveRef.current) return
+      if (isTerminalProtocolReply(data)) return
       void terminalApi.input(terminalId, data).catch(err => onError?.(err.message))
     })
 
@@ -153,6 +167,11 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
           if (data?.terminal) onMeta?.({ kind: 'updated', terminal: data.terminal })
         } catch { /* ignore */ }
       })
+      es.addEventListener('replay-end', () => {
+        term.write('', () => {
+          suppressRepliesRef.current = false
+        })
+      })
       es.addEventListener('meta', event => {
         try {
           const payload = JSON.parse(event.data)
@@ -167,9 +186,13 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
           }
         } catch { /* ignore */ }
       })
+    } else {
+      suppressRepliesRef.current = false
     }
 
     return () => {
+      osc10?.dispose?.()
+      osc11?.dispose?.()
       inputSub?.dispose?.()
       try { es?.close?.() } catch { /* ignore */ }
       term.dispose()

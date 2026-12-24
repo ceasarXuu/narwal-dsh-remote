@@ -179,3 +179,40 @@ test('remote terminal local panel HTTP route rejects non-loopback and unauthoriz
 	assert.equal(resOk.statusCode, 200)
 	assert.deepEqual(resOk.json(), { terminals: [] })
 })
+
+test('SSE session replay tags chunks with replay:true, emits replay-end, and resets stale TUI modes on revive', async t => {
+	const stateDir = mkdtempSync(join(tmpdir(), 'narwal-term-replay-'))
+	t.after(() => rmSync(stateDir, { recursive: true, force: true }))
+
+	const { writeFileSync, mkdirSync } = await import('node:fs')
+	const id = 'term-replay-0001'
+	mkdirSync(join(stateDir, 'terminal-history'), { recursive: true })
+	writeFileSync(join(stateDir, 'remote-terminals-resume.json'), JSON.stringify({
+		version: 1,
+		terminals: [{ id, workspaceId: 'ws-1', title: 'Test', cwd: '/tmp', remoteCols: 52, remoteRows: 28, createdAt: 1, updatedAt: 2 }],
+	}))
+	writeFileSync(join(stateDir, 'terminal-history', `${id}.log`), 'old output\x1b[?1003h\x1b[?1006h')
+
+	const fake = makeFakeSubprocess()
+	const ctx = { get: name => (name === 'subprocess' ? fake.subprocess : undefined) }
+	const manager = createRemoteTerminalManager(ctx, () => {}, () => {}, { stateDir })
+	t.after(() => manager.close())
+
+	const revived = await manager.reviveForDesktop(id)
+	assert.equal(revived.terminal.state, 'running')
+	const replayed = manager.readForDesktop(id, 0).chunks.map(c => c.data).join('')
+	assert.ok(replayed.includes('\x1b[?1003l') && replayed.includes('\x1b[?1006l'), 'revived history must reset stale mouse modes')
+	assert.ok(replayed.includes('\x1b[?1004l'), 'revived history must reset focus reporting')
+
+	const panel = createRemoteTerminalPanel({ remoteTerminal: manager })
+	t.after(() => panel.close())
+	const sseRes = makeMockRes()
+	await panel.handler(
+		{ method: 'GET', url: `${TERMINAL_PANEL_BASE}/sessions/${id}/events`, headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+		sseRes,
+		{ kind: 'admitted' },
+	)
+	assert.equal(sseRes.statusCode, 200)
+	assert.match(sseRes.body, /event: output\ndata: .*"replay":true/)
+	assert.match(sseRes.body, /event: replay-end\ndata: \{"seq":\d+\}/)
+})

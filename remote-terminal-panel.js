@@ -216,6 +216,7 @@ export function createRemoteTerminalPanel({ remoteTerminal, authorize, logger } 
 						terminalId: id,
 						seq: chunk.seq,
 						data: chunk.data,
+						replay: true,
 						state: initial.terminal.state,
 						exitCode: initial.terminal.exitCode,
 						cols: initial.terminal.cols,
@@ -223,6 +224,7 @@ export function createRemoteTerminalPanel({ remoteTerminal, authorize, logger } 
 						terminal: initial.terminal,
 					})
 				}
+				writeSse(res, 'replay-end', { seq: initial.latestSeq ?? 0 })
 				return
 			}
 
