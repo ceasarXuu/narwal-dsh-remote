@@ -83,10 +83,6 @@ export function createRoute(ctx, runtime, authorize, activeVersion, readUpdate) 
       if (req.method === 'GET') {
         if (path === 'attention') return reply(res, 200, runtime.attention())
         if (path === 'notebook') return reply(res, 200, await runtime.notebook())
-        if (path === 'project-progress') {
-          if (!runtime.projectProgress) return reply(res, 503, { error: '项目进度暂不可用。' })
-          return reply(res, 200, runtime.projectProgress.overview())
-        }
         if (path === 'state') return reply(res, 200, await runtime.snapshot(url.searchParams.get('before')))
         if (path === 'task') return reply(res, 200, runtime.readTask(url.searchParams.get('id')))
         if (path === 'settings') return reply(res, 200, runtime.settings())

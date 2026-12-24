@@ -21,18 +21,6 @@
   min-inline-size: 0;
 }
 .maid-memory-create { min-block-size: 32px; border-radius: 8px; white-space: nowrap; }
-.maid-memory-progress {
-  box-sizing: border-box;
-  min-inline-size: 0;
-  padding: 3px 6px;
-  border: 1px solid var(--dsw-alias-border-l4);
-  border-radius: 8px;
-  background: var(--dsw-alias-bg-layer-1);
-}
-.maid-memory-projects { padding: 4px 4px 4px 12px; }
-.maid-memory-projects > li { min-inline-size: 0; }
-.maid-memory-project-empty { overflow-wrap: anywhere; padding: 6px 8px 6px 24px; }
-.maid-memory-project-title { overflow: hidden; text-overflow: ellipsis; }
 .maid-memory > p { margin: 0; overflow-wrap: anywhere; }
 .maid-memory-record {
   display: grid;

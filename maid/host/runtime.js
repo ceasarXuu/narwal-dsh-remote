@@ -83,12 +83,29 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
   }
 
   async function workspaceSessions(id, signal) {
-    const workspace = ctx.workspaceRegistry.get(id)
-    if (!workspace) throw new InputError('找不到所选项目。')
-    const members = new Set(workspace.sessionIds)
     const { items } = await ctx.sessionController.list({}, signal)
-    return items.filter(item => members.has(item.sessionId) && !item.blank).slice(0, 50).map(item => ({
-      id: item.sessionId, title: item.projections?.values.title ?? item.sessionId,
+    if (typeof id === 'string' && id.trim()) {
+      const workspaceId = id.trim()
+      const workspace = ctx.workspaceRegistry.get(workspaceId)
+      if (!workspace) throw new InputError('找不到所选项目。')
+      const members = new Set(workspace.sessionIds)
+      return items.filter(item => members.has(item.sessionId) && !item.blank).slice(0, 50).map(item => ({
+        id: item.sessionId,
+        title: item.projections?.values.title ?? item.sessionId,
+        workspaceId,
+        status: item.running ? 'running' : item.agentAvailable ? 'idle' : 'inactive',
+      }))
+    }
+    const ownerMap = new Map()
+    for (const workspace of ctx.workspaceRegistry.list()) {
+      for (const sessionId of workspace.sessionIds ?? []) {
+        if (!ownerMap.has(sessionId)) ownerMap.set(sessionId, workspace.id)
+      }
+    }
+    return items.filter(item => item.sessionId !== main && !item.blank).slice(0, 50).map(item => ({
+      id: item.sessionId,
+      title: item.projections?.values.title ?? item.sessionId,
+      workspaceId: ownerMap.get(item.sessionId) ?? null,
       status: item.running ? 'running' : item.agentAvailable ? 'idle' : 'inactive',
     }))
   }
@@ -99,12 +116,147 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     return task
   }
 
-  async function events(id) {
+  async function events(id, signal) {
     const live = ctx.sessions.get(id)
     if (live) return live.snapshotEvents()
     if (!await ctx.sessionPersistence.stat(id)) return []
-    const view = await ctx.sessionQuery.observeSession(id, { signal: closing.signal, projectionMode: 'none' })
-    try { return [...view.events] } finally { view[Symbol.dispose]() }
+    const combinedSignal = signal ? AbortSignal.any([closing.signal, signal]) : closing.signal
+    if (typeof ctx.sessionQuery?.observeSession === 'function') {
+      const view = await ctx.sessionQuery.observeSession(id, { signal: combinedSignal, projectionMode: 'none' })
+      try { return [...view.events] } finally { view[Symbol.dispose]() }
+    }
+    if (typeof ctx.sessionPersistence?.open === 'function') {
+      const handle = await ctx.sessionPersistence.open(id, 'read', { signal: combinedSignal })
+      try {
+        const result = []
+        let cursor = handle.inheritedEventCount ?? 0
+        while (true) {
+          const slice = await handle.read(cursor, 256, { signal: combinedSignal })
+          const batch = slice?.events ?? []
+          if (!batch.length) break
+          result.push(...batch)
+          cursor = (batch.at(-1)?.seq ?? cursor) + 1
+          if (batch.length < 256) break
+        }
+        return result
+      } finally { await handle.close() }
+    }
+    return []
+  }
+
+  function extractReadableMessageText(content, { isAssistant = false } = {}) {
+    if (!Array.isArray(content)) return ''
+    const textParts = []
+    let hasImage = false
+    let hasFile = false
+    const toolNames = []
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        textParts.push(block.text.trim())
+      } else if (block.type === 'image') {
+        hasImage = true
+      } else if (block.type === 'file') {
+        hasFile = true
+      } else if (isAssistant && (block.type === 'tool-call' || block.type === 'tool_use')) {
+        if (typeof block.name === 'string' && block.name.trim()) toolNames.push(block.name.trim())
+      }
+    }
+    const labels = []
+    if (hasImage) labels.push('[图片]')
+    if (hasFile) labels.push('[文件]')
+    if (textParts.length) {
+      return labels.length ? textParts.join('\n') + ' ' + labels.join(' ') : textParts.join('\n')
+    }
+    if (labels.length) return labels.join(' ')
+    if (isAssistant && toolNames.length) return '[调用工具: ' + [...new Set(toolNames)].join(', ') + ']'
+    return ''
+  }
+
+  function truncateMessageText(text, maxChars = 1500) {
+    return text.length > maxChars ? text.slice(0, maxChars) + '…' : text
+  }
+
+  async function readSession(input, signal) {
+    const id = required(input?.sessionId, '会话 ID', 120)
+    if (id === main) throw new InputError('当前会话就是助理 Bot 对话，无需重复读取。')
+    const rawLimit = Number(input?.limit)
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(60, Math.max(1, Math.floor(rawLimit))) : 20
+    const live = ctx.sessions.get(id)
+    const stat = live ? null : await ctx.sessionPersistence.stat(id)
+    if (!live && !stat) throw new InputError('找不到这个会话。')
+    const log = await events(id, signal)
+    const workspaceId = ctx.workspaceRegistry.list().find(w => w.sessionIds?.includes(id))?.id ?? null
+    const archived = Boolean(ctx.workspaceRegistry.archivedSessionIds?.includes(id))
+    const running = ctx.agents.get(id)?.status === 'running'
+    let title = log.findLast(event => event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim())?.data?.title?.trim()
+    if (!title) {
+      try {
+        const projections = ctx.get?.('sessionProjections')
+        const header = live?.header ?? stat?.header
+        if (header && typeof projections?.getProjectionsFromCache === 'function') {
+          title = projections.getProjectionsFromCache(header, ['title'])?.values?.title
+        } else if (live && typeof projections?.snapshot === 'function') {
+          title = projections.snapshot(live, ['title'])?.values?.title
+        }
+      } catch { /* fall back to session id */ }
+    }
+    if (!title || typeof title !== 'string') title = id
+
+    const ordered = []
+    const byKey = new Map()
+    for (const event of log) {
+      if (event.type === 'user/message') {
+        const kind = event.data?.source?.kind
+        if (kind && kind !== 'user' && kind !== 'schedule') continue
+        const text = extractReadableMessageText(event.data?.content)
+        if (!text) continue
+        const key = 'user:' + (event.data?.source?.rpcId || event.data?.id || event.seq)
+        if (byKey.has(key)) continue
+        const entry = { role: 'user', text: truncateMessageText(text), at: event.time ?? null }
+        byKey.set(key, entry)
+        ordered.push(entry)
+      } else if (event.type === 'assistant/message') {
+        if (event.surfaceOp === 'delta' || event.data?.interrupted === true) continue
+        const text = extractReadableMessageText(event.data?.message?.content, { isAssistant: true })
+        if (!text) continue
+        const msgId = event.data?.message?.id
+        const entry = { role: 'assistant', text: truncateMessageText(text), at: event.time ?? null }
+        if (msgId) {
+          const key = 'assistant:' + msgId
+          const existingIndex = byKey.get(key)
+          if (typeof existingIndex === 'number') {
+            ordered[existingIndex] = entry
+            continue
+          }
+          byKey.set(key, ordered.length)
+        }
+        ordered.push(entry)
+      }
+    }
+
+    const totalMessages = ordered.length
+    const sliced = ordered.slice(Math.max(0, totalMessages - limit))
+    const selectedReversed = []
+    let budget = 16000
+    for (let i = sliced.length - 1; i >= 0; i--) {
+      const msg = sliced[i]
+      if (selectedReversed.length > 0 && msg.text.length > budget) break
+      selectedReversed.push(msg)
+      budget -= msg.text.length
+    }
+    const messages = selectedReversed.reverse()
+    return {
+      sessionId: id,
+      title,
+      workspaceId,
+      running,
+      archived,
+      totalMessages,
+      returnedMessages: messages.length,
+      truncated: messages.length < totalMessages,
+      messages,
+    }
   }
 
   function ensureSession(id) {
@@ -661,7 +813,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
   }
 
   return {
-    main, store, persona, memory, memorySource, belongs, workspaces, workspaceSessions, watchSession,
+    main, store, persona, memory, memorySource, belongs, workspaces, workspaceSessions, readSession, watchSession,
     modelCatalog, createWorkspace, createSession, setSessionModel,
     settings: preferences.settings, saveSettings: preferences.saveSettings,
     messageSession: sendSessionMessage,

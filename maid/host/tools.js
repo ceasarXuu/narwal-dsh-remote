@@ -78,7 +78,7 @@ export function attachTools(agent, runtime, dependencies) {
           + 'maid_workspace_create 可以创建或登记工作区；maid_session_create 可以新建会话（可指定工作区、标题、模型与初始指令）；'
           + 'maid_session_set_model 可以切换已有会话的模型（provider、model、reasoningEffort）。不确定精确模型 ID 时先调用 maid_models。'
           + 'maid_task_create 可以把耗时事项交给后台会话（也支持可选传入 provider、model、reasoningEffort），maid_schedule 创建的安排会出现在记事本。'
-          + 'maid_project_sessions 提供项目会话概况，maid_watch_session 用于跟进会话。\n'
+          + 'maid_projects 列出所有项目，maid_project_sessions 列出指定项目或全部最近会话，maid_read_session 可直接读取任意项目会话的对话记录；需要了解各项目进展或细节时，直接通过这三个工具查看对应会话内容。maid_watch_session 用于跟进会话。\n'
           + '【主动记忆准则】记忆是纯文本列表（无标题、无范围），当前最近记忆已直接注入上下文。'
           + '只要用户在对话中自然提到以下任意长期信息，**不需要等用户开口说“记住”**，直接静默调用 maid_remember 写成一段简洁纯文本：'
           + '① 个人偏好、沟通风格、工作习惯或作息；'
@@ -89,7 +89,6 @@ export function attachTools(agent, runtime, dependencies) {
           + '一次性闲聊、临时细节和敏感凭据不要记；静默记完继续自然回复即可，无需刻意播报。'
           + (runtime.settings().sessionMessages === false ? ''
             : '\n用户明确要求把消息转给别的 DSH 会话时，用 maid_message_session；不要拿它代替常规回复。')
-          + '回答各项目的进展或查找项目事实时，可以用 maid_project_progress 直接读取已整理的进度。用户要求核对单个项目的最新进展时，传入工作区 ID 并启用 refresh。'
           + '\n用户设置的性格和表达风格\n' + runtime.persona.read()
         : '你正在 Narwal 的后台会话工作。你可以接着已有进度推进，定时消息会开始一次新的运行。'
           + 'maid_report 把进展（progress）、待用户回应的问题（waiting）和结果（completed）写回 Narwal 记事本。'),
@@ -116,21 +115,6 @@ export function attachTools(agent, runtime, dependencies) {
     }, true)
     register('maid_projects', 'List the titles and IDs of registered DSH projects.', {},
       () => runtime.workspaces(), true)
-    if (runtime.projectProgress) register('maid_project_progress', 'Read Narwal’s saved project progress and facts. Without a workspace ID, returns the saved overview for all projects without running a summary.', {
-      workspaceId: field('Exact DSH workspace ID. Omit for the global overview.', false),
-      refresh: { type: 'boolean', description: 'When the user asks for the latest progress of one specific workspace, check it for recent changes first.' },
-    }, async ({ workspaceId, refresh }) => {
-      if (workspaceId && refresh) {
-        await runtime.projectProgress.check({ workspaceId })
-        await runtime.projectProgress.refresh({ workspaceId, immediate: true })
-      }
-      const projects = runtime.projectProgress.overview({ workspaceId })
-      if (workspaceId) return projects
-      return projects.map(({ id, title, records }) => ({
-        id, title, records: records.slice(0, 3).map(({ title, status, completed, blocker, nextStep, updatedAt }) =>
-          ({ title, status, completed, blocker, nextStep, updatedAt })),
-      }))
-    }, true)
 
     if (main) {
       register('maid_profile', 'Read your display name and avatar revision. Pass either name or avatarPath to update that field, or omit both to read.', {
@@ -155,8 +139,13 @@ export function attachTools(agent, runtime, dependencies) {
       register('search_memory', 'Search Narwal’s local facts by keyword, project or subject.',
         { query: field('Prefer one or a few specific search terms') },
         ({ query }) => runtime.memory.search(query, 12), true)
-      register('maid_project_sessions', 'List visible DSH session identifiers and current activity in a named project.',
-        { workspaceId: field('Exact DSH workspace ID') }, ({ workspaceId }, exec) => runtime.workspaceSessions(workspaceId, exec.signal ?? new AbortController().signal), true)
+      register('maid_project_sessions', 'List visible DSH session identifiers and current activity in a named project, or omit workspaceId to list recent sessions across all projects and ungrouped.',
+        { workspaceId: field('Optional exact DSH workspace ID. Omit to list recent sessions across all projects.', false) },
+        ({ workspaceId }, exec) => runtime.workspaceSessions(workspaceId, exec.signal ?? new AbortController().signal), true)
+      register('maid_read_session', 'Read recent user and assistant messages from any DSH project or ungrouped session by exact session ID.', {
+        sessionId: field('Exact DSH session ID (find via maid_project_sessions)'),
+        limit: { type: 'integer', description: 'Optional max recent messages to return (1-60, default 20)' },
+      }, ({ sessionId, limit }, exec) => runtime.readSession({ sessionId, limit }, exec.signal ?? new AbortController().signal), true)
       if (runtime.settings().sessionMessages !== false) {
         register('maid_message_session', 'Send a message to another DSH session. Use it only when the user explicitly asks you to pass something to another session.', {
           sessionId: field('Exact DSH session ID to message'),

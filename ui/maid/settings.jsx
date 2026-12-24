@@ -2,7 +2,6 @@ import React, { useEffect, useState } from 'react'
 import { Button, IconPlusOutlineRegular, IconSearchOutlineRegular, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { api, dateTime } from './api.js'
 import { EditorField, StateMessage } from './fields.jsx'
-import { ProjectProgress } from './project-progress.jsx'
 
 const empty = { fact: '' }
 
@@ -78,7 +77,6 @@ export function Memory() {
       <Button className="maid-memory-create" variant="outline" size="sm"
         icon={<IconPlusOutlineRegular size={16} />} onClick={() => edit(empty)}>添加记忆</Button>
     </div>
-    <ProjectProgress />
     <StateMessage error={!editing && !forgetting ? error : ''} loading={list === null ? '正在读取记忆…' : undefined} />
     {list?.length === 0 && <p className="maid-native-muted">{query ? '没有找到相关记忆。' : '还没有记忆。'}</p>}
     {list?.length > 0 && <ul className="maid-native-list maid-memory-records">

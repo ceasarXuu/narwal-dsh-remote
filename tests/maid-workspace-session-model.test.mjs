@@ -232,4 +232,193 @@ test('desktop maid runtime and tools support models, workspace create, session c
 		model: 'deepseek-reasoner',
 		reasoningEffort: 'low',
 	})
+
+	// maid_project_progress must NOT be registered
+	assert.equal(host.registeredTools.has('maid_project_progress'), false)
+	// maid_read_session MUST be registered
+	assert.equal(host.registeredTools.has('maid_read_session'), true)
+})
+
+test('desktop maid supports listing all sessions and reading project session conversations', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-read-'))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+
+	const host = createFakeHost()
+	const store = await openStore(dir)
+	const persona = await openPersona(dir)
+	const memory = await openMemory(dir)
+	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
+	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
+	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
+	t.after(() => runtime.close())
+
+	const ws1 = host.workspaces.get('ws-1')
+	ws1.sessionIds.push('sess-a')
+
+	const richEvents = [
+		{ seq: 0, type: 'session/title', time: 1000, data: { title: 'Initial Title' } },
+		{ seq: 1, type: 'session/title', time: 1050, data: { title: 'Fix Auth Flow' } },
+		{
+			seq: 2,
+			type: 'user/message',
+			time: 1100,
+			data: {
+				id: 'u-1',
+				source: { kind: 'user', rpcId: 'rpc-1' },
+				content: [{ type: 'text', text: 'Check this screenshot' }, { type: 'image', data: '...' }],
+			},
+		},
+		// Duplicate rpcId should be deduplicated
+		{
+			seq: 3,
+			type: 'user/message',
+			time: 1105,
+			data: {
+				id: 'u-1-dup',
+				source: { kind: 'user', rpcId: 'rpc-1' },
+				content: [{ type: 'text', text: 'Check this screenshot' }],
+			},
+		},
+		{
+			seq: 4,
+			type: 'assistant/message',
+			time: 1200,
+			surfaceOp: 'append',
+			data: {
+				message: {
+					id: 'a-1',
+					content: [{ type: 'tool-call', name: 'read_file' }, { type: 'tool-call', name: 'grep' }],
+				},
+			},
+		},
+		// Same assistant message id replaces previous entry
+		{
+			seq: 5,
+			type: 'assistant/message',
+			time: 1300,
+			surfaceOp: 'append',
+			data: {
+				message: {
+					id: 'a-2',
+					content: [{ type: 'text', text: 'Draft reply' }],
+				},
+			},
+		},
+		{
+			seq: 6,
+			type: 'assistant/message',
+			time: 1350,
+			surfaceOp: 'delta',
+			data: {
+				message: {
+					id: 'a-2',
+					content: [{ type: 'text', text: 'Should be skipped' }],
+				},
+			},
+		},
+		{
+			seq: 7,
+			type: 'assistant/message',
+			time: 1400,
+			surfaceOp: 'append',
+			data: {
+				message: {
+					id: 'a-2',
+					content: [{ type: 'text', text: 'Fixed the token check.' }],
+				},
+			},
+		},
+		{
+			seq: 8,
+			type: 'user/message',
+			time: 1500,
+			data: { id: 'u-2', source: { kind: 'user' }, content: [{ type: 'text', text: 'Ship it' }] },
+		},
+	]
+	host.sessions.set('sess-a', {
+		id: 'sess-a',
+		header: { cwd: '/tmp' },
+		snapshotEvents: () => richEvents,
+	})
+	host.ctx.sessionController.list = async () => ({
+		items: [
+			{ sessionId: runtime.main, blank: false, running: false, agentAvailable: true, projections: { values: { title: 'Narwal' } } },
+			{ sessionId: 'sess-a', blank: false, running: true, agentAvailable: true, projections: { values: { title: 'Fix Auth Flow' } } },
+			{ sessionId: 'sess-ungrouped', blank: false, running: false, agentAvailable: true, projections: { values: { title: 'Quick Note' } } },
+			{ sessionId: 'sess-blank', blank: true, running: false, agentAvailable: true, projections: { values: { title: '' } } },
+		],
+	})
+
+	const agent = {
+		id: runtime.main,
+		session: { id: runtime.main, header: { cwd: dir }, snapshotEvents: () => [] },
+		ctx: {
+			tools: {
+				register: tool => {
+					host.registeredTools.set(tool.name, tool)
+					return () => host.registeredTools.delete(tool.name)
+				},
+			},
+			systemPrompt: {
+				getSectionOrder: () => 10,
+				section: () => () => {},
+				context: () => () => {},
+			},
+			get: () => undefined,
+		},
+	}
+	const disposeTools = attachTools(agent, runtime, { defineTool: def => def })
+	t.after(() => disposeTools())
+
+	const execTool = async (name, args = {}) => {
+		const tool = host.registeredTools.get(name)
+		assert.ok(tool, `tool ${name} should be registered`)
+		return tool.execute(args, { agent, signal: new AbortController().signal })
+	}
+
+	const scoped = await execTool('maid_project_sessions', { workspaceId: 'ws-1' })
+	assert.deepEqual(scoped, [
+		{ id: 'sess-a', title: 'Fix Auth Flow', workspaceId: 'ws-1', status: 'running' },
+	])
+
+	const all = await execTool('maid_project_sessions', {})
+	assert.deepEqual(all, [
+		{ id: 'sess-a', title: 'Fix Auth Flow', workspaceId: 'ws-1', status: 'running' },
+		{ id: 'sess-ungrouped', title: 'Quick Note', workspaceId: null, status: 'idle' },
+	])
+
+	const full = await execTool('maid_read_session', { sessionId: 'sess-a' })
+	assert.equal(full.sessionId, 'sess-a')
+	assert.equal(full.title, 'Fix Auth Flow')
+	assert.equal(full.workspaceId, 'ws-1')
+	assert.equal(full.totalMessages, 4)
+	assert.equal(full.returnedMessages, 4)
+	assert.equal(full.truncated, false)
+	assert.deepEqual(
+		full.messages.map(m => ({ role: m.role, text: m.text })),
+		[
+			{ role: 'user', text: 'Check this screenshot [图片]' },
+			{ role: 'assistant', text: '[调用工具: read_file, grep]' },
+			{ role: 'assistant', text: 'Fixed the token check.' },
+			{ role: 'user', text: 'Ship it' },
+		],
+	)
+
+	const limited = await execTool('maid_read_session', { sessionId: 'sess-a', limit: 2 })
+	assert.equal(limited.totalMessages, 4)
+	assert.equal(limited.returnedMessages, 2)
+	assert.equal(limited.truncated, true)
+	assert.deepEqual(
+		limited.messages.map(m => m.text),
+		['Fixed the token check.', 'Ship it'],
+	)
+
+	await assert.rejects(
+		() => execTool('maid_read_session', { sessionId: runtime.main }),
+		/无需重复读取/,
+	)
+	await assert.rejects(
+		() => execTool('maid_read_session', { sessionId: 'sess-missing' }),
+		/找不到这个会话/,
+	)
 })
