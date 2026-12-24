@@ -177,6 +177,156 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     return text.length > maxChars ? text.slice(0, maxChars) + '…' : text
   }
 
+  function resolveSessionTitle(id, log, fallback) {
+    const fromLog = Array.isArray(log)
+      ? log.findLast(event => event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim())?.data?.title?.trim()
+      : ''
+    if (fromLog) return fromLog
+    try {
+      const live = ctx.sessions.get(id)
+      const projections = ctx.get?.('sessionProjections')
+      if (live && typeof projections?.snapshot === 'function') {
+        const title = projections.snapshot(live, ['title'])?.values?.title
+        if (typeof title === 'string' && title.trim()) return title.trim()
+      }
+      if (live?.header && typeof projections?.getProjectionsFromCache === 'function') {
+        const title = projections.getProjectionsFromCache(live.header, ['title'])?.values?.title
+        if (typeof title === 'string' && title.trim()) return title.trim()
+      }
+    } catch { /* fall back */ }
+    if (typeof fallback === 'string' && fallback.trim()) return fallback.trim()
+    return id
+  }
+
+  function formatDispatchCompletionNotice({ sessionId: targetId, title, status, replyPreview, errorMessage }) {
+    const statusLabel = status === 'completed' ? '已完成'
+      : status === 'error' ? '执行失败'
+        : status === 'aborted' ? '已中断'
+          : status
+    const summaryText = status === 'error' && errorMessage
+      ? errorMessage + (replyPreview ? '\n' + replyPreview : '')
+      : (replyPreview || '（无正文回复）')
+    return [
+      '[会话完成通知]',
+      `你发往会话「${title}」（sessionId: ${targetId}）的对话已结束。`,
+      `- 状态：${statusLabel}（${status}）`,
+      `- 回复摘要：${summaryText}`,
+      '（如需查看完整对话内容，可调用 maid_read_session。请简要向用户同步结果或按原计划继续推进；不要对同一条完成通知重复发回原会话。）',
+    ].join('\n')
+  }
+
+  async function trackDispatch({ sessionId: targetId, requestId, title, promptPreview, afterSeq }) {
+    await store.mutate(state => {
+      state.dispatches = Array.isArray(state.dispatches) ? state.dispatches : []
+      state.dispatches.push({
+        id: randomUUID(),
+        sessionId: targetId,
+        requestId,
+        title: title || targetId,
+        promptPreview: promptPreview || '',
+        afterSeq: Number.isFinite(afterSeq) ? afterSeq : -1,
+        createdAt: now(),
+        notified: false,
+      })
+      const pending = state.dispatches.filter(item => !item.notified)
+      const done = state.dispatches.filter(item => item.notified).slice(-20)
+      state.dispatches = [...pending, ...done]
+    })
+  }
+
+  async function confirmDispatches(target, log) {
+    const waiting = (store.read().dispatches ?? []).filter(item => item.sessionId === target && !item.notified)
+    if (!waiting.length || !Array.isArray(log) || !log.length) return
+    const matches = []
+    for (const item of waiting) {
+      const matchedUser = log.find(event =>
+        event.seq > item.afterSeq
+        && event.type === 'user/message'
+        && (event.data?.source?.rpcId === item.requestId || event.data?.id === item.requestId))
+      let anchorSeq = item.afterSeq
+      if (matchedUser) {
+        anchorSeq = matchedUser.seq
+      } else {
+        const earlierOtherUser = log.some(event =>
+          event.seq > item.afterSeq
+          && event.type === 'user/message'
+          && typeof event.data?.source?.rpcId === 'string'
+          && event.data.source.rpcId.length > 0
+          && event.data.source.rpcId !== item.requestId)
+        if (earlierOtherUser) continue
+      }
+      const turnEnd = log.find(event => event.seq > anchorSeq && event.type === 'turn/end')
+      if (!turnEnd) continue
+      const reasonKind = turnEnd.data?.reason?.kind
+      const status = reasonKind === 'error' ? 'error'
+        : (reasonKind === 'cancelled' || reasonKind === 'aborted' || reasonKind === 'interrupted') ? 'aborted'
+          : 'completed'
+      const errorMessage = typeof turnEnd.data?.reason?.error?.message === 'string'
+        ? turnEnd.data.reason.error.message.trim().slice(0, 500)
+        : ''
+      let replyPreview = ''
+      for (let i = log.length - 1; i >= 0; i--) {
+        const ev = log[i]
+        if (ev.seq <= anchorSeq || ev.seq > turnEnd.seq) continue
+        if (ev.type !== 'assistant/message' || ev.surfaceOp === 'delta' || ev.data?.interrupted === true) continue
+        const text = extractReadableMessageText(ev.data?.message?.content, { isAssistant: true })
+        if (text) {
+          replyPreview = truncateMessageText(text, 500)
+          break
+        }
+      }
+      const title = resolveSessionTitle(target, log, item.title)
+      matches.push({
+        id: item.id,
+        status,
+        noticeText: formatDispatchCompletionNotice({
+          sessionId: target,
+          title,
+          status,
+          replyPreview,
+          errorMessage,
+        }),
+      })
+    }
+    if (!matches.length) return
+    let enqueued = 0
+    await store.mutate(state => {
+      state.dispatches = Array.isArray(state.dispatches) ? state.dispatches : []
+      for (const match of matches) {
+        const saved = state.dispatches.find(item => item.id === match.id)
+        if (!saved || saved.notified) continue
+        saved.notified = true
+        saved.completedAt = now()
+        saved.status = match.status
+        state.inputs.push(job(main, match.noticeText, 'queue'))
+        enqueued += 1
+      }
+      const pending = state.dispatches.filter(item => !item.notified)
+      const done = state.dispatches.filter(item => item.notified).slice(-20)
+      state.dispatches = [...pending, ...done]
+    })
+    if (enqueued > 0) wake()
+  }
+
+  async function messageSession(target, text, callerId) {
+    const afterSeq = typeof target === 'string' && target.trim()
+      ? ((await events(target.trim()).catch(() => [])).at(-1)?.seq ?? -1)
+      : -1
+    const res = await sendSessionMessage(target, text, callerId)
+    await trackDispatch({
+      sessionId: res.sessionId,
+      requestId: res.requestId,
+      title: resolveSessionTitle(res.sessionId, []),
+      promptPreview: String(text ?? '').trim().slice(0, 160),
+      afterSeq,
+    })
+    const live = ctx.sessions.get(res.sessionId)
+    if (!live || await ctx.sessions.flush(live)) {
+      await confirmDispatches(res.sessionId, await events(res.sessionId).catch(() => []))
+    }
+    return { sessionId: res.sessionId, accepted: res.accepted }
+  }
+
   async function readSession(input, signal) {
     const id = required(input?.sessionId, '会话 ID', 120)
     if (id === main) throw new InputError('当前会话就是助理 Bot 对话，无需重复读取。')
@@ -189,15 +339,13 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     const workspaceId = ctx.workspaceRegistry.list().find(w => w.sessionIds?.includes(id))?.id ?? null
     const archived = Boolean(ctx.workspaceRegistry.archivedSessionIds?.includes(id))
     const running = ctx.agents.get(id)?.status === 'running'
-    let title = log.findLast(event => event.type === 'session/title' && typeof event.data?.title === 'string' && event.data.title.trim())?.data?.title?.trim()
-    if (!title) {
+    let title = resolveSessionTitle(id, log, '')
+    if (!title || title === id) {
       try {
         const projections = ctx.get?.('sessionProjections')
         const header = live?.header ?? stat?.header
         if (header && typeof projections?.getProjectionsFromCache === 'function') {
-          title = projections.getProjectionsFromCache(header, ['title'])?.values?.title
-        } else if (live && typeof projections?.snapshot === 'function') {
-          title = projections.snapshot(live, ['title'])?.values?.title
+          title = projections.getProjectionsFromCache(header, ['title'])?.values?.title || id
         }
       } catch { /* fall back to session id */ }
     }
@@ -433,14 +581,23 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     const liveAfter = ctx.sessions.get(id)
     if (liveAfter) await ctx.sessions.flush(liveAfter).catch(() => {})
     if (prompt) {
+      const requestId = randomUUID()
       await ctx.sessionController.prompt({
         sessionId: id,
-        requestId: randomUUID(),
+        requestId,
         mode: 'queue',
         content: [{ type: 'text', text: prompt }],
       }, closing.signal)
       const livePrompted = ctx.sessions.get(id)
       if (livePrompted) await ctx.sessions.flush(livePrompted).catch(() => {})
+      await trackDispatch({
+        sessionId: id,
+        requestId,
+        title: title ?? id,
+        promptPreview: prompt.slice(0, 160),
+        afterSeq: -1,
+      })
+      await confirmDispatches(id, await events(id).catch(() => []))
     }
     return {
       sessionId: id,
@@ -686,6 +843,10 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
 
   async function onEvent(session, event) {
     const target = session.id
+    if (event.type === 'turn/end'
+      && store.read().dispatches?.some(item => item.sessionId === target && !item.notified)) {
+      if (await ctx.sessions.flush(session)) await confirmDispatches(target, await events(target))
+    }
     if (event.type === 'turn/end' && event.data.reason.kind === 'completed'
       && store.read().tasks.some(task => task.watched === target && task.status === 'waiting')) {
       if (await ctx.sessions.flush(session)) await confirmWatch(target, [event])
@@ -799,6 +960,11 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
       try { await confirmWatch(id, await events(id)) }
       catch (error) { ctx.logger?.warn('Narwal 关注事项待恢复：' + error.message) }
     }
+    const dispatched = new Set((store.read().dispatches ?? []).filter(item => !item.notified).map(item => item.sessionId))
+    for (const id of dispatched) {
+      try { await confirmDispatches(id, await events(id)) }
+      catch (error) { ctx.logger?.warn('Narwal 会话完成通知待恢复：' + error.message) }
+    }
     try {
       const liveMain = ctx.sessions.get(main)
       if (liveMain) await syncMainSessionTitle(liveMain)
@@ -816,7 +982,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     main, store, persona, memory, memorySource, belongs, workspaces, workspaceSessions, readSession, watchSession,
     modelCatalog, createWorkspace, createSession, setSessionModel,
     settings: preferences.settings, saveSettings: preferences.saveSettings,
-    messageSession: sendSessionMessage,
+    messageSession,
     readTask, taskCreate, taskReply, taskCancel, taskReport, ensureSession,
     syncMainTitle: () => syncMainSessionTitle(),
     setSchedules: service => { schedules = service },

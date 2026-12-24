@@ -422,3 +422,133 @@ test('desktop maid supports listing all sessions and reading project session con
 		/找不到这个会话/,
 	)
 })
+
+test('desktop maid notifies bot main session when dispatched messages or created sessions finish', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-dispatch-'))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+
+	const host = createFakeHost()
+	const store = await openStore(dir)
+	const persona = await openPersona(dir)
+	const memory = await openMemory(dir)
+	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
+	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
+	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
+	t.after(() => runtime.close())
+
+	const sessionLogs = new Map()
+	const makeDynamicSession = id => ({
+		id,
+		header: { cwd: '/tmp' },
+		snapshotEvents: () => sessionLogs.get(id) ?? [],
+	})
+	const targetLog = [
+		{ seq: 0, type: 'session/title', time: 100, data: { title: 'Backend Refactor' } },
+		{ seq: 1, type: 'user/message', time: 110, data: { id: 'u-old', source: { kind: 'user', rpcId: 'rpc-old' }, content: [{ type: 'text', text: 'old task' }] } },
+	]
+	sessionLogs.set('sess-target', targetLog)
+	host.sessions.set('sess-target', makeDynamicSession('sess-target'))
+
+	const origPrompt = host.ctx.sessionController.prompt
+	const sentRequestIds = new Map()
+	host.ctx.sessionController.prompt = async (args, signal) => {
+		sentRequestIds.set(args.sessionId, args.requestId)
+		if (args.sessionId && !host.sessions.has(args.sessionId)) {
+			sessionLogs.set(args.sessionId, [])
+			host.sessions.set(args.sessionId, makeDynamicSession(args.sessionId))
+		}
+		return origPrompt(args, signal)
+	}
+
+	const agent = {
+		id: runtime.main,
+		session: { id: runtime.main, header: { cwd: dir }, snapshotEvents: () => [] },
+		ctx: {
+			tools: {
+				register: tool => {
+					host.registeredTools.set(tool.name, tool)
+					return () => host.registeredTools.delete(tool.name)
+				},
+			},
+			systemPrompt: {
+				getSectionOrder: () => 10,
+				section: () => () => {},
+				context: () => () => {},
+			},
+			get: () => undefined,
+		},
+	}
+	const disposeTools = attachTools(agent, runtime, { defineTool: def => def })
+	t.after(() => disposeTools())
+
+	const execTool = async (name, args = {}) => {
+		const tool = host.registeredTools.get(name)
+		assert.ok(tool, `tool ${name} should be registered`)
+		return tool.execute(args, { agent, signal: new AbortController().signal })
+	}
+
+	// 1. Dispatch message to existing busy session
+	const sent = await execTool('maid_message_session', {
+		sessionId: 'sess-target',
+		message: 'Please run migration check',
+	})
+	assert.equal(sent.accepted, true)
+	const botReqId = sentRequestIds.get('sess-target')
+	assert.ok(botReqId)
+
+	// Earlier unrelated user turn finishes first — must NOT trigger bot completion notice
+	targetLog.push(
+		{ seq: 2, type: 'user/message', time: 120, data: { id: 'u-prior', source: { kind: 'user', rpcId: 'rpc-prior' }, content: [{ type: 'text', text: 'queued before bot' }] } },
+		{ seq: 3, type: 'assistant/message', time: 130, surfaceOp: 'append', data: { message: { id: 'a-prior', content: [{ type: 'text', text: 'Unrelated reply' }] } } },
+		{ seq: 4, type: 'turn/end', time: 140, data: { reason: { kind: 'completed' } } },
+	)
+	runtime.runEvent(host.sessions.get('sess-target'), targetLog.at(-1))
+	await new Promise(resolve => setTimeout(resolve, 40))
+	assert.equal(store.read().inputs.filter(i => i.target === runtime.main).length, 0)
+
+	// Now the Bot's dispatched turn finishes — MUST notify main session once
+	targetLog.push(
+		{ seq: 5, type: 'user/message', time: 150, data: { id: 'u-bot', source: { kind: 'user', rpcId: botReqId }, content: [{ type: 'text', text: 'Please run migration check' }] } },
+		{ seq: 6, type: 'assistant/message', time: 160, surfaceOp: 'append', data: { message: { id: 'a-bot', content: [{ type: 'text', text: 'Migration check passed with zero issues.' }] } } },
+		{ seq: 7, type: 'turn/end', time: 170, data: { reason: { kind: 'completed' } } },
+	)
+	runtime.runEvent(host.sessions.get('sess-target'), targetLog.at(-1))
+	await new Promise(resolve => setTimeout(resolve, 60))
+
+	const notices1 = store.read().inputs.filter(i => i.target === runtime.main)
+	assert.equal(notices1.length, 1)
+	assert.match(notices1[0].text, /\[会话完成通知\]/)
+	assert.match(notices1[0].text, /Backend Refactor/)
+	assert.match(notices1[0].text, /已完成（completed）/)
+	assert.match(notices1[0].text, /Migration check passed with zero issues\./)
+
+	// A subsequent turn/end must NOT duplicate the notification
+	targetLog.push(
+		{ seq: 8, type: 'user/message', time: 180, data: { id: 'u-later', source: { kind: 'user', rpcId: 'rpc-later' }, content: [{ type: 'text', text: 'later' }] } },
+		{ seq: 9, type: 'turn/end', time: 190, data: { reason: { kind: 'completed' } } },
+	)
+	runtime.runEvent(host.sessions.get('sess-target'), targetLog.at(-1))
+	await new Promise(resolve => setTimeout(resolve, 40))
+	assert.equal(store.read().inputs.filter(i => i.target === runtime.main).length, 1)
+
+	// 2. Create session with initial prompt that fails with error
+	const created = await execTool('maid_session_create', {
+		title: 'Failing Job',
+		prompt: 'Run broken script',
+	})
+	const failReqId = sentRequestIds.get(created.sessionId)
+	const failLog = [
+		{ seq: 0, type: 'user/message', time: 200, data: { id: 'uf', source: { kind: 'user', rpcId: failReqId }, content: [{ type: 'text', text: 'Run broken script' }] } },
+		{ seq: 1, type: 'turn/end', time: 210, data: { reason: { kind: 'error', error: { message: 'Model quota exceeded' } } } },
+	]
+	sessionLogs.set(created.sessionId, failLog)
+	host.sessions.set(created.sessionId, makeDynamicSession(created.sessionId))
+	runtime.runEvent(host.sessions.get(created.sessionId), failLog.at(-1))
+	await new Promise(resolve => setTimeout(resolve, 60))
+
+	const notices2 = store.read().inputs.filter(i => i.target === runtime.main)
+	assert.equal(notices2.length, 2)
+	assert.match(notices2[1].text, /Failing Job/)
+	assert.match(notices2[1].text, /执行失败（error）/)
+	assert.match(notices2[1].text, /Model quota exceeded/)
+})

@@ -43,9 +43,10 @@ export function createSessionMessages({ ctx, store, settings, signal }) {
     if (ctx.workspaceRegistry.archivedSessionIds.includes(id)) throw new InputError('目标会话已归档，请先取消归档。')
     if (ctx.sessions.get(id)?.header?.parentSession) throw new InputError('不能给子会话发消息。')
     let result
+    const requestId = randomUUID()
     try {
       result = await ctx.sessionController.prompt({
-        sessionId: id, requestId: randomUUID(), mode: 'queue',
+        sessionId: id, requestId, mode: 'queue',
         content: [{ type: 'text', text: body }],
       }, signal)
     } catch (error) {
@@ -55,6 +56,6 @@ export function createSessionMessages({ ctx, store, settings, signal }) {
     if (!result.accepted) throw new Error('DSH 尚未接收该消息。')
     const session = ctx.sessions.get(id)
     if (session && !await ctx.sessions.flush(session)) throw new Error('DSH 尚未保存该消息。')
-    return { sessionId: id, accepted: true }
+    return { sessionId: id, accepted: true, requestId }
   }
 }

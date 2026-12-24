@@ -55,12 +55,13 @@ export async function openStore(root) {
   const path = join(root, 'work.json')
   const previous = await storedText(path, 'utf8')
   let state = previous === undefined
-    ? { version: 1, sessionId: 'session-' + randomUUID(), inputs: [], notes: [], tasks: [], settings: { ...DEFAULT_SETTINGS } }
+    ? { version: 1, sessionId: 'session-' + randomUUID(), inputs: [], notes: [], tasks: [], dispatches: [], settings: { ...DEFAULT_SETTINGS } }
     : JSON.parse(previous)
   if (state.version !== 1 || typeof state.sessionId !== 'string'
     || !['inputs', 'notes', 'tasks'].every(key => Array.isArray(state[key]))) {
     throw new Error('Narwal 无法读取此版本的工作记录。')
   }
+  state.dispatches = Array.isArray(state.dispatches) ? state.dispatches : []
   // Records written before the settings block existed gain the defaults in memory;
   // the next mutate persists them without a separate migration step.
   state.settings = { ...DEFAULT_SETTINGS, ...(state.settings && typeof state.settings === 'object' ? state.settings : {}) }
