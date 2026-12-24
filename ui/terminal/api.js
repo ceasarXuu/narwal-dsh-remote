@@ -1,27 +1,4 @@
 const BASE = '/plugin/narwal-terminal'
-const FONT_SIZE_KEY = 'narwal.remoteTerminal.fontSize'
-
-export function clampFontSize(value) {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return 14
-  return Math.max(12, Math.min(18, Math.round(n)))
-}
-
-export function loadFontSize() {
-  try {
-    if (typeof localStorage === 'undefined') return 14
-    const saved = localStorage.getItem(FONT_SIZE_KEY)
-    return saved ? clampFontSize(saved) : 14
-  } catch {
-    return 14
-  }
-}
-
-export function saveFontSize(size) {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(FONT_SIZE_KEY, String(clampFontSize(size)))
-  } catch { /* ignore */ }
-}
 
 async function request(path, { method = 'GET', body, signal } = {}) {
   const init = { method, signal, credentials: 'same-origin', headers: {} }
@@ -43,8 +20,6 @@ export const terminalApi = {
   }),
   revive: id => request(`sessions/${encodeURIComponent(id)}/revive`, { method: 'POST', body: {} }),
   input: (id, data) => request(`sessions/${encodeURIComponent(id)}/input`, { method: 'POST', body: { data } }),
-  resize: (id, body) => request(`sessions/${encodeURIComponent(id)}/size`, { method: 'POST', body }),
-  resume: id => request(`sessions/${encodeURIComponent(id)}/resume`, { method: 'POST', body: {} }),
   close: id => request(`sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   sessionEventsUrl: id => `${BASE}/sessions/${encodeURIComponent(id)}/events`,
 }
@@ -58,12 +33,9 @@ export function createTerminalStore() {
     terminals: [],
     selectedId: null,
     panelActive: false,
-    toast: null,
-    fontSize: loadFontSize(),
     error: '',
   }
   const listeners = new Set()
-  let toastTimer
   let es
   let disposed = false
   let controller
@@ -72,16 +44,6 @@ export function createTerminalStore() {
   const setState = patch => {
     state = { ...state, ...patch }
     emit()
-  }
-
-  function showToast(message) {
-    if (disposed || !message) return
-    clearTimeout(toastTimer)
-    setState({ toast: message })
-    toastTimer = setTimeout(() => {
-      toastTimer = undefined
-      if (!disposed) setState({ toast: null })
-    }, 3200)
   }
 
   function upsert(term) {
@@ -104,16 +66,7 @@ export function createTerminalStore() {
       remove(payload.terminalId ?? payload.terminal?.id)
       return
     }
-    if (payload.terminal) {
-      upsert(payload.terminal)
-      if (payload.reason === 'remote-reclaimed') {
-        const t = payload.terminal
-        showToast(`手机端已重连，已自动切回远程画布 ${t.remoteCols ?? t.cols}×${t.remoteRows ?? t.rows}`)
-      } else if (payload.reason === 'restored-remote') {
-        const t = payload.terminal
-        showToast(`已恢复远程画布 ${t.remoteCols ?? t.cols}×${t.remoteRows ?? t.rows}`)
-      }
-    }
+    if (payload.terminal) upsert(payload.terminal)
   }
 
   function start() {
@@ -152,8 +105,6 @@ export function createTerminalStore() {
 
   function dispose() {
     disposed = true
-    clearTimeout(toastTimer)
-    toastTimer = undefined
     controller?.abort()
     controller = undefined
     try { es?.close?.() } catch { /* ignore */ }
@@ -171,14 +122,8 @@ export function createTerminalStore() {
       const next = active === true
       if (state.panelActive !== next) setState({ panelActive: next })
     },
-    setFontSize: size => {
-      const next = clampFontSize(size)
-      saveFontSize(next)
-      setState({ fontSize: next })
-    },
     upsert,
     remove,
-    showToast,
     setError: error => setState({ error: error || '' }),
   }
 }

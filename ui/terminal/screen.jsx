@@ -1,66 +1,97 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { terminalApi } from './api.js'
 
 const TERM_FONT_FAMILY = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace'
-const TERM_THEME = {
-  background: '#0d0f12',
-  foreground: '#d7dce5',
-  cursor: '#7ab0ff',
-  cursorAccent: '#0d0f12',
-  selectionBackground: 'rgba(79, 140, 255, 0.32)',
-  black: '#1f2329',
-  red: '#ff6b6b',
-  green: '#4ade80',
-  yellow: '#f6c453',
-  blue: '#6aa6ff',
-  magenta: '#c084fc',
-  cyan: '#56d4dd',
-  white: '#d7dce5',
-  brightBlack: '#6c7382',
-  brightRed: '#ff8e8e',
-  brightGreen: '#6ee7a0',
-  brightYellow: '#ffd77a',
-  brightBlue: '#93c5fd',
-  brightMagenta: '#d8b4fe',
-  brightCyan: '#7ee6ee',
-  brightWhite: '#f3f5f8',
-}
+const TERM_FONT_SIZE = 13
 
-export function estimateCellMetrics(fontSize) {
-  return { width: fontSize * 0.602, height: Math.max(14, Math.ceil(fontSize * 1.24)) }
-}
-
-function measureTermCell(term, fontSize) {
-  const cell = term?._core?._renderService?.dimensions?.css?.cell
-  if (cell && cell.width > 0 && cell.height > 0) {
-    return { width: cell.width, height: cell.height }
+function readCssColor(name, fallback) {
+  try {
+    if (typeof window?.getComputedStyle !== 'function' || !document?.documentElement) return fallback
+    const value = window.getComputedStyle(document.documentElement).getPropertyValue(name)?.trim()
+    return value || fallback
+  } catch {
+    return fallback
   }
-  return estimateCellMetrics(fontSize)
 }
 
-export function measureMaxDesktopDims(stageEl, fontSize) {
-  const fallback = { cols: 112, rows: 32 }
-  if (!stageEl || typeof stageEl.getBoundingClientRect !== 'function') return fallback
-  const rect = stageEl.getBoundingClientRect()
-  const availW = Math.max(200, rect.width - 76)
-  const availH = Math.max(140, rect.height - 140)
-  const cell = estimateCellMetrics(fontSize)
-  const cols = Math.max(20, Math.min(240, Math.floor(availW / cell.width)))
-  const rows = Math.max(5, Math.min(100, Math.floor(availH / cell.height)))
-  return { cols, rows }
+function isLightColor(cssColor) {
+  const hex = cssColor.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    const raw = hex[1].length === 3 ? hex[1].replace(/./g, c => c + c) : hex[1]
+    const r = parseInt(raw.slice(0, 2), 16)
+    const g = parseInt(raw.slice(2, 4), 16)
+    const b = parseInt(raw.slice(4, 6), 16)
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 160
+  }
+  const rgb = cssColor.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/i)
+  if (rgb) {
+    return (0.299 * Number(rgb[1]) + 0.587 * Number(rgb[2]) + 0.114 * Number(rgb[3])) > 160
+  }
+  return false
+}
+
+function buildTheme() {
+  const bg = readCssColor('--dsw-alias-bg-base', '#151517')
+  const fg = readCssColor('--dsw-alias-label-primary', isLightColor(bg) ? '#1f2329' : '#e5e7eb')
+  if (isLightColor(bg)) {
+    return {
+      background: bg,
+      foreground: fg,
+      cursor: '#1f2329',
+      cursorAccent: bg,
+      selectionBackground: 'rgba(37, 99, 235, 0.2)',
+      black: '#1f2329',
+      red: '#cf222e',
+      green: '#1a7f37',
+      yellow: '#9a6700',
+      blue: '#0969da',
+      magenta: '#8250df',
+      cyan: '#1b7c83',
+      white: '#6e7781',
+      brightBlack: '#57606a',
+      brightRed: '#a40e26',
+      brightGreen: '#116329',
+      brightYellow: '#633c01',
+      brightBlue: '#0550ae',
+      brightMagenta: '#6639ba',
+      brightCyan: '#0a3069',
+      brightWhite: '#1f2329',
+    }
+  }
+  return {
+    background: bg,
+    foreground: fg,
+    cursor: '#9ca3af',
+    cursorAccent: bg,
+    selectionBackground: 'rgba(255, 255, 255, 0.16)',
+    black: '#24272e',
+    red: '#ff6b6b',
+    green: '#4ade80',
+    yellow: '#f0b84c',
+    blue: '#75aaff',
+    magenta: '#c490ff',
+    cyan: '#5cd6df',
+    white: '#d7dce5',
+    brightBlack: '#767d8a',
+    brightRed: '#ff9494',
+    brightGreen: '#74e8a4',
+    brightYellow: '#ffd77a',
+    brightBlue: '#9bc4ff',
+    brightMagenta: '#dab8ff',
+    brightCyan: '#85e8f0',
+    brightWhite: '#f5f6f8',
+  }
 }
 
 /**
- * Authoritative-size xterm.js viewer:
- * - Strictly renders at host `cols × rows` (NO FitAddon auto-resize).
- * - Font size scaling (`12px..18px`) only changes visual pixel width, never PTY dims.
+ * Pure full-bleed xterm.js viewer synced strictly at the host's authoritative `cols × rows`
+ * (remote canvas width priority, zero FitAddon fighting the phone, zero extra chrome).
  */
-export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
+export function TerminalScreen({ terminal, onMeta, onError }) {
   const hostRef = useRef(null)
   const termRef = useRef(null)
   const interactiveRef = useRef(false)
-  const [frameWidth, setFrameWidth] = useState(null)
 
   const terminalId = terminal?.id
   const createdAt = terminal?.createdAt
@@ -75,22 +106,19 @@ export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
     const term = new Terminal({
       cols,
       rows,
-      fontSize,
+      fontSize: TERM_FONT_SIZE,
       fontFamily: TERM_FONT_FAMILY,
-      lineHeight: 1.24,
+      lineHeight: 1.35,
       cursorBlink: state === 'running',
       scrollback: 5000,
       convertEol: false,
-      theme: TERM_THEME,
+      theme: buildTheme(),
       allowProposedApi: false,
     })
     termRef.current = term
     term.open(el)
-    const syncWidth = () => {
-      const cell = measureTermCell(term, term.options.fontSize || fontSize)
-      setFrameWidth(Math.ceil(cell.width * term.cols + 20))
-    }
-    syncWidth()
+    if (state === 'running') term.focus()
+
     const inputSub = term.onData(data => {
       if (!interactiveRef.current) return
       void terminalApi.input(terminalId, data).catch(err => onError?.(err.message))
@@ -109,7 +137,6 @@ export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
             const nextRows = Number(data.terminal.rows)
             if (nextCols >= 20 && nextRows >= 5 && (term.cols !== nextCols || term.rows !== nextRows)) {
               term.resize(nextCols, nextRows)
-              syncWidth()
             }
           }
         } catch { /* ignore */ }
@@ -136,7 +163,6 @@ export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
             const nextRows = Number(next.rows)
             if (nextCols >= 20 && nextRows >= 5 && (term.cols !== nextCols || term.rows !== nextRows)) {
               term.resize(nextCols, nextRows)
-              syncWidth()
             }
           }
         } catch { /* ignore */ }
@@ -149,7 +175,6 @@ export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
       term.dispose()
       termRef.current = null
     }
-    // Re-create xterm + SSE cleanly only when switching terminal or reviving a new instance.
   }, [terminalId, createdAt])
 
   useEffect(() => {
@@ -158,26 +183,16 @@ export function TerminalScreen({ terminal, fontSize, onMeta, onError }) {
     if (term.cols !== cols || term.rows !== rows) {
       term.resize(cols, rows)
     }
-    const cell = measureTermCell(term, fontSize)
-    setFrameWidth(Math.ceil(cell.width * cols + 20))
-  }, [cols, rows, fontSize])
+  }, [cols, rows])
 
   useEffect(() => {
     const term = termRef.current
     if (!term) return
-    term.options.fontSize = fontSize
     term.options.cursorBlink = state === 'running'
-    const raf = typeof requestAnimationFrame === 'function'
-      ? requestAnimationFrame(() => {
-          const cell = measureTermCell(term, fontSize)
-          setFrameWidth(Math.ceil(cell.width * term.cols + 20))
-        })
-      : null
-    return () => { if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf) }
-  }, [fontSize, state])
+    if (state === 'running') term.focus()
+  }, [state])
 
-  const fallbackW = Math.ceil(estimateCellMetrics(fontSize).width * cols + 20)
-  return <div className="nrt-xterm-wrap" style={{ width: `${frameWidth ?? fallbackW}px`, maxWidth: '100%' }}>
+  return <div className="nrt-body" onClick={() => termRef.current?.focus()}>
     <div ref={hostRef} />
   </div>
 }
