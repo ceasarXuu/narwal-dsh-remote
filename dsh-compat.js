@@ -209,6 +209,7 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 		timeline: hasTimelineCapability(ctx),
 		sessionAutoResume: hasGatewayMethod(gateway, ['sessionAutoResume/watch'], false)
 			|| Boolean(safeService(ctx, 'sessionAutoResume')),
+		sessionReadState: Boolean(safeService(ctx, 'sessionStatus')),
 	}
 }
 

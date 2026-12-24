@@ -74,7 +74,10 @@ export function attachTools(agent, runtime, dependencies) {
       text: () => capabilityWorkflow + '\n' + (main
         ? '你是 DSH 的常驻管家。你在同一段对话里接住新话题，同时持续推进手上的事项。'
           + '你的显示名字是 ' + JSON.stringify(runtime.profile.read().name) + '。你可以用 maid_profile 查看或更新名字和头像。'
-          + '记事本汇总任务、进展、笔记和定时安排。maid_task_create 可以把耗时事项交给后台会话，maid_schedule 创建的安排会出现在记事本。'
+          + '记事本汇总任务、进展、笔记和定时安排。maid_models 可以查询可用模型列表（provider / model / reasoningEffort）。'
+          + 'maid_workspace_create 可以创建或登记工作区；maid_session_create 可以新建会话（可指定工作区、标题、模型与初始指令）；'
+          + 'maid_session_set_model 可以切换已有会话的模型（provider、model、reasoningEffort）。不确定精确模型 ID 时先调用 maid_models。'
+          + 'maid_task_create 可以把耗时事项交给后台会话（也支持可选传入 provider、model、reasoningEffort），maid_schedule 创建的安排会出现在记事本。'
           + 'maid_project_sessions 提供项目会话概况，maid_watch_session 用于跟进会话。长期事实可以通过本地记忆搜索和更新。'
           + (runtime.settings().sessionMessages === false ? ''
             : '\n用户明确要求把消息转给别的 DSH 会话时，用 maid_message_session；不要拿它代替常规回复。')
@@ -170,10 +173,35 @@ export function attachTools(agent, runtime, dependencies) {
       register('maid_task_cancel', 'Cancel a tracked Narwal task.', {
         id: field('Exact task ID'),
       }, ({ id }) => runtime.taskCancel(id).then(() => ({ id })))
+      register('maid_models', 'List available DSH model providers, model IDs, default selection, and supported reasoningEffort levels.', {},
+        () => runtime.modelCatalog(), true)
+      register('maid_workspace_create', 'Create or register a DSH workspace directory.', {
+        path: field('Directory path on the host machine (supports ~ home prefix)'),
+        title: field('Optional workspace display title', false),
+      }, args => runtime.createWorkspace(args))
+      register('maid_session_create', 'Create a new DSH session, optionally attaching it to a workspace, setting its title, model (provider/model/reasoningEffort), and sending an initial prompt.', {
+        workspaceId: field('Exact workspace ID to attach to. Omit for ungrouped.', false),
+        title: field('Optional session title', false),
+        provider: field('Optional provider ID (must be paired with model; check maid_models first)', false),
+        model: field('Optional model ID (must be paired with provider; check maid_models first)', false),
+        reasoningEffort: field('Optional reasoning effort ID supported by the chosen model', false),
+        prompt: field('Optional initial prompt to send to the new session', false),
+      }, args => runtime.createSession(args))
+      register('maid_session_set_model', 'Switch the provider, model, and optional reasoningEffort for an existing DSH session.', {
+        sessionId: field('Exact DSH session ID'),
+        provider: field('Provider ID (check maid_models first)'),
+        model: field('Model ID (check maid_models first)'),
+        reasoningEffort: field('Optional reasoning effort ID supported by the chosen model', false),
+      }, args => runtime.setSessionModel(args))
       register('maid_task_create', 'Track a task and start it in a separate DSH session.', {
         title: field('Short user-visible title'), goal: field('What to do and how to tell that it is complete'),
         workspaceId: field('Exact workspace ID if clearly stated. Omit for personal work.', false),
-      }, args => runtime.taskCreate(args, turnSource().origin).then(({ id, title, status }) => ({ id, title, status })))
+        provider: field('Optional provider ID (must be paired with model; check maid_models first)', false),
+        model: field('Optional model ID (must be paired with provider; check maid_models first)', false),
+        reasoningEffort: field('Optional reasoning effort ID supported by the chosen model', false),
+      }, args => runtime.taskCreate(args, turnSource().origin).then(({ id, title, status, modelSelection }) => ({
+        id, title, status, ...(modelSelection ? { modelSelection } : {}),
+      })))
       register('maid_note', 'Write a note in the shared notebook.', {
         text: field('Text of the note'),
       }, ({ text }) => runtime.note(text, turnSource().origin))

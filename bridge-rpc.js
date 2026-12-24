@@ -761,6 +761,16 @@ export function handleDeviceFrame(bridge, device, text) {
 	} else if (ns === 'narwal' && method === 'getSessionCursor') {
 		result = bridge.deps.invoke({ namespace: 'session', method: 'projections', args, peer: device.peer })
 			.then(baseline => ({ kind: baseline?.kind, asOfSeq: baseline?.asOfSeq }))
+	} else if (ns === 'narwal' && method === 'getSessionReadStates') {
+		result = Promise.resolve().then(() => (
+			bridge.sessionReadSync ? bridge.sessionReadSync.snapshot() : { available: false, items: [] }
+		))
+	} else if (ns === 'narwal' && method === 'markSessionRead') {
+		result = Promise.resolve().then(() => (
+			bridge.sessionReadSync
+				? bridge.sessionReadSync.markRead(args?.sessionId, args?.throughTurn)
+				: { ok: true, available: false }
+		))
 	} else if (ns === 'pluginManager') {
 		result = Promise.resolve()
 			.then(() => guardPluginManagerCall(bridge, device, method, args))

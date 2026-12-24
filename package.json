@@ -1,6 +1,6 @@
 {
 	"name": "narwal-dsh-remote",
-	"version": "0.6.33",
+	"version": "0.6.34",
 	"description": "Narwal Server connects the iOS client to DeepSeek Harness over Wi-Fi or an end-to-end encrypted relay.",
 	"type": "module",
 	"license": "MIT",
@@ -169,6 +169,7 @@
 		"token-usage.js",
 		"session-summaries.js",
 		"session-control-filter.js",
+		"session-read-sync.js",
 		"session-stream-compact.js",
 		"session-transcript.js",
 		"session-summary-gap.js",
@@ -319,6 +320,7 @@
 			"relay-pairing-migration.js",
 			"relay-dialer.js",
 			"session-control-filter.js",
+			"session-read-sync.js",
 			"session-stream-compact.js",
 			"session-summaries.js",
 			"session-summary-gap.js",

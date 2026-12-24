@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { createRuntime } from '../maid/host/runtime.js'
+import { openMemory } from '../maid/host/memory.js'
+import { openPersona, openStore } from '../maid/host/store.js'
+import { attachTools } from '../maid/host/tools.js'
+
+function createFakeHost({ withModelController = true, withWorkspaceController = true } = {}) {
+	const workspaces = new Map([
+		['ws-1', { id: 'ws-1', title: 'Narwal', path: '/tmp/narwal', sessionIds: [], setTitle: async function (t) { this.title = t } }],
+	])
+	const archivedSessionIds = []
+	const sessions = new Map()
+	const calls = []
+	const registeredTools = new Map()
+	let seq = 0
+
+	const makeSession = (id) => ({
+		id,
+		header: { cwd: '/tmp' },
+		snapshotEvents: () => [],
+	})
+
+	const ctx = {
+		logger: () => ({ warn: () => {}, info: () => {} }),
+		workspaceRegistry: {
+			archivedSessionIds,
+			list: () => [...workspaces.values()],
+			get: id => workspaces.get(id),
+			resolveByPath: async p => [...workspaces.values()].find(w => w.path === p),
+			create: async p => {
+				const id = `ws-${workspaces.size + 1}`
+				const ws = { id, title: p.split('/').pop(), path: p, sessionIds: [], setTitle: async function (t) { this.title = t } }
+				workspaces.set(id, ws)
+				calls.push({ op: 'registry.create', path: p, id })
+				return ws
+			},
+			unarchiveSession: async () => {},
+		},
+		sessions: {
+			get: id => sessions.get(id),
+			flush: async () => true,
+		},
+		sessionPersistence: {
+			stat: async id => (sessions.has(id) ? { id } : undefined),
+		},
+		agents: {
+			get: () => undefined,
+		},
+		sessionController: {
+			list: async () => ({ items: [] }),
+			create: async args => {
+				const id = args.sessionId ?? `sess-${++seq}`
+				sessions.set(id, makeSession(id))
+				calls.push({ op: 'session.create', args, id })
+				return { sessionId: id }
+			},
+			rename: async args => {
+				calls.push({ op: 'session.rename', args })
+				return { title: args.title, seq: 1 }
+			},
+			selectModel: async args => {
+				calls.push({ op: 'session.selectModel', args })
+				return {
+					selected: {
+						provider: args.provider,
+						model: args.model,
+						...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}),
+					},
+				}
+			},
+			prompt: async args => {
+				calls.push({ op: 'session.prompt', args })
+				return { accepted: true }
+			},
+			cancel: () => {},
+			resolveAgent: async id => ({ agent: { id, session: sessions.get(id) } }),
+		},
+		get(name) {
+			if (name === 'modelController' && withModelController) {
+				return {
+					catalog: async () => ({
+						default: { provider: 'deepseek', model: 'deepseek-chat' },
+						groups: [{
+							id: 'deepseek',
+							name: 'DeepSeek',
+							models: [{
+								id: 'deepseek-reasoner',
+								name: 'DeepSeek R1',
+								reasoning: {
+									defaultEffort: 'high',
+									efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+								},
+							}],
+						}],
+					}),
+				}
+			}
+			if (name === 'workspaceController' && withWorkspaceController) {
+				return {
+					create: async ({ path }) => {
+						const existing = [...workspaces.values()].find(w => w.path === path)
+						if (existing) return { workspace: { workspaceId: existing.id, title: existing.title }, created: false }
+						const id = `ws-${workspaces.size + 1}`
+						const ws = { id, title: path.split('/').pop(), path, sessionIds: [], setTitle: async function (t) { this.title = t } }
+						workspaces.set(id, ws)
+						calls.push({ op: 'wc.create', path, id })
+						return { workspace: { workspaceId: id, title: ws.title }, created: true }
+					},
+					rename: async ({ workspaceId, title }) => {
+						const ws = workspaces.get(workspaceId)
+						ws.title = title
+						calls.push({ op: 'wc.rename', workspaceId, title })
+						return { workspace: { workspaceId, title } }
+					},
+				}
+			}
+			return undefined
+		},
+	}
+
+	return { ctx, calls, archivedSessionIds, registeredTools, workspaces, sessions }
+}
+
+test('desktop maid runtime and tools support models, workspace create, session create, set model, and task model selection', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-tools-'))
+	t.after(() => rm(dir, { recursive: true, force: true }))
+
+	const host = createFakeHost()
+	const store = await openStore(dir)
+	const persona = await openPersona(dir)
+	const memory = await openMemory(dir)
+	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
+	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
+	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
+	t.after(() => runtime.close())
+
+	const agent = {
+		id: runtime.main,
+		session: { id: runtime.main, header: { cwd: dir }, snapshotEvents: () => [] },
+		ctx: {
+			tools: {
+				register: tool => {
+					host.registeredTools.set(tool.name, tool)
+					return () => host.registeredTools.delete(tool.name)
+				},
+			},
+			systemPrompt: {
+				getSectionOrder: () => 10,
+				section: () => () => {},
+				context: () => () => {},
+			},
+			get: () => undefined,
+		},
+	}
+
+	const disposeTools = attachTools(agent, runtime, { defineTool: def => def })
+	t.after(() => disposeTools())
+
+	const execTool = async (name, args = {}) => {
+		const tool = host.registeredTools.get(name)
+		assert.ok(tool, `tool ${name} should be registered`)
+		return tool.execute(args, { agent, signal: new AbortController().signal })
+	}
+
+	const catalog = await execTool('maid_models')
+	assert.deepEqual(catalog.default, { provider: 'deepseek', model: 'deepseek-chat' })
+	assert.deepEqual(catalog.groups[0].models[0].reasoningEfforts, ['low', 'high'])
+	assert.equal(catalog.groups[0].models[0].defaultEffort, 'high')
+
+	const ws = await execTool('maid_workspace_create', { path: '/tmp/my-proj', title: 'My Proj' })
+	assert.equal(ws.created, true)
+	assert.equal(ws.title, 'My Proj')
+
+	const created = await execTool('maid_session_create', {
+		workspaceId: ws.id,
+		title: 'Fix Bug',
+		provider: 'deepseek',
+		model: 'deepseek-reasoner',
+		reasoningEffort: 'high',
+		prompt: 'Investigate test failure',
+	})
+	assert.equal(created.workspaceId, ws.id)
+	assert.equal(created.title, 'Fix Bug')
+	assert.deepEqual(created.modelSelection, {
+		provider: 'deepseek',
+		model: 'deepseek-reasoner',
+		reasoningEffort: 'high',
+	})
+	assert.equal(created.prompted, true)
+
+	const switched = await execTool('maid_session_set_model', {
+		sessionId: created.sessionId,
+		provider: 'deepseek',
+		model: 'deepseek-chat',
+	})
+	assert.deepEqual(switched.selected, { provider: 'deepseek', model: 'deepseek-chat' })
+
+	host.archivedSessionIds.push('sess-archived')
+	await assert.rejects(
+		() => execTool('maid_session_set_model', { sessionId: 'sess-archived', provider: 'deepseek', model: 'deepseek-chat' }),
+		/归档/,
+	)
+	await assert.rejects(
+		() => execTool('maid_session_create', { provider: 'deepseek' }),
+		/同时提供 provider 和 model/,
+	)
+
+	const task = await execTool('maid_task_create', {
+		title: 'Run Refactor',
+		goal: 'Refactor module',
+		workspaceId: ws.id,
+		provider: 'deepseek',
+		model: 'deepseek-reasoner',
+		reasoningEffort: 'low',
+	})
+	assert.deepEqual(task.modelSelection, {
+		provider: 'deepseek',
+		model: 'deepseek-reasoner',
+		reasoningEffort: 'low',
+	})
+	const savedTask = runtime.readTask(task.id)
+	await runtime.ensureSession(savedTask.sessionId)
+	const taskModelCall = host.calls.find(c => c.op === 'session.selectModel' && c.args.sessionId === savedTask.sessionId)
+	assert.ok(taskModelCall)
+	assert.deepEqual(taskModelCall.args, {
+		sessionId: savedTask.sessionId,
+		provider: 'deepseek',
+		model: 'deepseek-reasoner',
+		reasoningEffort: 'low',
+	})
+})

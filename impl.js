@@ -3,6 +3,7 @@ import { createServer, STATUS_CODES } from 'node:http'
 import { hostname } from 'node:os'
 import { createArtifactDownloads, supportsArtifactDownloads } from './artifact-downloads.js'
 import { createRemoteTerminalManager } from './remote-terminal.js'
+import { createSessionReadSync } from './session-read-sync.js'
 import { deliverTerminalOutputOverRelay, flushTerminalRelayMeters, isRelayTransport } from './relay-billing-transfer.js'
 import { AttachmentUploads } from './attachment-uploads.js'
 import { configuredTailnetHost, handlePanelRequest } from './bridge-panel.js?websocket-preview'
@@ -89,6 +90,15 @@ class NarwalBridge {
 		this.tailnetHost = configuredTailnetHost(config?.tailnetHost, this.log)
 		this.traffic = new TrafficUsage(this.store.dir, this.log)
 		this.todayTokenUsage = new TodayTokenUsage(ctx)
+		this.sessionReadSync = createSessionReadSync({
+			ctx,
+			onBroadcast: (event, payload) => {
+				for (const device of this.devices.values()) {
+					if (device.active) this.send(device, { event, payload })
+				}
+			},
+			log: this.log,
+		})
 		this.attachmentUploads = new AttachmentUploads(this)
 		this.artifacts = createArtifactDownloads()
 		this.watchCompanion = new WatchCompanionManager(this)
@@ -362,6 +372,7 @@ class NarwalBridge {
 		try { this.wss?.close() } catch { /* nop */ }
 		this.traffic.close()
 		this.todayTokenUsage.close()
+		this.sessionReadSync?.close()
 		this.log.info('bridge stopped; devices disposed')
 		return this.stopTask = Promise.allSettled([
 			this.stopTask,

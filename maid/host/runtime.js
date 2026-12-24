@@ -1,6 +1,31 @@
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
 import { createSessionMessages, openPreferences } from './preferences.js'
 import { InputError, required } from './store.js'
+
+function expandHomePath(rawPath) {
+  const trimmed = rawPath.trim()
+  if (!trimmed) throw new InputError('工作区路径不能为空。')
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return homedir() + trimmed.slice(1)
+  }
+  return trimmed
+}
+
+function parseOptionalModelSelection(input) {
+  const hasProvider = input?.provider !== undefined && input?.provider !== ''
+  const hasModel = input?.model !== undefined && input?.model !== ''
+  const hasEffort = input?.reasoningEffort !== undefined && input?.reasoningEffort !== ''
+  if (!hasProvider && !hasModel && !hasEffort) return undefined
+  if (!hasProvider || !hasModel) {
+    throw new InputError('指定模型时必须同时提供 provider 和 model。')
+  }
+  const provider = required(input.provider, 'provider', 120)
+  const model = required(input.model, 'model', 200)
+  const reasoningEffort = hasEffort ? required(input.reasoningEffort, 'reasoningEffort', 60) : undefined
+  return { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
+}
 
 const CONCURRENCY = 3
 const DELIVERY_RETRIES = 2
@@ -123,9 +148,155 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
       ...(id === main && ctx.get?.('agentPresets') ? { agentPreset: STANDARD_PRESET } : {}),
     })
     if (result.sessionId !== id) throw new Error('DSH 返回了不同的会话 ID。')
+    if (task?.modelSelection) {
+      await setSessionModel({ sessionId: id, ...task.modelSelection })
+    }
     const session = ctx.sessions.get(id)
     if (session && id === main) await syncMainSessionTitle(session)
     if (session && !await ctx.sessions.flush(session)) throw new Error('DSH 会话尚未写入磁盘。')
+  }
+
+  async function modelCatalog() {
+    const controller = (() => {
+      try { return ctx.get?.('modelController') ?? null } catch { return null }
+    })()
+    let catalog
+    if (typeof controller?.catalog === 'function') {
+      catalog = await controller.catalog()
+    } else if (typeof ctx.sessionController?.modelCatalog === 'function') {
+      catalog = await ctx.sessionController.modelCatalog()
+    } else {
+      throw new InputError('当前 DSH 版本不支持查询模型目录。')
+    }
+    return {
+      default: catalog?.default ?? null,
+      groups: (Array.isArray(catalog?.groups) ? catalog.groups : []).map(group => ({
+        id: group.id,
+        name: group.name,
+        models: (Array.isArray(group.models) ? group.models : []).map(model => ({
+          id: model.id,
+          name: model.name,
+          ...(Array.isArray(model.reasoning?.efforts) && model.reasoning.efforts.length > 0
+            ? {
+                reasoningEfforts: model.reasoning.efforts.map(e => e.id),
+                ...(model.reasoning.defaultEffort ? { defaultEffort: model.reasoning.defaultEffort } : {}),
+              }
+            : {}),
+        })),
+      })),
+    }
+  }
+
+  async function createWorkspace(input) {
+    const path = expandHomePath(required(input?.path, '工作区路径', 500))
+    const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 120) : undefined
+    const wc = (() => {
+      try { return ctx.get?.('workspaceController') ?? null } catch { return null }
+    })()
+    let id
+    let wsTitle
+    let created = false
+    if (typeof wc?.create === 'function') {
+      const res = await wc.create({ path })
+      const ws = res?.workspace ?? res
+      id = ws?.workspaceId ?? ws?.id
+      wsTitle = ws?.title
+      created = Boolean(res?.created)
+    } else {
+      const existing = await ctx.workspaceRegistry.resolveByPath?.(path)
+      if (existing) {
+        id = existing.id ?? existing.workspaceId
+        wsTitle = existing.title
+        created = false
+      } else {
+        const ws = await ctx.workspaceRegistry.create(path)
+        id = ws?.id ?? ws?.workspaceId
+        wsTitle = ws?.title
+        created = true
+      }
+    }
+    if (!id) throw new Error('DSH 未返回有效的工作区 ID。')
+    if (title && title !== wsTitle) {
+      if (typeof wc?.rename === 'function') {
+        await wc.rename({ workspaceId: id, title })
+      } else {
+        const regWs = ctx.workspaceRegistry.get?.(id)
+        if (typeof regWs?.setTitle === 'function') await regWs.setTitle(title)
+      }
+      wsTitle = title
+    }
+    return { id, title: wsTitle || path, path, created }
+  }
+
+  async function setSessionModel(input) {
+    const id = required(input?.sessionId, '会话 ID', 120)
+    const selection = parseOptionalModelSelection(input)
+    if (!selection) throw new InputError('必须同时提供 provider 和 model。')
+    if (ctx.workspaceRegistry.archivedSessionIds.includes(id)) {
+      throw new InputError('目标会话已归档，请先取消归档。')
+    }
+    if (typeof ctx.sessionController?.selectModel !== 'function') {
+      throw new InputError('当前 DSH 版本不支持切换会话模型。')
+    }
+    let result
+    try {
+      result = await ctx.sessionController.selectModel({ sessionId: id, ...selection })
+    } catch (error) {
+      if (error?.code === 'session/not-found') throw new InputError('找不到这个会话。')
+      throw error
+    }
+    const live = ctx.sessions.get(id)
+    if (live) await ctx.sessions.flush(live).catch(() => {})
+    return { sessionId: id, selected: result?.selected ?? selection }
+  }
+
+  async function createSession(input) {
+    const workspaceId = typeof input?.workspaceId === 'string' && input.workspaceId.trim()
+      ? input.workspaceId.trim()
+      : undefined
+    if (workspaceId && !ctx.workspaceRegistry.get(workspaceId)) {
+      throw new InputError('找不到所选工作区。')
+    }
+    const title = typeof input?.title === 'string' && input.title.trim() ? input.title.trim().slice(0, 120) : undefined
+    const prompt = typeof input?.prompt === 'string' && input.prompt.trim() ? input.prompt.trim().slice(0, 16000) : undefined
+    const modelSelection = parseOptionalModelSelection(input)
+    const created = await ctx.sessionController.create({ ...(workspaceId ? { workspaceId } : {}) })
+    const id = created?.sessionId
+    if (!id) throw new Error('DSH 未返回有效的会话 ID。')
+    if (title) {
+      if (typeof ctx.sessionController?.rename === 'function') {
+        await ctx.sessionController.rename({ sessionId: id, title })
+      } else {
+        const sessionTitle = (() => {
+          try { return ctx.get?.('sessionTitle') ?? null } catch { return null }
+        })()
+        const live = ctx.sessions.get(id)
+        if (live && typeof sessionTitle?.rename === 'function') sessionTitle.rename(live, title)
+      }
+    }
+    let selectedModel = null
+    if (modelSelection) {
+      selectedModel = (await setSessionModel({ sessionId: id, ...modelSelection })).selected
+    }
+    const liveAfter = ctx.sessions.get(id)
+    if (liveAfter) await ctx.sessions.flush(liveAfter).catch(() => {})
+    if (prompt) {
+      await ctx.sessionController.prompt({
+        sessionId: id,
+        requestId: randomUUID(),
+        mode: 'queue',
+        content: [{ type: 'text', text: prompt }],
+      }, closing.signal)
+      const livePrompted = ctx.sessions.get(id)
+      if (livePrompted) await ctx.sessions.flush(livePrompted).catch(() => {})
+    }
+    return {
+      sessionId: id,
+      workspaceId: workspaceId ?? null,
+      title: title ?? null,
+      modelSelection: selectedModel,
+      prompted: Boolean(prompt),
+    }
   }
 
   async function resolveMainConversation() {
@@ -248,11 +419,15 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     const goal = required(input.goal, '任务目标', 12000)
     const workspaceId = input.workspaceId || null
     if (workspaceId && !workspaces().some(item => item.id === workspaceId)) throw new InputError('找不到所选项目。')
+    const modelSelection = parseOptionalModelSelection(input)
     const result = await store.mutate(state => {
       const duplicate = origin && state.tasks.find(item => item.origin === origin && item.title === title && item.goal === goal)
       if (duplicate) return duplicate
-      const task = { id: randomUUID(), sessionId: sessionId(), title, goal, workspaceId, origin,
-        kind: 'task', status: 'queued', createdAt: now(), history: [], result: '', recoveries: 0 }
+      const task = {
+        id: randomUUID(), sessionId: sessionId(), title, goal, workspaceId, origin,
+        ...(modelSelection ? { modelSelection } : {}),
+        kind: 'task', status: 'queued', createdAt: now(), history: [], result: '', recoveries: 0,
+      }
       addEvent(task, '已接手')
       state.tasks.push(task)
       state.inputs.push(job(task.sessionId, goal))
@@ -487,6 +662,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
 
   return {
     main, store, persona, memory, memorySource, belongs, workspaces, workspaceSessions, watchSession,
+    modelCatalog, createWorkspace, createSession, setSessionModel,
     settings: preferences.settings, saveSettings: preferences.saveSettings,
     messageSession: sendSessionMessage,
     readTask, taskCreate, taskReply, taskCancel, taskReport, ensureSession,

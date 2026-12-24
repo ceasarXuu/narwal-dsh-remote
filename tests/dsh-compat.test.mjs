@@ -118,6 +118,7 @@ test('DSH 0.2.1-rc.1 (missing getPendingRemoteEvents) routes session/modelCatalo
 		settings: false,
 		timeline: false,
 		sessionAutoResume: false,
+		sessionReadState: false,
 	})
 	const { bridge, device, sent } = makeBridgeAndDevice(ctx)
 	handleDeviceFrame(bridge, device, { id: 'r1', ns: 'session', method: 'modelCatalog', args: {} })
@@ -222,7 +223,7 @@ test('Maid optional degradation: core bridge boots cleanly when Maid host servic
 	assert.equal(res.status, 200)
 	const stats = await res.json()
 	assert.equal(stats.compat.hostIncompatible, false)
-	assert.deepEqual(stats.compat.degradedFeatures, ['maid'])
+	assert.deepEqual(stats.compat.degradedFeatures, ['maid', 'sessionReadState'])
 
 	const sent = []
 	const fakeBridge = { ...handle.bridge, send: (_d, frame) => sent.push(frame), trackMaidRequest: x => x }
