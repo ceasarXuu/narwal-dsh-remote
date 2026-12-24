@@ -55,6 +55,9 @@ function buildTheme() {
       cursor: '#1f2329',
       cursorAccent: bg,
       selectionBackground: 'rgba(37, 99, 235, 0.2)',
+      scrollbarSliderBackground: 'rgba(0, 0, 0, 0.14)',
+      scrollbarSliderHoverBackground: 'rgba(0, 0, 0, 0.28)',
+      scrollbarSliderActiveBackground: 'rgba(0, 0, 0, 0.4)',
       black: '#1f2329',
       red: '#cf222e',
       green: '#1a7f37',
@@ -79,6 +82,9 @@ function buildTheme() {
     cursor: '#9ca3af',
     cursorAccent: bg,
     selectionBackground: 'rgba(255, 255, 255, 0.16)',
+    scrollbarSliderBackground: 'rgba(255, 255, 255, 0.14)',
+    scrollbarSliderHoverBackground: 'rgba(255, 255, 255, 0.28)',
+    scrollbarSliderActiveBackground: 'rgba(255, 255, 255, 0.4)',
     black: '#24272e',
     red: '#ff6b6b',
     green: '#4ade80',
@@ -141,7 +147,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
     const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
     if (!rect || rect.width < 120 || rect.height < 80) return
     const cell = measureCell(term)
-    const availW = Math.max(160, rect.width - 28)
+    const availW = Math.max(160, rect.width - 24)
     const availH = Math.max(100, rect.height - 20)
     const nextCols = clamp(Math.floor(availW / cell.width), 20, 400)
     const nextRows = clamp(Math.floor(availH / cell.height), 5, 200)

@@ -89,11 +89,30 @@
   flex: 1;
   min-height: 0;
   min-width: 0;
-  padding: 8px 14px 12px;
-  overflow: auto;
+  padding: 8px 6px 12px 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
   box-sizing: border-box;
   background: var(--dsw-alias-bg-base, #151517);
   cursor: text;
+}
+
+.nrt-body::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.nrt-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.nrt-body::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+.nrt-body::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .nrt-body .xterm {
@@ -102,6 +121,21 @@
 
 .nrt-body .xterm-viewport {
   background-color: transparent !important;
+}
+
+.nrt-body .xterm-scrollable-element > .shadow {
+  display: none !important;
+}
+
+.nrt-body .xterm-scrollable-element > .scrollbar.vertical {
+  width: 8px !important;
+  right: 1px !important;
+}
+
+.nrt-body .xterm-scrollable-element > .scrollbar.vertical > .slider {
+  width: 5px !important;
+  left: 1.5px !important;
+  border-radius: 999px !important;
 }
 
 /* 左侧边栏 Project 内嵌终端行：对齐 DSH 原生 .JoiKIa_sessionRow */
