@@ -78,7 +78,15 @@ export function attachTools(agent, runtime, dependencies) {
           + 'maid_workspace_create 可以创建或登记工作区；maid_session_create 可以新建会话（可指定工作区、标题、模型与初始指令）；'
           + 'maid_session_set_model 可以切换已有会话的模型（provider、model、reasoningEffort）。不确定精确模型 ID 时先调用 maid_models。'
           + 'maid_task_create 可以把耗时事项交给后台会话（也支持可选传入 provider、model、reasoningEffort），maid_schedule 创建的安排会出现在记事本。'
-          + 'maid_project_sessions 提供项目会话概况，maid_watch_session 用于跟进会话。长期事实可以通过本地记忆搜索和更新。'
+          + 'maid_project_sessions 提供项目会话概况，maid_watch_session 用于跟进会话。\n'
+          + '【主动记忆准则】记忆是纯文本列表（无标题、无范围），当前最近记忆已直接注入上下文。'
+          + '只要用户在对话中自然提到以下任意长期信息，**不需要等用户开口说“记住”**，直接静默调用 maid_remember 写成一段简洁纯文本：'
+          + '① 个人偏好、沟通风格、工作习惯或作息；'
+          + '② 长期背景（设备名/路径、项目约定、技术栈、协作对象）；'
+          + '③ 对你的明确纠正或长期规则（如“以后不要……”“每次都先……”）；'
+          + '④ 持续推进的目标、重要决定或关键结论。'
+          + '如果与已有记忆冲突或需补充，传 id 更新；如果已明确过时失效，调用 maid_forget_memory 删除。'
+          + '一次性闲聊、临时细节和敏感凭据不要记；静默记完继续自然回复即可，无需刻意播报。'
           + (runtime.settings().sessionMessages === false ? ''
             : '\n用户明确要求把消息转给别的 DSH 会话时，用 maid_message_session；不要拿它代替常规回复。')
           + '回答各项目的进展或查找项目事实时，可以用 maid_project_progress 直接读取已整理的进度。用户要求核对单个项目的最新进展时，传入工作区 ID 并启用 refresh。'
@@ -205,13 +213,26 @@ export function attachTools(agent, runtime, dependencies) {
       register('maid_note', 'Write a note in the shared notebook.', {
         text: field('Text of the note'),
       }, ({ text }) => runtime.note(text, turnSource().origin))
-      register('maid_remember', 'Save or update a durable fact in local memory.', {
-        topic: field('Short name of the person, project or subject'), fact: field('One factual statement'),
-        scope: field('Known scope, or 全局', false), id: field('Stable memory ID when correcting an existing fact', false),
+      disposers.push(agent.ctx.systemPrompt.context({
+        name: 'maid:memories', order: 74, interpolate: false,
+        text: () => {
+          const items = typeof runtime.memory.recent === 'function' ? runtime.memory.recent(30) : []
+          return items.length
+            ? '已保存的长期记忆（纯文本）。如有变化请主动更新，过时请删除。\n'
+              + items.map(item => '- [' + item.id + '] ' + item.fact).join('\n')
+            : ''
+        },
+      }))
+      register('maid_remember', 'Save or update a durable plain-text memory proactively when the user shares lasting preferences, habits, background, devices/projects, rules, corrections, or decisions.', {
+        fact: field('One clear plain-text memory; include project or context naturally inside the sentence'),
+        id: field('Existing memory ID when updating an outdated or conflicting memory', false),
       }, args => {
         const { origin, fromChat } = turnSource()
         return runtime.memory.save(args, fromChat ? origin : 'Narwal 整理')
       })
+      register('maid_forget_memory', 'Delete an outdated or invalidated memory by exact ID.', {
+        id: field('Exact memory ID to delete'),
+      }, ({ id }) => runtime.memory.forget(id).then(() => ({ id, deleted: true })))
       if (runtime.schedules.available()) {
         const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'full', timeStyle: 'medium' })
         const { timeZone } = clock.resolvedOptions()

@@ -44,10 +44,10 @@
 }
 .maid-memory-record:first-child { padding-block-start: 1px; }
 .maid-memory-record:last-child { border-block-end: 0; }
-.maid-memory-record-heading { display: flex; align-items: baseline; gap: 8px; min-inline-size: 0; }
-.maid-memory-record-heading h3 { margin: 0; font-size: var(--dsh-content-font-size, 14px); }
-.maid-memory-scope { min-inline-size: 0; max-inline-size: 42%; flex-shrink: 0; }
-.maid-memory-scope > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.maid-memory-text {
+  font-size: var(--dsh-content-font-size, 14px);
+  line-height: 1.6;
+}
 .maid-memory-record p, .maid-memory-record blockquote { margin: 0; white-space: pre-wrap; }
 .maid-memory-record blockquote {
   padding-inline-start: 8px;

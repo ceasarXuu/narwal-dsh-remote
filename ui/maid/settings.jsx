@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { Button, IconPlusOutlineRegular, IconSearchOutlineRegular, Input, Modal, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconPlusOutlineRegular, IconSearchOutlineRegular, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { api, dateTime } from './api.js'
-import { EditorField, StateMessage, TextField } from './fields.jsx'
+import { EditorField, StateMessage } from './fields.jsx'
 import { ProjectProgress } from './project-progress.jsx'
 
-const empty = { topic: '', scope: '', fact: '' }
+const empty = { fact: '' }
 
 export function Memory() {
   const [list, setList] = useState(null)
@@ -29,11 +29,11 @@ export function Memory() {
   }, [])
 
   async function save() {
-    if (busy || !editing.topic.trim() || !editing.fact.trim()) return
+    if (busy || !editing.fact.trim()) return
     setError('')
     setBusy(true)
     try {
-      await api('memory', { body: editing })
+      await api('memory', { body: { ...(editing.id ? { id: editing.id } : {}), fact: editing.fact } })
       setEditing(null)
       await find(query)
     } catch (error) { setError(error.message) }
@@ -76,44 +76,38 @@ export function Memory() {
           aria-label="搜索" icon={<IconSearchOutlineRegular size={16} />} />
       </form>
       <Button className="maid-memory-create" variant="outline" size="sm"
-        icon={<IconPlusOutlineRegular size={16} />} onClick={() => edit(empty)}>记录事实</Button>
+        icon={<IconPlusOutlineRegular size={16} />} onClick={() => edit(empty)}>添加记忆</Button>
     </div>
     <ProjectProgress />
     <StateMessage error={!editing && !forgetting ? error : ''} loading={list === null ? '正在读取记忆…' : undefined} />
-    {list?.length === 0 && <p className="maid-native-muted">{query ? '没有找到相关事实。' : '还没有记录事实。'}</p>}
+    {list?.length === 0 && <p className="maid-native-muted">{query ? '没有找到相关记忆。' : '还没有记忆。'}</p>}
     {list?.length > 0 && <ul className="maid-native-list maid-memory-records">
       {list.map(entry => <li className="maid-memory-record" key={entry.id}>
-        <div className="maid-memory-record-heading">
-          <h3>{entry.topic}</h3>
-          <span className="maid-memory-scope"><Tag tone="quiet">{entry.scope}</Tag></span>
-        </div>
-        <p>{entry.fact}</p>
+        <p className="maid-memory-text">{entry.fact}</p>
         <div className="maid-memory-record-footer">
           <small>{entry.fromChat ? '来自对话' : entry.source} · {dateTime(entry.updatedAt)}</small>
           <div className="maid-memory-record-actions">
             {entry.fromChat && <Button variant="ghost" size="sm" onClick={() => original(entry)} aria-expanded={source?.id === entry.id}>
               {source?.id === entry.id ? '收起原话' : '查看原话'}</Button>}
             <Button variant="ghost" size="sm" onClick={() => edit(entry)}>编辑</Button>
-            <Button variant="ghost" size="sm" onClick={() => { setError(''); setForgetting(entry) }}>忘掉</Button>
+            <Button variant="ghost" size="sm" onClick={() => { setError(''); setForgetting(entry) }}>删除</Button>
           </div>
         </div>
         {source?.id === entry.id && <blockquote>{source.text}</blockquote>}
       </li>)}
     </ul>}
-    {editing && <Modal open title={editing.id ? '编辑事实' : '记录事实'} closeLabel="关闭" onClose={() => setEditing(null)}
-      footer={<Button variant="primary" onClick={save} disabled={busy || !editing.topic.trim() || !editing.fact.trim()}>保存事实</Button>}>
+    {editing && <Modal open title={editing.id ? '编辑记忆' : '添加记忆'} closeLabel="关闭" onClose={() => setEditing(null)}
+      footer={<Button variant="primary" onClick={save} disabled={busy || !editing.fact.trim()}>保存</Button>}>
       <div className="maid-native-form">
-        <TextField label="主题" value={editing.topic} onChange={event => change('topic', event.target.value)} maxLength={120} />
-        <TextField label="范围" value={editing.scope} onChange={event => change('scope', event.target.value)} placeholder="全局" maxLength={120} />
-        <EditorField label="事实" value={editing.fact} onChange={value => change('fact', value.slice(0, 4000))}
+        <EditorField label="记忆内容" value={editing.fact} onChange={value => change('fact', value.slice(0, 4000))}
           onSubmit={save} onCancel={() => setEditing(null)} />
         <StateMessage error={error} />
       </div>
     </Modal>}
-    {forgetting && <Modal open tone="warning" title="忘记事实" closeLabel="关闭" onClose={() => setForgetting(null)}
-      description={'忘掉「' + forgetting.topic + '」里的这条事实？'} footer={<>
+    {forgetting && <Modal open tone="warning" title="删除记忆" closeLabel="关闭" onClose={() => setForgetting(null)}
+      description={'删除这条记忆？\n' + forgetting.fact.slice(0, 60) + (forgetting.fact.length > 60 ? '…' : '')} footer={<>
         <Button variant="outline" onClick={() => setForgetting(null)}>取消</Button>
-        <Button variant="primary" onClick={forget} disabled={busy}>确认忘掉</Button>
+        <Button variant="primary" onClick={forget} disabled={busy}>确认删除</Button>
       </>}>
       <StateMessage error={error} />
     </Modal>}

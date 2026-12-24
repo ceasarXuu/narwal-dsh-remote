@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { createCompanion } from '../maid/host/companion.js'
-import { openMemory } from '../maid/host/memory.js'
+import { mergeLegacyMemoryText, openMemory } from '../maid/host/memory.js'
 import { openPersona, openStore } from '../maid/host/store.js'
 import { invokeMaidCompanion } from '../maid-companion.js'
 
@@ -44,7 +44,14 @@ test('companion and invokeMaidCompanion support full Bot Todo and plain-text Mem
     })
     assert.ok(added.id)
     assert.equal(added.fact, '偏好简洁直接的回复，不要废话和重复按钮。')
-    assert.ok(added.topic.length > 0)
+    assert.equal(added.topic, undefined)
+    assert.equal(added.scope, undefined)
+
+    // Written in clean v2 format (no "# " heading, no "范围：" line)
+    const rawV2 = await readFile(join(root, 'memory', added.id + '.md'), 'utf8')
+    assert.match(rawV2, /^来源：/)
+    assert.doesNotMatch(rawV2, /^# /m)
+    assert.doesNotMatch(rawV2, /^范围：/m)
 
     const listed = await invokeMaidCompanion(companion, 'getMaidMemory', { query: '简洁' })
     assert.equal(listed.length, 1)
@@ -57,9 +64,46 @@ test('companion and invokeMaidCompanion support full Bot Todo and plain-text Mem
     assert.equal(updated.id, added.id)
     assert.equal(updated.fact, '只给结论和关键路径。')
 
+    assert.equal(memory.recent(5).length, 1)
+    assert.equal(memory.recent(5)[0].fact, '只给结论和关键路径。')
+
     const deletedMem = await invokeMaidCompanion(companion, 'deleteMaidMemory', { id: added.id })
     assert.deepEqual(deletedMem, { deleted: true })
     assert.equal((await invokeMaidCompanion(companion, 'getMaidMemory', { query: '' })).length, 0)
+    assert.equal(memory.recent(5).length, 0)
+
+    // Legacy v1 merge rules (all 4 cases) + rewrite to v2 on update
+    assert.equal(
+      mergeLegacyMemoryText('发布前必须先发插件。', '发版顺序', 'Narwal'),
+      '[Narwal · 发版顺序] 发布前必须先发插件。',
+    )
+    assert.equal(
+      mergeLegacyMemoryText('先给结论和关键数据。', '沟通偏好', '全局'),
+      '沟通偏好：先给结论和关键数据。',
+    )
+    assert.equal(
+      mergeLegacyMemoryText('Windows DSH 监听端口可能是 48317 或 48318。', 'Windows DSH 监听端口可能是 483', 'ROG306'),
+      '[ROG306] Windows DSH 监听端口可能是 48317 或 48318。',
+    )
+    assert.equal(
+      mergeLegacyMemoryText('周六上午习惯先看一周待办再安排出行。', '周六上午习惯先看一周待办', '全局'),
+      '周六上午习惯先看一周待办再安排出行。',
+    )
+
+    const legacyId = '11111111-2222-3333-4444-555555555555'
+    await writeFile(
+      join(root, 'memory', legacyId + '.md'),
+      '# 发版顺序\n范围：Narwal\n来源：手动添加\n更新：2026-12-20T00:00:00.000Z\n\n发布前先发插件。\n',
+      'utf8',
+    )
+    const legacyRead = await memory.read(legacyId)
+    assert.equal(legacyRead.fact, '[Narwal · 发版顺序] 发布前先发插件。')
+    await memory.update({ id: legacyId, fact: legacyRead.fact })
+    const migratedRaw = await readFile(join(root, 'memory', legacyId + '.md'), 'utf8')
+    assert.doesNotMatch(migratedRaw, /^# /m)
+    assert.doesNotMatch(migratedRaw, /^范围：/m)
+    assert.match(migratedRaw, /\[Narwal · 发版顺序\] 发布前先发插件。/)
+    await memory.forget(legacyId)
 
     // Todo CRUD (create, toggle status, edit & clear goal, delete)
     const todo = await invokeMaidCompanion(companion, 'upsertMaidTask', {
