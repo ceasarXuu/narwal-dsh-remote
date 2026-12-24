@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useRef } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { terminalApi } from './api.js'
 
 const TERM_FONT_FAMILY = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace'
-const TERM_FONT_SIZE = 13
+const DEFAULT_FONT_SIZE = 13
+const MIN_FONT_SIZE = 10
+const MAX_FONT_SIZE = 24
+const FONT_SIZE_STORAGE_KEY = 'narwal.remoteTerminal.fontSize'
 const TERM_LINE_HEIGHT = 1.35
 const FIT_DEBOUNCE_MS = 80
 
@@ -17,6 +20,35 @@ export function isTerminalProtocolReply(data) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value))
+}
+
+function loadFontSize() {
+  try {
+    if (typeof localStorage === 'undefined') return DEFAULT_FONT_SIZE
+    const saved = Number(localStorage.getItem(FONT_SIZE_STORAGE_KEY))
+    if (!Number.isFinite(saved) || saved <= 0) return DEFAULT_FONT_SIZE
+    return clamp(Math.round(saved), MIN_FONT_SIZE, MAX_FONT_SIZE)
+  } catch {
+    return DEFAULT_FONT_SIZE
+  }
+}
+
+function saveFontSize(size) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(FONT_SIZE_STORAGE_KEY, String(clamp(Math.round(size), MIN_FONT_SIZE, MAX_FONT_SIZE)))
+    }
+  } catch { /* ignore */ }
+}
+
+export function resolveFontZoomAction(event) {
+  if (!event || !(event.metaKey || event.ctrlKey) || event.altKey) return null
+  const key = event.key
+  const code = event.code
+  if (key === '+' || key === '=' || code === 'Equal' || code === 'NumpadAdd') return 1
+  if (key === '-' || key === '_' || code === 'Minus' || code === 'NumpadSubtract') return -1
+  if (key === '0' || code === 'Digit0' || code === 'Numpad0') return 0
+  return null
 }
 
 function readCssColor(name, fallback) {
@@ -104,16 +136,16 @@ function buildTheme() {
   }
 }
 
-function measureCell(term) {
+function measureCell(term, fontSize) {
   const cell = term?._core?._renderService?.dimensions?.css?.cell
   if (cell && cell.width > 0 && cell.height > 0) {
     return { width: cell.width, height: cell.height }
   }
-  return { width: TERM_FONT_SIZE * 0.602, height: Math.ceil(TERM_FONT_SIZE * TERM_LINE_HEIGHT) }
+  return { width: fontSize * 0.602, height: Math.ceil(fontSize * TERM_LINE_HEIGHT) }
 }
 
 /**
- * Pure full-bleed xterm.js viewer with automatic dual-canvas sizing:
+ * Pure full-bleed xterm.js viewer with automatic dual-canvas sizing and Cmd/Ctrl +/-/0 zoom:
  * - Phone offline (`remoteViewerCount === 0`): auto-fits the full desktop pane via ResizeObserver.
  * - Phone online (`remoteViewerCount > 0`): stops desktop resize and mirrors remote `(cols × rows)`.
  */
@@ -126,6 +158,9 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
   const remoteViewersRef = useRef(0)
   const lastRequestedRef = useRef('')
   const fitTimerRef = useRef(undefined)
+  const [fontSize, setFontSize] = useState(loadFontSize)
+  const fontSizeRef = useRef(fontSize)
+  fontSizeRef.current = fontSize
   const onMetaRef = useRef(onMeta)
   onMetaRef.current = onMeta
 
@@ -146,7 +181,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
     if (!interactiveRef.current || remoteViewersRef.current > 0) return
     const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
     if (!rect || rect.width < 120 || rect.height < 80) return
-    const cell = measureCell(term)
+    const cell = measureCell(term, fontSizeRef.current)
     const availW = Math.max(160, rect.width - 24)
     const availH = Math.max(100, rect.height - 20)
     const nextCols = clamp(Math.floor(availW / cell.width), 20, 400)
@@ -179,7 +214,7 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
     const term = new Terminal({
       cols,
       rows,
-      fontSize: TERM_FONT_SIZE,
+      fontSize: fontSizeRef.current,
       fontFamily: TERM_FONT_FAMILY,
       lineHeight: TERM_LINE_HEIGHT,
       cursorBlink: state === 'running',
@@ -189,10 +224,26 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       allowProposedApi: false,
     })
     termRef.current = term
+    term.attachCustomKeyEventHandler(event => !(event.type === 'keydown' && resolveFontZoomAction(event) !== null))
     const osc10 = term.parser?.registerOscHandler?.(10, () => true)
     const osc11 = term.parser?.registerOscHandler?.(11, () => true)
     term.open(el)
     if (state === 'running') term.focus()
+
+    const onKeyDown = event => {
+      const action = resolveFontZoomAction(event)
+      if (action === null) return
+      event.preventDefault()
+      event.stopPropagation()
+      setFontSize(prev => {
+        const next = action === 0 ? DEFAULT_FONT_SIZE : clamp(prev + action, MIN_FONT_SIZE, MAX_FONT_SIZE)
+        if (next !== prev) saveFontSize(next)
+        return next
+      })
+    }
+    if (typeof window?.addEventListener === 'function') {
+      window.addEventListener('keydown', onKeyDown, true)
+    }
 
     const inputSub = term.onData(data => {
       if (suppressRepliesRef.current || !interactiveRef.current) return
@@ -259,6 +310,9 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
     ro?.observe?.(bodyEl)
 
     return () => {
+      if (typeof window?.removeEventListener === 'function') {
+        window.removeEventListener('keydown', onKeyDown, true)
+      }
       clearTimeout(fitTimerRef.current)
       fitTimerRef.current = undefined
       ro?.disconnect?.()
@@ -270,6 +324,25 @@ export function TerminalScreen({ terminal, onMeta, onError }) {
       termRef.current = null
     }
   }, [terminalId, createdAt])
+
+  useEffect(() => {
+    const term = termRef.current
+    if (!term) return
+    term.options.fontSize = fontSize
+    const raf = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => {
+          lastRequestedRef.current = ''
+          scheduleFit()
+        })
+      : null
+    if (raf === null) {
+      lastRequestedRef.current = ''
+      scheduleFit()
+    }
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+    }
+  }, [fontSize, scheduleFit])
 
   useEffect(() => {
     const term = termRef.current
