@@ -6,10 +6,13 @@ import { InputError, replaceFile, required } from './store.js'
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 
 function readFields(input) {
+  const fact = required(input.fact, '事实', 4000)
+  const rawTopic = typeof input.topic === 'string' ? input.topic.replace(/[\r\n]+/g, ' ').trim() : ''
+  const topic = (rawTopic || fact.replace(/[\r\n]+/g, ' ').slice(0, 24)).slice(0, 120)
   return {
-    topic: required(input.topic, '主题', 120).replace(/[\r\n]+/g, ' '),
+    topic,
     scope: required(input.scope || '全局', '范围', 120).replace(/[\r\n]+/g, ' '),
-    fact: required(input.fact, '事实', 4000),
+    fact,
   }
 }
 

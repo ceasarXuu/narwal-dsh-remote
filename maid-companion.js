@@ -9,7 +9,11 @@ export const MAID_COMPANION_METHODS = new Map([
 	['getMaidPersona', ['readPersona']],
 	['setMaidPersona', ['savePersona', 'text']],
 	['getMaidMemory', ['searchMemory', 'query']],
+	['addMaidMemory', ['addMemory', 'memory']],
 	['updateMaidMemory', ['updateMemory', 'memory']],
+	['deleteMaidMemory', ['deleteMemory', 'id']],
+	['upsertMaidTask', ['upsertTask', 'task']],
+	['deleteMaidTask', ['deleteTask', 'id']],
 ])
 
 const AVATAR_CHUNK_SIZE = 192 * 1024 // Align base64 chunks to three-byte groups.
@@ -238,7 +242,21 @@ export async function invokeMaidCompanion(companion, method, args, options = {})
 		const result = await companion.clearAvatar()
 		return { name: result.name, avatarVersion: result.version }
 	}
-	const argument = parameter === 'memory' ? { id: args.id, topic: args.topic, scope: args.scope, fact: args.fact } : args[parameter]
-	const result = await operation.call(companion, argument)
+	const argument = parameter === 'memory'
+		? { id: args?.id, topic: args?.topic, scope: args?.scope, fact: args?.fact }
+		: parameter === 'task'
+			? { id: args?.id, title: args?.title, status: args?.status, goal: args?.goal }
+			: parameter === 'id'
+				? args?.id
+				: args?.[parameter]
+	let result
+	try {
+		result = await operation.call(companion, argument)
+	} catch (error) {
+		if (!error?.code && (error?.name === 'InputError' || error?.constructor?.name === 'InputError')) {
+			throw maidError('narwal/maid-invalid-input', error.message)
+		}
+		throw error
+	}
 	return returnsProfile ? { name: result.name, avatarVersion: result.version } : result
 }
