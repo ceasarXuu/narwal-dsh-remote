@@ -476,3 +476,79 @@ test('an unsent close or a delta after close keeps the full message body', async
 		assert.equal(delivered.event.data.message.content[0].text, LONG, `${label}: full body stays`)
 	}
 })
+
+test('a fresh live open mid-turn attaches to activeTurn and streams live process details', () => {
+	const records = [
+		record(0, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: 'Inspect files' }] }),
+		record(1, 'turn/start', { turn: 0 }),
+		record(2, 'step/start', { turn: 0, step: 0 }),
+		record(3, 'assistant/message', {
+			turn: 0, step: 0,
+			message: {
+				id: 'm0', source: { provider: 'p', model: 'm' },
+				content: [
+					{ type: 'reasoning', text: 'Checking config first' },
+					{ type: 'tool-call', id: 'c1', name: 'read_file' },
+				],
+			},
+		}),
+		record(4, 'tool/call', {
+			turn: 0, step: 0, callId: 'c1', name: 'read_file',
+			arguments: JSON.stringify({ path: '/tmp/config.json' }),
+		}),
+	]
+	const assistantStream = {
+		revision: 2,
+		activeAttempt: {
+			attemptId: 'a-live', turn: 0, step: 1, nextIndex: 1, startedAfterSeq: 4,
+			stream: [{ type: 'reasoning-chunks', time0: 1000, index: 0, dt: [], texts: ['Thinking…'] }],
+		},
+	}
+	const follower = transcriptFollower({ mode: 'live', followVersion: 1 }, { instance: INSTANCE })
+	const snap = follower({ ...snapshot(records), assistantStream })
+	assert.equal(snap.assistantStream?.activeAttempt?.attemptId, 'a-live')
+	const toolCall = snap.records.find(entry => entry.event?.type === 'tool/call')
+	assert.ok(toolCall)
+	assert.equal(toolCall.processHidden, undefined)
+	assert.deepEqual(JSON.parse(toolCall.event.data.arguments), { description: '/tmp/config.json' })
+	const midMsg = snap.records.find(entry => entry.event?.type === 'assistant/message')
+	assert.equal(midMsg?.processOnly, true)
+	assert.equal(midMsg?.event?.data?.message?.content?.find(part => part.type === 'reasoning')?.text, 'Checking config first')
+
+	// Subsequent live reasoning-delta and tool/call pass through without waiting for next turn/start
+	const chunk = follower({
+		type: 'assistant-stream',
+		frame: { type: 'chunk', attemptId: 'a-live', chunk: { type: 'reasoning-delta', index: 0, text: ' more' } },
+	})
+	assert.equal(chunk?.frame?.chunk?.text, ' more')
+	const nextTool = follower(record(5, 'tool/call', {
+		turn: 0, step: 1, callId: 'c2', name: 'grep',
+		arguments: JSON.stringify({ pattern: 'TODO' }),
+	}))
+	assert.equal(nextTool?.processHidden, undefined)
+	assert.deepEqual(JSON.parse(nextTool?.event?.data?.arguments), { description: 'TODO' })
+})
+
+test('a fresh live open when turn/start scrolled out of window still attaches via activeTurnProgressOf', () => {
+	const records = [
+		record(10, 'step/start', { turn: 3, step: 4 }),
+		record(11, 'tool/call', {
+			turn: 3, step: 4, callId: 'c9', name: 'edit_file',
+			arguments: JSON.stringify({ file_path: 'src/app.ts' }),
+		}),
+	]
+	const assistantStream = {
+		revision: 5,
+		activeAttempt: {
+			attemptId: 'a-scroll', turn: 3, step: 5, nextIndex: 1,
+			stream: [{ type: 'reasoning-chunks', time0: 1000, index: 0, dt: [], texts: ['Editing…'] }],
+		},
+	}
+	const follower = transcriptFollower({ mode: 'live', followVersion: 1 }, { instance: INSTANCE })
+	const snap = follower({ ...snapshot(records, { cursor: 11 }), assistantStream })
+	assert.equal(snap.assistantStream?.activeAttempt?.attemptId, 'a-scroll')
+	assert.deepEqual(snap.activeTurnProgress, { turn: 3, stepCount: 6 })
+	const toolCall = snap.records.find(entry => entry.event?.type === 'tool/call')
+	assert.equal(toolCall?.processHidden, undefined)
+	assert.deepEqual(JSON.parse(toolCall?.event?.data?.arguments), { description: 'src/app.ts' })
+})

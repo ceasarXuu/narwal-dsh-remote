@@ -290,7 +290,7 @@ function toolRecord(record, mode, questionCalls) {
 	}
 	if (call) {
 		const args = json(data.arguments)
-		const summary = args?.description || args?.command || (args === undefined ? data.arguments : '')
+		const summary = args?.description || args?.command || args?.path || args?.file_path || args?.pattern || args?.query || args?.url || (args === undefined ? data.arguments : '')
 		const preview = typeof summary === 'string' ? summary.slice(0, maxToolSummary) : ''
 		return withData(record, {
 			turn, step, callId: data.callId, name: data.name,
@@ -420,6 +420,7 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 	const { mode, resumeTurn } = selection ?? {}
 	let detailedTurn
 	let detailedAttempt
+	let staleReset = false
 	let questionState = newQuestionState()
 	return item => {
 		if (!item) return
@@ -427,18 +428,21 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 			const { records = [], assistantStream, projections } = item
 			const follow = followState(item, selection, instance)
 			const boundary = records.findLast(record => record.event?.type === 'turn/start' || record.event?.type === 'turn/end')?.event
-			/* 旧 epoch 的快照不得按同回合号带出旧基线：先核验 epoch，再决定是否投影为 live。 */
-			detailedTurn = mode === 'live' && !follow.staleEpoch && Number.isSafeInteger(resumeTurn) && boundary?.type !== 'turn/end'
-				&& (boundary?.data?.turn ?? assistantStream?.activeAttempt?.turn) === resumeTurn ? resumeTurn : undefined
+			const activeProgress = activeTurnProgressOf(records, assistantStream)
+			const activeTurn = activeProgress?.turn
+			staleReset = follow.staleEpoch === true
+			/* 旧 epoch 的快照不得按同回合号带出旧基线；新鲜打开（无 sinceSeq/resumeTurn）时直接附着当前运行回合。 */
+			const canResume = mode === 'live' && !staleReset && Number.isSafeInteger(resumeTurn) && boundary?.type !== 'turn/end'
+				&& (boundary?.data?.turn ?? assistantStream?.activeAttempt?.turn ?? activeTurn) === resumeTurn
+			const canAttachFresh = mode === 'live' && !follow.asked && !staleReset && resumeTurn === undefined && activeTurn !== undefined
+			detailedTurn = canResume ? resumeTurn : (canAttachFresh ? activeTurn : undefined)
 			const activeAttempt = detailedTurn !== undefined && assistantStream?.activeAttempt?.turn === detailedTurn
 				? assistantStream.activeAttempt : undefined
 			detailedAttempt = activeAttempt?.attemptId
 			questionState = questionStateIn(records)
 			const { title, inbox } = projections?.values ?? {}
-			const activeProgress = activeTurnProgressOf(records, assistantStream)
 			const snapshot = {
 				...item,
-				/* 先按完整原始快照投影，再裁后缀：回合边界、提问调用与 resumeTurn 都靠原窗识别。 */
 				records: records.map(record => projectRecord(record,
 					detailedTurn !== undefined && record.event?.data?.turn === detailedTurn ? 'live' : 'summary', questionState.calls)),
 				assistantStream: activeAttempt ? { ...assistantStream, activeAttempt: {
@@ -452,9 +456,7 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 				...(activeProgress ? { activeTurnProgress: activeProgress } : {}),
 			}
 			const followed = followSnapshot(item, selection, follow, compact, snapshot.records)
-			/* 只有首帧实际回显 gapVersion:1 才折叠；epoch 不可证明时不得合并。 */
 			const gap = followed.extra?.narwalFollow?.gapVersion === 1
-			/* 原始序号先证明 sinceSeq 后缀并裁剪，随后才把已投影的后缀合并成区间。 */
 			return { ...snapshot, records: gap ? mergeGapRecords(followed.records) : followed.records, ...followed.extra }
 		}
 		if (item.type === 'assistant-stream') {
@@ -465,24 +467,19 @@ export function transcriptFollower(selection, { instance, compact } = {}) {
 				return detailedAttempt === undefined ? undefined : item
 			}
 			if (detailedAttempt === undefined || frame.attemptId !== detailedAttempt) return
-			if (frame.type === 'end') {
-				detailedAttempt = undefined
-				return item
-			}
+			if (frame.type === 'end') { detailedAttempt = undefined; return item }
 			if (frame.type === 'chunk' && visibleChunk(frame.chunk)) return item
 			return
 		}
 		const { type, data } = item?.event ?? {}
-		if (type === 'turn/start') detailedTurn = mode === 'live' ? data?.turn : undefined
+		if (type === 'turn/start') { staleReset = false; detailedTurn = mode === 'live' ? data?.turn : undefined }
+		else if (mode === 'live' && detailedTurn === undefined && !staleReset && isNonNegInt(data?.turn)
+			&& (type === 'step/start' || type === 'assistant/attempt' || type === 'tool/call')) detailedTurn = data.turn
 		const isDetailed = detailedTurn !== undefined && data?.turn === detailedTurn
 		noteToolCall(item, questionState)
 		noteQuestionResult(item, questionState)
 		const result = projectRecord(item, isDetailed ? 'live' : 'summary', questionState.calls)
-		if (type === 'turn/end') {
-			questionState = newQuestionState()
-			detailedTurn = undefined
-			detailedAttempt = undefined
-		}
+		if (type === 'turn/end') { questionState = newQuestionState(); detailedTurn = undefined; detailedAttempt = undefined; staleReset = false }
 		return type === 'turn/start' && isDetailed ? { ...result, processLive: true } : result
 	}
 }
