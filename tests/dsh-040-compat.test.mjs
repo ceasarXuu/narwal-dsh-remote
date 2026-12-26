@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { handleCodeReviewRpc } from '../code-review.js'
 import { handleDeviceFrame } from '../bridge-rpc.js'
-import { invokeSessionPageCompat, isMethodNotFoundError } from '../dsh-compat.js'
+import { invokeSessionPageCompat, invokeSessionSearchCompat, isMethodNotFoundError } from '../dsh-compat.js'
 import { createWorkspaceBranchIndex } from '../github-projects/branch-index.js'
 import { createProjectEvidence } from '../maid/host/project-evidence.js'
 import { createRuntime } from '../maid/host/runtime.js'
@@ -16,9 +16,9 @@ function makeError(code, message) {
 	return err
 }
 
-test('package.json declares 0.6.44 and DSH <0.5.0-0 range for 0.4.0-alpha.1', () => {
+test('package.json declares 0.6.45 and DSH <0.5.0-0 range for 0.4.0-alpha.2', () => {
 	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-	assert.equal(pkg.version, '0.6.44')
+	assert.equal(pkg.version, '0.6.45')
 	assert.equal(pkg.engines?.dsh, '>=0.2.1-rc.1 <0.5.0-0')
 	for (const dep of [
 		'@deepseek-ai/dsh-deepseek-auth',
@@ -314,4 +314,196 @@ test('bridge-rpc and watch-companion-rpc handle session/page on DSH 0.4.0-alpha.
 	})
 	assert.equal(watchRes.ok, true)
 	assert.ok(seen.length >= 3 && seen.every(ep => ep === 'session/events'))
+})
+
+function makeStreamHandle(frames, onDispose) {
+	let idx = 0
+	let returned = false
+	const handle = {
+		[Symbol.asyncIterator]() { return handle },
+		async next() {
+			if (returned || idx >= frames.length) return { done: true, value: undefined }
+			const value = frames[idx++]
+			return { done: false, value }
+		},
+		async return() {
+			returned = true
+			return { done: true, value: undefined }
+		},
+		dispose() {
+			onDispose?.()
+		},
+	}
+	return handle
+}
+
+test('invokeSessionSearchCompat routes session/search to session/searchStream on DSH 0.4.0-alpha.2+', async () => {
+	const calls = []
+	let disposed = 0
+	const bridge = {
+		dshVersion: '0.4.0-alpha.2',
+		deps: {
+			invoke: async req => {
+				calls.push({ kind: 'invoke', req })
+				throw new Error('should not invoke unary session/search on 0.4.0-alpha.2')
+			},
+			stream: async req => {
+				calls.push({ kind: 'stream', req })
+				return makeStreamHandle([
+					{ type: 'matches', items: [{ sessionId: 's1', field: 'title', snippet: 'hit 1', highlights: [{ start: 0, end: 3 }] }] },
+					{ type: 'matches', items: [{ sessionId: 's2', field: 'response', snippet: 'hit 2', highlights: [] }] },
+					{ type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+					{ type: 'matches', items: [{ sessionId: 's3', field: 'title', snippet: 'ignored after done', highlights: [] }] },
+				], () => { disposed += 1 })
+			},
+		},
+	}
+	const result = await invokeSessionSearchCompat(bridge, 'p1', { request: { query: 'needle' } })
+	assert.deepEqual(result, {
+		items: [
+			{ sessionId: 's1', field: 'title', snippet: 'hit 1', highlights: [{ start: 0, end: 3 }] },
+			{ sessionId: 's2', field: 'response', snippet: 'hit 2', highlights: [] },
+		],
+		hasMore: true,
+		available: true,
+		complete: false,
+		progress: { state: 'indexing' },
+	})
+	assert.equal(disposed, 1)
+	assert.equal(bridge._sessionSearchMethod, 'searchStream')
+	assert.equal(calls.length, 1)
+	assert.equal(calls[0].kind, 'stream')
+	assert.equal(calls[0].req.namespace, 'session')
+	assert.equal(calls[0].req.method, 'searchStream')
+	assert.deepEqual(calls[0].req.args, { request: { query: 'needle', archived: 'include' } })
+
+	// Preserves explicit archived option from caller
+	await invokeSessionSearchCompat(bridge, 'p1', { request: { query: 'needle', archived: 'exclude' } })
+	assert.deepEqual(calls[1].req.args, { request: { query: 'needle', archived: 'exclude' } })
+	await invokeSessionSearchCompat(bridge, 'p1', { request: { query: 'needle', archived: 'only' } })
+	assert.deepEqual(calls[2].req.args, { request: { query: 'needle', archived: 'only' } })
+})
+
+test('invokeSessionSearchCompat falls back from session/search to session/searchStream and caches selection', async () => {
+	const seen = []
+	const bridgeUnknown = {
+		deps: {
+			invoke: async req => {
+				seen.push(`invoke:${req.namespace}/${req.method}`)
+				throw makeError('gateway/invocation-unavailable', 'no active Remote method exports this endpoint')
+			},
+			stream: async req => {
+				seen.push(`stream:${req.namespace}/${req.method}`)
+				return makeStreamHandle([
+					{ type: 'matches', items: [{ sessionId: 's9', field: 'title', snippet: 'found', highlights: [] }] },
+					{ type: 'done', hasMore: false, available: true, complete: true },
+				])
+			},
+		},
+	}
+	const first = await invokeSessionSearchCompat(bridgeUnknown, 'p1', { request: { query: 'abc' } })
+	const second = await invokeSessionSearchCompat(bridgeUnknown, 'p1', { request: { query: 'def' } })
+	assert.equal(first.items.length, 1)
+	assert.equal(second.items.length, 1)
+	assert.equal(bridgeUnknown._sessionSearchMethod, 'searchStream')
+	assert.deepEqual(seen, [
+		'invoke:session/search',
+		'stream:session/searchStream',
+		'stream:session/searchStream',
+	])
+})
+
+test('invokeSessionSearchCompat keeps unary session/search on DSH 0.4.0-alpha.1 and 0.3.0-rc.5', async () => {
+	for (const version of ['0.4.0-alpha.1', '0.3.0-rc.5']) {
+		const seen = []
+		const bridge = {
+			dshVersion: version,
+			deps: {
+				invoke: async req => {
+					seen.push(`invoke:${req.namespace}/${req.method}`)
+					return { items: [{ sessionId: 's1', snippet: 'legacy' }], hasMore: false }
+				},
+				stream: async () => {
+					seen.push('stream:unexpected')
+					throw new Error('should not call stream on older DSH')
+				},
+			},
+		}
+		const res = await invokeSessionSearchCompat(bridge, 'p1', { request: { query: 'old' } })
+		assert.deepEqual(res, { items: [{ sessionId: 's1', snippet: 'legacy' }], hasMore: false })
+		assert.equal(bridge._sessionSearchMethod, 'search')
+		assert.deepEqual(seen, ['invoke:session/search'])
+	}
+})
+
+test('invokeSessionSearchCompat propagates non-method-not-found errors without fallback', async () => {
+	let streamCalled = false
+	const bridge = {
+		dshVersion: '0.3.0-rc.5',
+		deps: {
+			invoke: async () => {
+				throw makeError('session/unavailable', 'search index busy')
+			},
+			stream: async () => {
+				streamCalled = true
+				return makeStreamHandle([])
+			},
+		},
+	}
+	await assert.rejects(
+		() => invokeSessionSearchCompat(bridge, 'p1', { request: { query: 'x' } }),
+		err => err.code === 'session/unavailable',
+	)
+	assert.equal(streamCalled, false)
+})
+
+test('handleDeviceFrame bridges unary session/search via invokeSessionSearchCompat on DSH 0.4.0-alpha.2', async () => {
+	const bridge = {
+		dshVersion: '0.4.0-alpha.2',
+		stopping: false,
+		ctx: {},
+		deps: {
+			invoke: async () => {
+				throw new Error('should not invoke unary session/search')
+			},
+			stream: async req => {
+				assert.equal(req.namespace, 'session')
+				assert.equal(req.method, 'searchStream')
+				assert.deepEqual(req.args, { request: { query: 'needle', archived: 'include' } })
+				return makeStreamHandle([
+					{ type: 'matches', items: [{ sessionId: 's-1', field: 'title', snippet: 'needle match', highlights: [{ start: 0, end: 6 }] }] },
+					{ type: 'done', hasMore: true, available: true, complete: true },
+				])
+			},
+		},
+		send(dev, payload) { dev.sent.push(payload) },
+	}
+	const device = {
+		active: true,
+		disposed: false,
+		peer: { principal: { kind: 'owner' } },
+		tokenId: 't1',
+		streams: new Map(),
+		pendingUnsub: new Set(),
+		socket: { readyState: 1, send(raw) { device.sent.push(JSON.parse(raw)) } },
+		sent: [],
+	}
+	handleDeviceFrame(bridge, device, JSON.stringify({
+		id: 'i-search',
+		ns: 'session',
+		method: 'search',
+		args: { request: { query: 'needle' } },
+	}))
+	await new Promise(resolve => setTimeout(resolve, 25))
+	const reply = device.sent.find(m => m.id === 'i-search')
+	assert.deepEqual(reply, {
+		id: 'i-search',
+		ok: true,
+		value: {
+			items: [{ sessionId: 's-1', field: 'title', snippet: 'needle match', highlights: [{ start: 0, end: 6 }] }],
+			hasMore: true,
+			available: true,
+			complete: true,
+		},
+	})
 })

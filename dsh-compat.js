@@ -314,3 +314,84 @@ export async function invokeSessionPageCompat(bridge, peer, args) {
 		return value
 	}
 }
+
+/**
+ * DSH 0.4.0-alpha.2 移除了 `session/search` 一元接口，改为流式接口 `session/searchStream`。
+ * 自动探测并缓存当前宿主可用的方法名，同时兼容 DSH 0.2.x / 0.3.x / 0.4.0-alpha.1 / 0.4.0-alpha.2+。
+ */
+export async function invokeSessionSearchCompat(bridge, peer, args) {
+	const rawReq = (args?.request && typeof args.request === 'object')
+		? args.request
+		: (args && typeof args === 'object' ? args : {})
+	const streamReq = { ...rawReq, archived: rawReq.archived ?? 'include' }
+
+	const runSearchStream = async () => {
+		if (typeof bridge?.deps?.stream !== 'function') {
+			const err = new Error('session/searchStream stream() bridge unavailable')
+			err.code = 'gateway/method-unavailable'
+			throw err
+		}
+		const handle = await bridge.deps.stream({
+			namespace: 'session',
+			method: 'searchStream',
+			args: { request: streamReq },
+			peer,
+		})
+		const iterator = handle?.[Symbol.asyncIterator]?.()
+		if (!iterator) {
+			try { handle?.dispose?.() } catch { /* ignore */ }
+			throw new Error('session/searchStream returned no async iterator')
+		}
+		const items = []
+		let done = null
+		try {
+			while (true) {
+				const next = await iterator.next()
+				if (next?.done) break
+				const frame = next?.value
+				if (frame?.type === 'matches' && Array.isArray(frame.items)) {
+					items.push(...frame.items)
+				} else if (frame?.type === 'done') {
+					done = frame
+					break
+				}
+			}
+		} finally {
+			try { await iterator?.return?.() } catch { /* ignore */ }
+			try { handle?.dispose?.() } catch { /* ignore */ }
+		}
+		return {
+			items,
+			hasMore: done?.hasMore === true,
+			available: done?.available !== false,
+			complete: done?.complete !== false,
+			...(done?.progress !== undefined ? { progress: done.progress } : {}),
+		}
+	}
+
+	const runUnarySearch = () => bridge.deps.invoke({ namespace: 'session', method: 'search', args, peer })
+
+	const cached = bridge?._sessionSearchMethod
+	let primary
+	if (cached === 'searchStream' || cached === 'search') {
+		primary = cached
+	} else {
+		const cmp = compareDshVersion(bridge?.dshVersion ?? detectDshVersion(bridge?.ctx), '0.4.0-alpha.2')
+		primary = cmp !== null && cmp >= 0 && typeof bridge?.deps?.stream === 'function' ? 'searchStream' : 'search'
+	}
+	const fallback = primary === 'searchStream' ? 'search' : 'searchStream'
+
+	const invokeByName = name => (name === 'searchStream' ? runSearchStream() : runUnarySearch())
+
+	try {
+		const value = await invokeByName(primary)
+		if (bridge && typeof bridge === 'object') bridge._sessionSearchMethod = primary
+		return value
+	} catch (firstError) {
+		if (!isMethodNotFoundError(firstError)) throw firstError
+		if (fallback === 'searchStream' && typeof bridge?.deps?.stream !== 'function') throw firstError
+		const value = await invokeByName(fallback)
+		if (bridge && typeof bridge === 'object') bridge._sessionSearchMethod = fallback
+		return value
+	}
+}

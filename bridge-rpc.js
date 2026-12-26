@@ -4,7 +4,7 @@ import { TIMELINE_METHODS, handleTimelineRpc } from './timeline.js'
 import { SIDE_CHAT_METHODS, invokeSideChatRpc } from './side-chat.js'
 import { readApiBalances } from './api-balances.js'
 import { invokeArtifactDownload } from './artifact-downloads.js'
-import { dshUpgradeError, invokeSessionPageCompat, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
+import { dshUpgradeError, invokeSessionPageCompat, invokeSessionSearchCompat, isMethodNotFoundError, MIN_DSH_VERSION } from './dsh-compat.js'
 import { readGitHubProjects, readWorkspaceBranches } from './github-projects.js'
 import { REMOTE_TERMINAL_METHODS } from './remote-terminal.js'
 import { listDesktopDirectory } from './workspace-fs.js'
@@ -736,6 +736,8 @@ export function handleDeviceFrame(bridge, device, text) {
 			: load.then(page => projectTranscriptPage(page, transcript.selection))
 	} else if (ns === 'session' && method === 'page') {
 		result = invokeSessionPageCompat(bridge, device.peer, args)
+	} else if (ns === 'session' && method === 'search') {
+		result = invokeSessionSearchCompat(bridge, device.peer, args)
 	} else if (ns === 'narwal' && method === 'getTodayTokenUsage') {
 		result = bridge.todayTokenUsage.read(args)
 	} else if (ns === 'narwal' && method === 'answerUserQuestion') {
