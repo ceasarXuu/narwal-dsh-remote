@@ -6,6 +6,10 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 
 const execute = promisify(execFile)
+function logWarn(ctx, message) {
+  if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+  else if (typeof ctx?.logger === 'function') ctx.logger('narwal-server')?.warn?.(message)
+}
 const eventLimit = 128
 const evidenceLimit = 3
 const maxText = 600
@@ -221,14 +225,14 @@ export function createProjectEvidence(ctx, store) {
       const sources = tasks.filter(task => task.workspaceId === workspace.id).map(taskSource)
       const version = await gitSource(workspacePath, signal).catch(error => {
         signal?.throwIfAborted()
-        ctx.logger?.warn('Narwal 无法读取项目版本：' + error.message)
+        logWarn(ctx, 'Narwal 无法读取项目版本：' + error.message)
       })
       if (version) sources.push(version)
       for (const sessionId of workspace.sessionIds) {
         if (representedSessions.has(sessionId) || owners.get(sessionId) !== workspace.id) continue
         const source = await sessionSource(sessionId, signal).catch(error => {
           signal?.throwIfAborted()
-          ctx.logger?.warn('Narwal 无法检查项目会话：' + error.message)
+          logWarn(ctx, 'Narwal 无法检查项目会话：' + error.message)
         })
         if (source) sources.push(source)
       }

@@ -82,8 +82,8 @@ test('companion and invokeMaidCompanion support full Bot Todo and plain-text Mem
       '沟通偏好：先给结论和关键数据。',
     )
     assert.equal(
-      mergeLegacyMemoryText('Windows DSH 监听端口可能是 48317 或 48318。', 'Windows DSH 监听端口可能是 483', 'ROG306'),
-      '[ROG306] Windows DSH 监听端口可能是 48317 或 48318。',
+      mergeLegacyMemoryText('Windows DSH 监听端口可能是 48317 或 48318。', 'Windows DSH 监听端口可能是 483', 'WIN-DEV-01'),
+      '[WIN-DEV-01] Windows DSH 监听端口可能是 48317 或 48318。',
     )
     assert.equal(
       mergeLegacyMemoryText('周六上午习惯先看一周待办再安排出行。', '周六上午习惯先看一周待办', '全局'),

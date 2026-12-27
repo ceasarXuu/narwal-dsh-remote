@@ -52,6 +52,11 @@ function resolveWorkspaceDirectory(registry, workspace) {
   return typeof workspace.path === 'string' ? workspace.path : ''
 }
 
+function logWarn(ctx, message) {
+  if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+  else if (typeof ctx?.logger === 'function') ctx.logger('narwal-server')?.warn?.(message)
+}
+
 export function createRuntime(ctx, { store, persona, memory, profile }) {
   const main = store.read().sessionId
   const closing = new AbortController()
@@ -66,7 +71,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
 
   function background(operation, label) {
     if (closing.signal.aborted) return
-    const pending = Promise.resolve().then(operation).catch(error => ctx.logger?.warn('Narwal ' + label + ': ' + error.message))
+    const pending = Promise.resolve().then(operation).catch(error => logWarn(ctx, 'Narwal ' + label + ': ' + error.message))
     callbacks.add(pending)
     void pending.finally(() => callbacks.delete(pending))
   }
@@ -697,7 +702,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
               if (!status) return
             }
             await deliver(input)
-          }).catch(error => ctx.logger?.warn('Narwal 投递失败：' + error.message)).finally(() => {
+          }).catch(error => logWarn(ctx, 'Narwal 投递失败：' + error.message)).finally(() => {
             active.delete(input.target)
             wake()
           })
@@ -958,12 +963,12 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     const watched = new Set(store.read().tasks.filter(task => task.kind === 'watch' && task.status === 'waiting').map(task => task.watched))
     for (const id of watched) {
       try { await confirmWatch(id, await events(id)) }
-      catch (error) { ctx.logger?.warn('Narwal 关注事项待恢复：' + error.message) }
+      catch (error) { logWarn(ctx, 'Narwal 关注事项待恢复：' + error.message) }
     }
     const dispatched = new Set((store.read().dispatches ?? []).filter(item => !item.notified).map(item => item.sessionId))
     for (const id of dispatched) {
       try { await confirmDispatches(id, await events(id)) }
-      catch (error) { ctx.logger?.warn('Narwal 会话完成通知待恢复：' + error.message) }
+      catch (error) { logWarn(ctx, 'Narwal 会话完成通知待恢复：' + error.message) }
     }
     try {
       const liveMain = ctx.sessions.get(main)
@@ -974,7 +979,7 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
         if (!resolved?.error && resolved?.agent?.session) await syncMainSessionTitle(resolved.agent.session)
       }
     } catch (error) {
-      ctx.logger?.warn('Narwal 同步助手会话名：' + error.message)
+      logWarn(ctx, 'Narwal 同步助手会话名：' + error.message)
     }
   }
 

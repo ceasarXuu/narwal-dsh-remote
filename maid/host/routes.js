@@ -1,6 +1,11 @@
 import { AVATAR_SIZE_ERROR, MAX_AVATAR_SIZE } from './avatar.js'
 import { InputError, required } from './store.js'
 
+function logWarn(ctx, message) {
+  if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+  else if (typeof ctx?.logger === 'function') ctx.logger('narwal-server')?.warn?.(message)
+}
+
 export const BASE = '/plugin/maid'
 const MAX_BODY = 128 * 1024
 
@@ -122,7 +127,7 @@ export function createRoute(ctx, runtime, authorize, activeVersion, readUpdate) 
       reply(res, 404, { error: '找不到这个 Narwal 接口。' })
     } catch (error) {
       if (error instanceof InputError) return reply(res, 400, { error: error.message })
-      ctx.logger?.warn('Narwal 请求失败：' + error.message)
+      logWarn(ctx, 'Narwal 请求失败：' + error.message)
       reply(res, 500, { error: 'Narwal 暂时无法完成操作。请检查 DSH 宿主日志。' })
     }
   }

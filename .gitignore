@@ -5,3 +5,8 @@ node_modules/
 .env.*
 .npmrc
 vendor/relay-crypto/
+vs_review/
+vs-review/
+.vs-review/
+.vs_review/
+narwal-server/

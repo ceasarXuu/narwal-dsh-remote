@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { InputError, required } from './store.js'
 
+function logWarn(ctx, message) {
+  if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+  else if (typeof ctx?.logger === 'function') ctx.logger('narwal-server')?.warn?.(message)
+}
+
 export function scheduleTiming(input) {
   const time = required(input.time, '执行时间', 5)
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new InputError('请填写有效的执行时间。')
@@ -123,7 +128,7 @@ export function createSchedules(ctx, runtime) {
       const state = store.read()
       for (const task of state.tasks.filter(item => item.kind === 'schedule' && item.schedulePending)) {
         try { await realize(task) }
-        catch (error) { ctx.logger?.warn('Narwal 定时任务待恢复：' + error.message) }
+        catch (error) { logWarn(ctx, 'Narwal 定时任务待恢复：' + error.message) }
       }
     },
   }

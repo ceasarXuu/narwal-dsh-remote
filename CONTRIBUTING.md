@@ -25,7 +25,7 @@ A candidate takes one of two paths:
 
 `node --test tests/` runs `tests/index.js`, which discovers every `*.test.mjs` in the directory, so a new test file needs no registry edit.
 
-Keep `narwalRuntime.files` complete whenever the host adds runtime files, and never list a bootstrap file there. Bump `narwalRuntime.format` when the bootstrap contract changes: `0.6.5` raises it to `2` so a `format` 1 bootstrap forces one whole-package update instead of silently loading only the host.
+Keep `narwalRuntime.files` complete whenever the host adds runtime files, and never list a bootstrap file there. Bump `narwalRuntime.format` when the bootstrap contract changes (it is currently `3`; `0.6.5` raised it from `1` to `2` so older bootstraps force a whole-package update instead of silently loading only the host).
 
 Set `autoUpdate: false` in the DSH plugin config to pause automatic checks. It only governs the periodic check, never an install: an explicit config value overrides the settings panel and disables its switch, and leaving it unset lets the panel decide, defaulting to on. Update state lives in `runtime/update.json` (`0600`, atomic writes) and the compatibility table cache in `runtime/compat-cache.json`.
 

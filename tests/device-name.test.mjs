@@ -22,8 +22,8 @@ async function tempDir(t) {
 
 test('OS default name detection reads real machine name per platform and never defaults to narwal', async () => {
 	assert.equal(
-		readSyncFallbackOsName({ platform: 'win32', env: { COMPUTERNAME: 'ROG306' }, getHostname: () => 'fallback' }),
-		'ROG306',
+		readSyncFallbackOsName({ platform: 'win32', env: { COMPUTERNAME: 'WIN-DEV-01' }, getHostname: () => 'fallback' }),
+		'WIN-DEV-01',
 	)
 	assert.equal(
 		readSyncFallbackOsName({ platform: 'win32', env: {}, getHostname: () => 'WIN-DEV' }),
@@ -70,11 +70,11 @@ test('normalizeDeviceName validates length, control chars, trimming, and reset',
 
 test('DeviceNameStore persists custom name, reloads across restart, and resets to OS default', async t => {
 	const dir = await tempDir(t)
-	const opts = { platform: 'win32', env: { COMPUTERNAME: 'ROG306' }, getHostname: () => 'ROG306' }
+	const opts = { platform: 'win32', env: { COMPUTERNAME: 'WIN-DEV-01' }, getHostname: () => 'WIN-DEV-01' }
 	const store = new DeviceNameStore(dir, opts)
 	assert.deepEqual(store.snapshot(), {
-		deviceName: 'ROG306',
-		defaultDeviceName: 'ROG306',
+		deviceName: 'WIN-DEV-01',
+		defaultDeviceName: 'WIN-DEV-01',
 		customDeviceName: null,
 		isCustom: false,
 	})
@@ -84,7 +84,7 @@ test('DeviceNameStore persists custom name, reloads across restart, and resets t
 	assert.equal(saved.changed, true)
 	assert.deepEqual(saved.snapshot, {
 		deviceName: '客厅游戏机',
-		defaultDeviceName: 'ROG306',
+		defaultDeviceName: 'WIN-DEV-01',
 		customDeviceName: '客厅游戏机',
 		isCustom: true,
 	})
@@ -92,7 +92,7 @@ test('DeviceNameStore persists custom name, reloads across restart, and resets t
 	const reloaded = new DeviceNameStore(dir, opts)
 	assert.deepEqual(reloaded.snapshot(), {
 		deviceName: '客厅游戏机',
-		defaultDeviceName: 'ROG306',
+		defaultDeviceName: 'WIN-DEV-01',
 		customDeviceName: '客厅游戏机',
 		isCustom: true,
 	})
@@ -101,8 +101,8 @@ test('DeviceNameStore persists custom name, reloads across restart, and resets t
 	assert.equal(reset.ok, true)
 	assert.equal(reset.changed, true)
 	assert.deepEqual(reset.snapshot, {
-		deviceName: 'ROG306',
-		defaultDeviceName: 'ROG306',
+		deviceName: 'WIN-DEV-01',
+		defaultDeviceName: 'WIN-DEV-01',
 		customDeviceName: null,
 		isCustom: false,
 	})
@@ -148,7 +148,7 @@ function mockHttpCall(bridge, { method = 'GET', url = '/stats', body = null, rem
 
 test('panel /stats and POST /device-name persist name and broadcast narwal/hostMeta to all connected sockets', async t => {
 	const dir = await tempDir(t)
-	const store = new DeviceNameStore(dir, { platform: 'win32', env: { COMPUTERNAME: 'ROG306' }, getHostname: () => 'ROG306' })
+	const store = new DeviceNameStore(dir, { platform: 'win32', env: { COMPUTERNAME: 'WIN-DEV-01' }, getHostname: () => 'WIN-DEV-01' })
 	const sent = []
 	const bridge = {
 		stopping: false,
@@ -178,10 +178,10 @@ test('panel /stats and POST /device-name persist name and broadcast narwal/hostM
 
 	const stats1 = await mockHttpCall(bridge, { method: 'GET', url: '/stats' })
 	assert.equal(stats1.status, 200)
-	assert.equal(stats1.json.deviceName, 'ROG306')
-	assert.equal(stats1.json.defaultDeviceName, 'ROG306')
+	assert.equal(stats1.json.deviceName, 'WIN-DEV-01')
+	assert.equal(stats1.json.defaultDeviceName, 'WIN-DEV-01')
 	assert.equal(stats1.json.customDeviceName, null)
-	assert.equal(stats1.json.advertiseName, 'ROG306')
+	assert.equal(stats1.json.advertiseName, 'WIN-DEV-01')
 
 	// Non-loopback or untrusted origin rejected
 	const forbidden = await mockHttpCall(bridge, { method: 'POST', url: '/device-name', body: { name: 'Evil' }, origin: 'https://evil.example' })
@@ -207,11 +207,11 @@ test('panel /stats and POST /device-name persist name and broadcast narwal/hostM
 	sent.length = 0
 	const reset = await mockHttpCall(bridge, { method: 'POST', url: '/device-name', body: { name: null } })
 	assert.equal(reset.status, 200)
-	assert.equal(reset.json.deviceName, 'ROG306')
+	assert.equal(reset.json.deviceName, 'WIN-DEV-01')
 	assert.equal(reset.json.customDeviceName, null)
 	assert.equal(reset.json.isCustom, false)
 	assert.deepEqual(sent, [
-		{ sessionId: 'active-1', frame: { event: 'narwal/hostMeta', payload: { name: 'ROG306', isCustom: false } } },
-		{ sessionId: 'standby-2', frame: { event: 'narwal/hostMeta', payload: { name: 'ROG306', isCustom: false } } },
+		{ sessionId: 'active-1', frame: { event: 'narwal/hostMeta', payload: { name: 'WIN-DEV-01', isCustom: false } } },
+		{ sessionId: 'standby-2', frame: { event: 'narwal/hostMeta', payload: { name: 'WIN-DEV-01', isCustom: false } } },
 	])
 })

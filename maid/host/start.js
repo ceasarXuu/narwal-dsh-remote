@@ -9,9 +9,14 @@ import { createSchedules } from './schedules.js'
 import { openPersona, openStore } from './store.js'
 import { attachTools } from './tools.js'
 
+function logWarn(ctx, message) {
+  if (typeof ctx?.logger?.warn === 'function') ctx.logger.warn(message)
+  else if (typeof ctx?.logger === 'function') ctx.logger('narwal-server')?.warn?.(message)
+}
+
 /** Internal body of a release-owned Cordis fiber, never a standalone bundle entry. */
 export async function startMaid(ctx, dependencies, activeVersion, readUpdate) {
-  const warn = message => ctx.logger.warn('Narwal：' + message)
+  const warn = message => logWarn(ctx, 'Narwal：' + message)
   const root = join(ctx.profileContext.dir, 'maid')
   const store = await openStore(root)
   const [persona, memory, avatar] = await Promise.all([

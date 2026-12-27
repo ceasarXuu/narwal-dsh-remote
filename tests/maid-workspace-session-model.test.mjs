@@ -25,7 +25,7 @@ function createFakeHost({ withModelController = true, withWorkspaceController = 
 	})
 
 	const ctx = {
-		logger: () => ({ warn: () => {}, info: () => {} }),
+		logger: Object.assign(() => ({ warn: () => {}, info: () => {} }), { warn: () => {}, info: () => {} }),
 		workspaceRegistry: {
 			archivedSessionIds,
 			list: () => [...workspaces.values()],
@@ -136,7 +136,10 @@ test('desktop maid runtime and tools support models, workspace create, session c
 	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
 	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
 	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
-	t.after(() => runtime.close())
+	t.after(async () => {
+		await runtime.close()
+		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+	})
 
 	const agent = {
 		id: runtime.main,
@@ -250,7 +253,10 @@ test('desktop maid supports listing all sessions and reading project session con
 	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
 	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
 	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
-	t.after(() => runtime.close())
+	t.after(async () => {
+		await runtime.close()
+		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+	})
 
 	const ws1 = host.workspaces.get('ws-1')
 	ws1.sessionIds.push('sess-a')
@@ -434,7 +440,10 @@ test('desktop maid notifies bot main session when dispatched messages or created
 	const profile = { read: () => ({ name: 'Narwal', avatarVersion: null }), saveName: async n => ({ name: n }), saveAvatarFile: async () => ({}) }
 	const runtime = createRuntime(host.ctx, { store, persona, memory, profile })
 	runtime.setSchedules({ available: () => false, list: async () => [], create: async () => ({}) })
-	t.after(() => runtime.close())
+	t.after(async () => {
+		await runtime.close()
+		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+	})
 
 	const sessionLogs = new Map()
 	const makeDynamicSession = id => ({
