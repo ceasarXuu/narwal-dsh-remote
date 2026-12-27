@@ -331,7 +331,13 @@ function sweepTemps(lockPath) {
 		// 解析失败（null）→ 保留；活着的（含自己）→ 保留；只有确认退出才删。
 		if (owner === null || owner === process.pid) continue
 		if (!confirmedExited(owner)) continue
-		rmSync(join(dir, name), { force: true })
+		try {
+			rmSync(join(dir, name), { force: true })
+		} catch (error) {
+			if (error?.code !== 'ENOENT' && !(process.platform === 'win32' && (error?.code === 'EPERM' || error?.code === 'EBUSY' || error?.code === 'EACCES'))) {
+				throw error
+			}
+		}
 	}
 }
 
