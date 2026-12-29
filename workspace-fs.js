@@ -5,9 +5,9 @@
 
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { access, lstat, opendir, readdir, readlink, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { access, lstat, opendir, readdir, readFile, readlink, realpath, stat } from 'node:fs/promises'
+import { homedir, userInfo } from 'node:os'
+import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -240,36 +240,170 @@ async function discoverWindowsDrives() {
 	return inFlightWinDrives
 }
 
-async function discoverRoots(home) {
+const LINUX_NETWORK_FS_TYPES = new Set([
+	'cifs',
+	'nfs',
+	'nfs4',
+	'smb3',
+	'smbfs',
+	'sshfs',
+	'fuse.sshfs',
+	'fuse.rclone',
+	'davfs',
+	'glusterfs',
+	'ceph',
+])
+
+function unescapeMountField(value) {
+	return String(value ?? '').replace(/\\([0-7]{3})/g, (_match, octal) => String.fromCharCode(parseInt(octal, 8)))
+}
+
+export function parseXdgUserDirs(content, home) {
+	const result = {}
+	for (const rawLine of String(content ?? '').split(/\r?\n/)) {
+		const line = rawLine.trim()
+		if (!line || line.startsWith('#')) continue
+		const match = /^(XDG_DESKTOP_DIR|XDG_DOCUMENTS_DIR)=("([^"]*)"|'([^']*)'|(\S+))$/.exec(line)
+		if (!match) continue
+		const key = match[1]
+		let val = match[3] ?? match[4] ?? match[5] ?? ''
+		val = val
+			.replace(/^\$HOME(?=\/|$)/, home)
+			.replace(/^\$\{HOME\}(?=\/|$)/, home)
+			.trim()
+		if (!val || val === home) continue
+		if (key === 'XDG_DESKTOP_DIR') result.desktop = val
+		if (key === 'XDG_DOCUMENTS_DIR') result.documents = val
+	}
+	return result
+}
+
+export function parseLinuxNetworkMountPoints(mountsContent) {
+	const networkMounts = new Set()
+	for (const rawLine of String(mountsContent ?? '').split(/\r?\n/)) {
+		const line = rawLine.trim()
+		if (!line || line.startsWith('#')) continue
+		const parts = line.split(/\s+/)
+		if (parts.length < 3) continue
+		const mountPoint = unescapeMountField(parts[1])
+		const fsType = parts[2].toLowerCase()
+		if (LINUX_NETWORK_FS_TYPES.has(fsType)) {
+			networkMounts.add(mountPoint)
+		}
+	}
+	return networkMounts
+}
+
+function isUnderMountPoint(candidatePath, mountSet) {
+	if (!mountSet || mountSet.size === 0) return false
+	for (const mountPoint of mountSet) {
+		if (candidatePath === mountPoint || candidatePath.startsWith(mountPoint === '/' ? '/' : `${mountPoint}/`)) {
+			return true
+		}
+	}
+	return false
+}
+
+export async function discoverLinuxMountRoots({
+	username = '',
+	mountsContent = '',
+	readdirImpl = (p) => readdir(p, { withFileTypes: true }),
+	statImpl = stat,
+} = {}) {
+	const networkMounts = parseLinuxNetworkMountPoints(mountsContent)
+	const scanDirs = ['/mnt']
+	if (username) {
+		scanDirs.unshift(posix.join('/run/media', username))
+		scanDirs.unshift(posix.join('/media', username))
+	}
+	const roots = []
+	const seen = new Set()
+	for (const baseDir of scanDirs) {
+		let entries
+		try {
+			entries = await readdirImpl(baseDir)
+		} catch {
+			continue
+		}
+		for (const entry of entries) {
+			const name = typeof entry === 'string' ? entry : entry.name
+			if (!name || name.startsWith('.')) continue
+			const fullPath = posix.join(baseDir, name)
+			if (seen.has(fullPath) || isUnderMountPoint(fullPath, networkMounts)) continue
+			const isDirOrLink = typeof entry === 'string'
+				? true
+				: (entry.isDirectory() || entry.isSymbolicLink())
+			if (!isDirOrLink) continue
+			try {
+				const info = await statImpl(fullPath)
+				if (!info.isDirectory()) continue
+				seen.add(fullPath)
+				roots.push({ label: name, path: fullPath, kind: 'volume' })
+			} catch { /* unreadable mount */ }
+		}
+	}
+	return roots
+}
+
+async function discoverRoots(home, {
+	platform = process.platform,
+	readFileImpl = readFile,
+	readdirImpl = (p) => readdir(p, { withFileTypes: true }),
+	statImpl = stat,
+	accessImpl = access,
+	username = null,
+} = {}) {
 	const roots = [{ label: '主目录', path: home, kind: 'home' }]
-	const desktop = join(home, 'Desktop')
-	const documents = join(home, 'Documents')
+	let desktop = join(home, 'Desktop')
+	let documents = join(home, 'Documents')
+	if (platform === 'linux') {
+		try {
+			const xdgContent = await readFileImpl(join(home, '.config', 'user-dirs.dirs'), 'utf8')
+			const xdgDirs = parseXdgUserDirs(xdgContent, home)
+			if (xdgDirs.desktop) desktop = xdgDirs.desktop
+			if (xdgDirs.documents) documents = xdgDirs.documents
+		} catch { /* fallback to ~/Desktop and ~/Documents */ }
+	}
 	const [hasDesktop, hasDocuments] = await Promise.all([
-		access(desktop).then(() => true, () => false),
-		access(documents).then(() => true, () => false),
+		accessImpl(desktop).then(() => true, () => false),
+		accessImpl(documents).then(() => true, () => false),
 	])
 	if (hasDesktop) roots.push({ label: '桌面', path: desktop, kind: 'desktop' })
 	if (hasDocuments) roots.push({ label: '文稿', path: documents, kind: 'documents' })
 
-	if (process.platform === 'darwin') {
+	if (platform === 'darwin') {
 		try {
-			const volumes = await readdir('/Volumes', { withFileTypes: true })
+			const volumes = await readdirImpl('/Volumes')
 			for (const entry of volumes) {
 				if (entry.name.startsWith('.')) continue
 				const volPath = join('/Volumes', entry.name)
 				if (volPath === '/Volumes/Macintosh HD') continue
 				if (entry.isDirectory() || entry.isSymbolicLink()) {
 					try {
-						const info = await stat(volPath)
+						const info = await statImpl(volPath)
 						if (info.isDirectory()) roots.push({ label: entry.name, path: volPath, kind: 'volume' })
 					} catch { /* unreadable volume */ }
 				}
 			}
 		} catch { /* ignore */ }
 		roots.push({ label: '根目录 /', path: '/', kind: 'root' })
-	} else if (process.platform === 'win32') {
+	} else if (platform === 'win32') {
 		roots.push(...await discoverWindowsDrives())
 	} else {
+		let mountsContent = ''
+		try {
+			mountsContent = await readFileImpl('/proc/mounts', 'utf8')
+		} catch { /* ignore unreadable /proc/mounts */ }
+		let resolvedUser = username
+		if (resolvedUser === null) {
+			try { resolvedUser = userInfo().username } catch { resolvedUser = process.env.USER || '' }
+		}
+		roots.push(...await discoverLinuxMountRoots({
+			username: resolvedUser,
+			mountsContent,
+			readdirImpl,
+			statImpl,
+		}))
 		roots.push({ label: '根目录 /', path: '/', kind: 'root' })
 	}
 	return roots

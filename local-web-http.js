@@ -2,7 +2,7 @@
 //
 // 这里只处理“如何取到一个上游响应、按什么字节数分块、是否值得压缩”。grant 归属、
 // 设备校验、空闲超时与 RPC 编解码仍由 `local-web.js` 负责。
-import { request as httpRequest } from 'node:http'
+import { Agent as HttpAgent, request as httpRequest } from 'node:http'
 import { createConnection as netCreateConnection } from 'node:net'
 import { promisify } from 'node:util'
 import { gzip as gzipCallback } from 'node:zlib'
@@ -198,12 +198,14 @@ export function createLoopbackConnection(grant, port, callback) {
 	attempt(0)
 }
 
+export const loopbackAgent = new HttpAgent({ keepAlive: false })
+loopbackAgent.createConnection = (options, callback) => createLoopbackConnection(options._narwalGrant, Number(options.port), callback)
+
 export function upstream(grant, record, prepared) {
 	return new Promise((resolve, reject) => {
 		record.request = httpRequest({
 			hostname: loopbackHeaderHost(grant), port: grant.port, path: prepared.path, method: prepared.method,
-			headers: prepared.headers, agent: false,
-			createConnection: (_options, callback) => createLoopbackConnection(grant, grant.port, callback),
+			headers: prepared.headers, agent: loopbackAgent, _narwalGrant: grant,
 		}, resolve)
 		record.request.on('error', reject)
 		record.request.on('upgrade', (_response, socket) => { socket.destroy(); reject(unavailable()) })

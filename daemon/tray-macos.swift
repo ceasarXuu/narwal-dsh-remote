@@ -149,15 +149,130 @@ private final class StatusDotView: NSView {
     }
 }
 
+private final class GreenToggleSwitch: NSControl {
+    private let trackLayer = CALayer()
+    private let thumbLayer = CALayer()
+    private let switchWidth: CGFloat = 32.0
+    private let switchHeight: CGFloat = 18.0
+    private let thumbSize: CGFloat = 14.0
+    private let thumbInset: CGFloat = 2.0
+
+    var state: NSControl.StateValue = .off {
+        didSet {
+            if oldValue != state {
+                updateAppearance(animated: window != nil)
+            } else {
+                updateAppearance(animated: false)
+            }
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.48
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        return NSSize(width: switchWidth, height: switchHeight)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: switchWidth),
+            heightAnchor.constraint(equalToConstant: switchHeight),
+        ])
+
+        trackLayer.cornerRadius = switchHeight / 2.0
+        layer?.addSublayer(trackLayer)
+
+        thumbLayer.cornerRadius = thumbSize / 2.0
+        thumbLayer.backgroundColor = NSColor.white.cgColor
+        thumbLayer.shadowColor = NSColor.black.cgColor
+        thumbLayer.shadowOpacity = 0.25
+        thumbLayer.shadowRadius = 1.5
+        thumbLayer.shadowOffset = CGSize(width: 0, height: -0.5)
+        layer?.addSublayer(thumbLayer)
+
+        updateAppearance(animated: false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        updateAppearance(animated: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance(animated: false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        state = (state == .on) ? .off : .on
+        if let action = action {
+            sendAction(action, to: target)
+        }
+    }
+
+    override func isAccessibilityElement() -> Bool {
+        return true
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        return .checkBox
+    }
+
+    override func accessibilitySubrole() -> NSAccessibility.Subrole? {
+        return .switch
+    }
+
+    override func accessibilityValue() -> Any? {
+        return state == .on ? 1 : 0
+    }
+
+    private func updateAppearance(animated: Bool) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let onColor = NSColor(srgbRed: 0x34 / 255.0, green: 0xC7 / 255.0, blue: 0x59 / 255.0, alpha: 1.0)
+        let offColor = isDark
+            ? NSColor.white.withAlphaComponent(0.24)
+            : NSColor.black.withAlphaComponent(0.16)
+        let targetTrackColor = (state == .on) ? onColor.cgColor : offColor.cgColor
+        let thumbX: CGFloat = (state == .on) ? (switchWidth - thumbSize - thumbInset) : thumbInset
+        let thumbFrame = CGRect(x: thumbX, y: thumbInset, width: thumbSize, height: thumbSize)
+        let trackFrame = CGRect(x: 0, y: 0, width: switchWidth, height: switchHeight)
+
+        CATransaction.begin()
+        if animated {
+            CATransaction.setAnimationDuration(0.15)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        trackLayer.frame = trackFrame
+        trackLayer.backgroundColor = targetTrackColor
+        thumbLayer.frame = thumbFrame
+        CATransaction.commit()
+    }
+}
+
 final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private final class SwitchBinding {
-        weak var control: NSSwitch?
+        weak var control: GreenToggleSwitch?
         let id: String
         let action: String
         var state: NSControl.StateValue
         var inFlight: Bool = false
 
-        init(control: NSSwitch, id: String, action: String, state: NSControl.StateValue) {
+        init(control: GreenToggleSwitch, id: String, action: String, state: NSControl.StateValue) {
             self.control = control
             self.id = id
             self.action = action
@@ -379,9 +494,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let toggle = NSSwitch()
-        toggle.translatesAutoresizingMaskIntoConstraints = false
-        toggle.controlSize = .small
+        let toggle = GreenToggleSwitch()
         let state: NSControl.StateValue = (model.checked == true) ? .on : .off
         toggle.state = state
         toggle.isEnabled = (model.enabled ?? true)
@@ -547,7 +660,7 @@ final class NarwalTrayApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.resume()
     }
 
-    @objc private func handleSwitchChanged(_ sender: NSSwitch) {
+    @objc private func handleSwitchChanged(_ sender: GreenToggleSwitch) {
         guard let switchId = switchIdByControl[ObjectIdentifier(sender)],
               let binding = switchBindingsById[switchId],
               !binding.inFlight,

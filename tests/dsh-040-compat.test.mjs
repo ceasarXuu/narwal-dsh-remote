@@ -4,7 +4,7 @@ import test from 'node:test'
 
 import { handleCodeReviewRpc } from '../code-review.js'
 import { handleDeviceFrame } from '../bridge-rpc.js'
-import { invokeSessionPageCompat, invokeSessionSearchCompat, isMethodNotFoundError } from '../dsh-compat.js'
+import { buildCompatSnapshot, invokeSessionPageCompat, invokeSessionSearchCompat, isMethodNotFoundError, probeDshCapabilities } from '../dsh-compat.js'
 import { createWorkspaceBranchIndex } from '../github-projects/branch-index.js'
 import { createProjectEvidence } from '../maid/host/project-evidence.js'
 import { createRuntime } from '../maid/host/runtime.js'
@@ -16,9 +16,9 @@ function makeError(code, message) {
 	return err
 }
 
-test('package.json declares 0.6.46 and DSH <0.5.0-0 range for 0.4.0-alpha.2', () => {
+test('package.json declares 0.6.47 and DSH <0.5.0-0 range for 0.4.0-alpha.2', () => {
 	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-	assert.equal(pkg.version, '0.6.46')
+	assert.equal(pkg.version, '0.6.47')
 	assert.equal(pkg.engines?.dsh, '>=0.2.1-rc.1 <0.5.0-0')
 	for (const dep of [
 		'@deepseek-ai/dsh-deepseek-auth',
@@ -506,4 +506,43 @@ test('handleDeviceFrame bridges unary session/search via invokeSessionSearchComp
 			complete: true,
 		},
 	})
+})
+
+test('probeDshCapabilities and buildCompatSnapshot expose workspaceMultiDir and cuaAccess as optional extensions', () => {
+	// Legacy DSH 0.3.x without environments or cuaAccess must NOT report degradedFeatures
+	const legacyCtx = {
+		dshVersion: '0.3.0-rc.5',
+		connection: { createPeer() {} },
+		typertGateway: {
+			invoke() {},
+			onRemoteEvent() {},
+			hasMethod: name => name === 'models/catalog' || name === 'workspace/create',
+		},
+		subprocess: { spawnTerminal() {} },
+		workspaceRegistry: { list: () => [] },
+		sessionStatus: {},
+		maidConversation: {},
+		sessions: {},
+		sessionController: {},
+		sessionPersistence: {},
+		sessionQuery: {},
+	}
+	const legacyCaps = probeDshCapabilities(legacyCtx, { maidReady: true })
+	assert.equal(legacyCaps.workspaceMultiDir, false)
+	assert.equal(legacyCaps.cuaAccess, false)
+	const legacySnap = buildCompatSnapshot({ ctx: legacyCtx, dshVersion: '0.3.0-rc.5', pluginVersion: '0.6.45' })
+	assert.deepEqual(legacySnap.degradedFeatures, [])
+
+	// DSH 0.4.0 with workspaceRegistry.environments and cuaAccess service
+	const v4Ctx = {
+		...legacyCtx,
+		dshVersion: '0.4.0-rc.1',
+		workspaceRegistry: { list: () => [], environments: { mainDirectory: () => '/tmp' } },
+		cuaAccess: {},
+	}
+	const v4Caps = probeDshCapabilities(v4Ctx, { maidReady: true })
+	assert.equal(v4Caps.workspaceMultiDir, true)
+	assert.equal(v4Caps.cuaAccess, true)
+	const v4Snap = buildCompatSnapshot({ ctx: v4Ctx, dshVersion: '0.4.0-rc.1', pluginVersion: '0.6.45' })
+	assert.deepEqual(v4Snap.degradedFeatures, [])
 })

@@ -2,7 +2,7 @@
 
 <h1 align="center">Narwal for DeepSeek Harness</h1>
 
-<p align="center">Control DeepSeek Harness (macOS &amp; Windows) from iPhone, iPad, and Apple Watch — QR pairing without login, Noise XX E2EE Relay, Remote Terminal, Local Web preview, and APNs offline push.</p>
+<p align="center">Control DeepSeek Harness (macOS, Windows &amp; Linux) from iPhone, iPad, and Apple Watch — QR pairing without login, Noise XX E2EE Relay, Remote Terminal, Local Web preview, and APNs offline push.</p>
 
 <p align="center">
   <a href="https://apps.apple.com/app/id6834545882?ct=github&amp;mt=8"><strong>Download iOS App (App Store)</strong></a> ·
@@ -13,7 +13,7 @@
 
 ## Install and pair
 
-You’ll need DeepSeek Harness (DSH, macOS or Windows) on your desktop and the **Narwal** iOS app (<a href="https://apps.apple.com/app/id6834545882?ct=npm&amp;mt=8">App Store</a>). Connect over local Wi-Fi, Tailscale, or Noise XX end-to-end encrypted public Relay.
+You’ll need DeepSeek Harness (DSH, macOS, Windows, or Linux) on your desktop and the **Narwal** iOS app (<a href="https://apps.apple.com/app/id6834545882?ct=npm&amp;mt=8">App Store</a>). Connect over local Wi-Fi, Tailscale, or Noise XX end-to-end encrypted public Relay.
 
 1. In DSH Desktop, go to **Settings → Plugins**, install `narwal-dsh-remote`, and restart DSH. For a CLI-managed profile, you can instead run:
 

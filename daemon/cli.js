@@ -210,14 +210,14 @@ async function cmdInstall(flags, paths) {
 		dryRun,
 	})
 	if (flags.get('json')) printJson(result)
-	else if (result.ok) process.stdout.write(`Auto-start installed (${result.platform}): ${result.plistPath || result.vbsPath}\n`)
+	else if (result.ok) process.stdout.write(`Auto-start installed (${result.platform}): ${result.plistPath || result.servicePath || result.desktopPath || result.vbsPath}\n`)
 	else process.stderr.write(`Auto-start install failed: ${result.error}\n`)
 	return result.ok ? 0 : 1
 }
 
-async function cmdUninstall(flags) {
+async function cmdUninstall(flags, paths) {
 	const dryRun = flags.get('dry-run') === true
-	const result = await uninstallAutostart({ dryRun })
+	const result = await uninstallAutostart({ dryRun, daemonHome: paths.daemonHome })
 	if (flags.get('json')) printJson(result)
 	else if (result.ok) process.stdout.write(`Auto-start uninstalled (${result.platform}).\n`)
 	else process.stderr.write(`Auto-start uninstall failed: ${result.error}\n`)
@@ -380,7 +380,7 @@ async function main() {
 		case 'stop': return cmdStop(flags, paths)
 		case 'status': return cmdStatus(flags, paths)
 		case 'install': return cmdInstall(flags, paths)
-		case 'uninstall': return cmdUninstall(flags)
+		case 'uninstall': return cmdUninstall(flags, paths)
 		case 'launch-dsh': return cmdLaunchDsh(flags, paths)
 		case 'open-dsh': return cmdSimpleIpcOrFallback('open-dsh', paths)
 		case 'restart-dsh': return cmdSimpleIpcOrFallback('restart-dsh', paths)

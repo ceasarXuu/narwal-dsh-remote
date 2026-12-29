@@ -24,12 +24,20 @@ async function setup(t, { failRoute = false } = {}) {
 	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-host-'))
 	const cleanup = []
 	const previous = process.env.NARWAL_PROFILE_HOME
+	const previousDisableAutostart = process.env.NARWAL_DISABLE_DAEMON_AUTOSTART
+	const previousDaemonHome = process.env.NARWAL_DAEMON_HOME
 	process.env.NARWAL_PROFILE_HOME = dir
+	process.env.NARWAL_DISABLE_DAEMON_AUTOSTART = '1'
+	process.env.NARWAL_DAEMON_HOME = join(dir, 'daemon')
 	t.after(async () => {
 		try { for (const dispose of cleanup.reverse()) await dispose() }
 		finally {
 			if (previous === undefined) delete process.env.NARWAL_PROFILE_HOME
 			else process.env.NARWAL_PROFILE_HOME = previous
+			if (previousDisableAutostart === undefined) delete process.env.NARWAL_DISABLE_DAEMON_AUTOSTART
+			else process.env.NARWAL_DISABLE_DAEMON_AUTOSTART = previousDisableAutostart
+			if (previousDaemonHome === undefined) delete process.env.NARWAL_DAEMON_HOME
+			else process.env.NARWAL_DAEMON_HOME = previousDaemonHome
 			await rm(dir, { recursive: true, force: true })
 		}
 	})

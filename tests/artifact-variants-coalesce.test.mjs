@@ -118,6 +118,8 @@ test('the shared task aborts only after every subscriber has abandoned it', asyn
 })
 
 test('a later subscriber extends the shared deadline after the first one times out', async t => {
+	const keepAlive = setTimeout(() => {}, 5_000)
+	t.after(() => clearTimeout(keepAlive))
 	let release
 	const gate = new Promise(resolve => { release = resolve })
 	let sharedSignal

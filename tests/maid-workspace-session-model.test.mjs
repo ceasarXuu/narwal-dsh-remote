@@ -8,6 +8,14 @@ import { openMemory } from '../maid/host/memory.js'
 import { openPersona, openStore } from '../maid/host/store.js'
 import { attachTools } from '../maid/host/tools.js'
 
+async function waitFor(predicate, timeoutMs = 1500) {
+	const start = Date.now()
+	while (!predicate()) {
+		if (Date.now() - start > timeoutMs) throw new Error('waitFor timeout')
+		await new Promise(resolve => setTimeout(resolve, 10))
+	}
+}
+
 function createFakeHost({ withModelController = true, withWorkspaceController = true } = {}) {
 	const workspaces = new Map([
 		['ws-1', { id: 'ws-1', title: 'Narwal', path: '/tmp/narwal', sessionIds: [], setTitle: async function (t) { this.title = t } }],
@@ -127,7 +135,6 @@ function createFakeHost({ withModelController = true, withWorkspaceController = 
 
 test('desktop maid runtime and tools support models, workspace create, session create, set model, and task model selection', async t => {
 	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-tools-'))
-	t.after(() => rm(dir, { recursive: true, force: true }))
 
 	const host = createFakeHost()
 	const store = await openStore(dir)
@@ -139,6 +146,7 @@ test('desktop maid runtime and tools support models, workspace create, session c
 	t.after(async () => {
 		await runtime.close()
 		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+		await rm(dir, { recursive: true, force: true })
 	})
 
 	const agent = {
@@ -244,7 +252,6 @@ test('desktop maid runtime and tools support models, workspace create, session c
 
 test('desktop maid supports listing all sessions and reading project session conversations', async t => {
 	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-read-'))
-	t.after(() => rm(dir, { recursive: true, force: true }))
 
 	const host = createFakeHost()
 	const store = await openStore(dir)
@@ -256,6 +263,7 @@ test('desktop maid supports listing all sessions and reading project session con
 	t.after(async () => {
 		await runtime.close()
 		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+		await rm(dir, { recursive: true, force: true })
 	})
 
 	const ws1 = host.workspaces.get('ws-1')
@@ -431,7 +439,6 @@ test('desktop maid supports listing all sessions and reading project session con
 
 test('desktop maid notifies bot main session when dispatched messages or created sessions finish', async t => {
 	const dir = await mkdtemp(join(tmpdir(), 'narwal-maid-dispatch-'))
-	t.after(() => rm(dir, { recursive: true, force: true }))
 
 	const host = createFakeHost()
 	const store = await openStore(dir)
@@ -443,6 +450,7 @@ test('desktop maid notifies bot main session when dispatched messages or created
 	t.after(async () => {
 		await runtime.close()
 		await Promise.allSettled([store.settle(), persona.settle(), memory.settle?.()])
+		await rm(dir, { recursive: true, force: true })
 	})
 
 	const sessionLogs = new Map()
@@ -522,7 +530,7 @@ test('desktop maid notifies bot main session when dispatched messages or created
 		{ seq: 7, type: 'turn/end', time: 170, data: { reason: { kind: 'completed' } } },
 	)
 	runtime.runEvent(host.sessions.get('sess-target'), targetLog.at(-1))
-	await new Promise(resolve => setTimeout(resolve, 60))
+	await waitFor(() => store.read().inputs.filter(i => i.target === runtime.main).length >= 1, 1500)
 
 	const notices1 = store.read().inputs.filter(i => i.target === runtime.main)
 	assert.equal(notices1.length, 1)
@@ -553,7 +561,7 @@ test('desktop maid notifies bot main session when dispatched messages or created
 	sessionLogs.set(created.sessionId, failLog)
 	host.sessions.set(created.sessionId, makeDynamicSession(created.sessionId))
 	runtime.runEvent(host.sessions.get(created.sessionId), failLog.at(-1))
-	await new Promise(resolve => setTimeout(resolve, 60))
+	await waitFor(() => store.read().inputs.filter(i => i.target === runtime.main).length >= 2, 1500)
 
 	const notices2 = store.read().inputs.filter(i => i.target === runtime.main)
 	assert.equal(notices2.length, 2)

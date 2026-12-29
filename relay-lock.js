@@ -217,21 +217,50 @@ function windowsPipeGuardProbe() {
 	}
 }
 
-// POSIX `O_EXLOCK` 探测与 Windows 命名管道探测任一通过、即认定内核守卫可用的平台。
-export const KERNEL_GUARD_SUPPORTED = kernelGuardProbe() || windowsPipeGuardProbe()
+/**
+ * Linux 抽象 Unix 域套接字守卫名：由 UID 与守卫路径 sha256 前 32 位十六进制确定性派生。
+ * 零文件系统残留、内核强制互斥、进程崩溃/SIGKILL 自动释放，长度远低于 sun_path (108 字节) 上限。
+ */
+export const linuxAbstractGuardSocketPath = (path, uid = typeof process.getuid === 'function' ? process.getuid() : 0) =>
+	`\0narwal-takeover-${uid}-${createHash('sha256').update(path).digest('hex').slice(0, 32)}`
 
 /**
- * Windows 接管守卫（`tryKernelGuard` 的 Windows 分支）：绑定派生管道名。
- *
- * 返回值与 POSIX 分支同构的三态契约：绑定成功返回 release 函数；绑定失败返回 `null`
- * （别人正持有——`EADDRINUSE`；或管道名被其他用户抢注致 `EACCES`，同样按「未获得」
- * 处理，绝不冒充成功）；平台能力探测已在初始化时一次性判定，此处不再返回 `undefined`。
- * 管道是内核对象，进程退出自动释放，与 `O_EXLOCK` 在崩溃残留上等价。
+ * Linux 一次性能力探测（与 `windowsPipeGuardProbe` 对标）：同一进程第二次绑定同一抽象
+ * Unix 域套接字必须失败，才认定内核互斥可用。
  */
-function tryWindowsPipeGuard(path, { hooks = {} } = {}) {
+function linuxAbstractSocketGuardProbe() {
+	if (process.platform !== 'linux') return false
+	const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+	const probePath = `\0narwal-takeover-probe-${uid}-${process.pid}-${randomBytes(8).toString('hex')}`
+	let first
+	let second
+	try {
+		first = createPipeGuardServer(probePath)
+		if (!first.listening) return false
+		second = createPipeGuardServer(probePath)
+		return !second.listening
+	} catch {
+		return false
+	} finally {
+		for (const server of [first, second]) {
+			if (server?.listening) { try { server.close() } catch { /* 已关闭 */ } }
+		}
+	}
+}
+
+// POSIX `O_EXLOCK`、Windows 命名管道与 Linux 抽象 Unix 域套接字任一通过，即认定内核守卫可用。
+export const KERNEL_GUARD_SUPPORTED = kernelGuardProbe() || windowsPipeGuardProbe() || linuxAbstractSocketGuardProbe()
+
+/**
+ * Windows 命名管道 / Linux 抽象 Unix 域套接字接管守卫：绑定派生内核对象名。
+ *
+ * 返回值与 POSIX 分支同构的三态契约：绑定成功返回 release 函数；绑定失败返回 `null`；
+ * 内核对象随进程退出自动释放，与 `O_EXLOCK` 在崩溃残留上等价。
+ */
+function tryPipeGuard(socketPath, guardFilePath, { hooks = {} } = {}) {
 	let server
 	try {
-		server = createPipeGuardServer(windowsGuardPipePath(path))
+		server = createPipeGuardServer(socketPath)
 	} catch {
 		// listen 同步抛错（如参数非法）：按未获得处理而不是让同步取锁路径崩溃。
 		return null
@@ -244,12 +273,20 @@ function tryWindowsPipeGuard(path, { hooks = {} } = {}) {
 		try { server.close() } catch { /* 已关闭 */ }
 	}
 	try {
-		hooks.afterGuardAcquired?.(path, 'afterGuardAcquired')
+		hooks.afterGuardAcquired?.(guardFilePath, 'afterGuardAcquired')
 	} catch (error) {
 		release()
 		throw error
 	}
 	return release
+}
+
+function tryWindowsPipeGuard(path, { hooks = {} } = {}) {
+	return tryPipeGuard(windowsGuardPipePath(path), path, { hooks })
+}
+
+function tryLinuxAbstractSocketGuard(path, { hooks = {} } = {}) {
+	return tryPipeGuard(linuxAbstractGuardSocketPath(path), path, { hooks })
 }
 
 /**
@@ -260,8 +297,10 @@ function tryWindowsPipeGuard(path, { hooks = {} } = {}) {
  */
 function tryKernelGuard(path, { hooks = {} } = {}) {
 	if (!KERNEL_GUARD_SUPPORTED) return undefined
-	// Windows 无 O_EXLOCK：用存活于进程期、退出即由内核释放的命名管道做等价内核互斥。
+	// Windows 无 O_EXLOCK：用退出即由内核释放的命名管道做等价内核互斥。
 	if (process.platform === 'win32') return tryWindowsPipeGuard(path, { hooks })
+	// Linux 无 O_EXLOCK：用退出即由内核释放的抽象 Unix 域套接字做等价内核互斥。
+	if (process.platform === 'linux') return tryLinuxAbstractSocketGuard(path, { hooks })
 	let fd
 	try {
 		fd = openSync(path, constants.O_CREAT | constants.O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)

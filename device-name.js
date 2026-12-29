@@ -80,14 +80,44 @@ function safeHostname(getHostname) {
 	}
 }
 
-/** 异步读取更友好的系统设备名（macOS 优先读取 `scutil --get ComputerName`）。 */
+function unquoteShellValue(raw) {
+	const value = String(raw ?? '').trim()
+	if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+		return value.slice(1, -1).replace(/\\(["\\$`])/g, '$1')
+	}
+	if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+		return value.slice(1, -1)
+	}
+	return value
+}
+
+export function parseLinuxPrettyHostname(content) {
+	for (const rawLine of String(content ?? '').split(/\r?\n/)) {
+		const line = rawLine.trim()
+		if (!line || line.startsWith('#')) continue
+		if (!line.startsWith('PRETTY_HOSTNAME=')) continue
+		return sanitizeOsName(unquoteShellValue(line.slice('PRETTY_HOSTNAME='.length)))
+	}
+	return ''
+}
+
+/** 异步读取更友好的系统设备名（macOS 读取 `scutil --get ComputerName`，Linux 读取 `/etc/machine-info`）。 */
 export async function detectOsDeviceName({
 	platform = process.platform,
 	env = process.env,
 	getHostname = hostname,
 	runExecFile = execFile,
+	readFile = readFileSync,
 } = {}) {
 	const fallback = readSyncFallbackOsName({ platform, env, getHostname })
+	if (platform === 'linux') {
+		try {
+			const content = readFile('/etc/machine-info', 'utf8')
+			return parseLinuxPrettyHostname(content) || fallback
+		} catch {
+			return fallback
+		}
+	}
 	if (platform !== 'darwin') return fallback
 	try {
 		const friendly = await new Promise((resolve, reject) => {

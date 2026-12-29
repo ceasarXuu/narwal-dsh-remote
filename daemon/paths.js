@@ -144,14 +144,23 @@ export function removeFileSafe(filePath) {
 	} catch { /* ignore */ }
 }
 
-function defaultPidAlive(pid) {
+export function defaultPidAlive(pid, { platform = process.platform, readFile = readFileSync } = {}) {
 	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
 	try {
 		process.kill(pid, 0)
-		return true
 	} catch (error) {
 		return error?.code === 'EPERM'
 	}
+	if (platform === 'linux') {
+		try {
+			const stat = readFile(`/proc/${pid}/stat`, 'utf8')
+			const closeIdx = stat.lastIndexOf(') ')
+			if (closeIdx !== -1 && stat.slice(closeIdx + 2, closeIdx + 3) === 'Z') {
+				return false
+			}
+		} catch { /* ignore unreadable /proc entry */ }
+	}
+	return true
 }
 
 /**

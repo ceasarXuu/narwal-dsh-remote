@@ -67,10 +67,31 @@ export const Config = z.object({
 	}),
 })
 
+const LINUX_GUI_ENV_KEYS = ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'XDG_SESSION_TYPE']
+
+function collectLinuxGuiEnv(env = process.env) {
+	if (process.platform !== 'linux') return undefined
+	const guiEnv = {}
+	for (const key of LINUX_GUI_ENV_KEYS) {
+		const value = typeof env?.[key] === 'string' ? env[key].trim() : ''
+		if (value) guiEnv[key] = value
+	}
+	return Object.keys(guiEnv).length > 0 ? guiEnv : undefined
+}
+
 function writeStatus(status) {
 	try {
 		mkdirSync(STATUS_DIR, { recursive: true, mode: 0o700 })
-		writeFileSync(join(STATUS_DIR, 'status.json'), JSON.stringify({ ...status, pid: process.pid, execPath: process.execPath, at: new Date().toISOString() }, null, 2))
+		const appImage = (process.platform === 'linux' && process.env.APPIMAGE) ? process.env.APPIMAGE : undefined
+		const guiEnv = collectLinuxGuiEnv(process.env)
+		writeFileSync(join(STATUS_DIR, 'status.json'), JSON.stringify({
+			...status,
+			pid: process.pid,
+			execPath: process.execPath,
+			...(appImage ? { appImage } : {}),
+			...(guiEnv ? { guiEnv } : {}),
+			at: new Date().toISOString(),
+		}, null, 2))
 	} catch { /* diagnostics must not stop the bridge */ }
 }
 
@@ -116,7 +137,7 @@ export function resolveDaemonStartupPlan(config, development = false, env = proc
 
 /**
  * Ensure the detached Narwal desktop daemon + tray icon is running while DSH runs.
- * OS login auto-start (LaunchAgent / Task Scheduler) defaults to OFF and is only
+ * OS login auto-start (LaunchAgent / systemd user unit / XDG autostart / Task Scheduler) defaults to OFF and is only
  * registered here when explicitly opted in via `daemonAutoStart: true` or the tray menu.
  * Non-blocking and fail-open so missing OS tooling never blocks plugin startup.
  */
@@ -163,7 +184,11 @@ function ensureDaemonStartup(config, development, port, log) {
 					})
 					if (!result?.ok && result?.error !== 'unsupported-platform') {
 						log(`daemon auto-start registration skipped (${result?.error ?? 'unknown'})`)
-					} else if (result?.ok && result?.platform === 'darwin' && result?.loaded) {
+					} else if (
+						result?.ok
+						&& (result?.platform === 'darwin' || (result?.platform === 'linux' && result?.mode === 'systemd'))
+						&& result?.loaded
+					) {
 						return
 					}
 				}
@@ -201,6 +226,26 @@ function ensureDaemonStartup(config, development, port, log) {
 	})
 }
 
+function readContextMethod(target, name) {
+	if (!target) return undefined
+	try {
+		const fn = target[name]
+		return typeof fn === 'function' ? fn : undefined
+	} catch {
+		// Cordis 4.x Proxy contexts throw when probing undeclared properties without inject.
+		return undefined
+	}
+}
+
+export function mountPlugin(target, plugin, config) {
+	const hasConfig = config !== undefined
+	const useFn = readContextMethod(target, 'use')
+	if (useFn) return hasConfig ? useFn.call(target, plugin, config) : useFn.call(target, plugin)
+	const pluginFn = readContextMethod(target, 'plugin')
+	if (pluginFn) return hasConfig ? pluginFn.call(target, plugin, config) : pluginFn.call(target, plugin)
+	throw new TypeError('Cordis context does not support use() or plugin()')
+}
+
 /**
  * 启动这份运行时。
  *
@@ -216,15 +261,16 @@ export async function apply(ctx, config) {
 		try { ctx.logger('narwal-server').warn('%s', line) } catch { /* unavailable */ }
 	}
 	// 内嵌融合 github-projects 与 agent-team 能力：采用按需动态加载，若未单独安装独立版则自动挂载，且任何加载异常都不会拖垮主服务。
-	if (typeof ctx?.plugin === 'function' && !ctx.get?.('githubProjectsReader')) {
+	const canMountPlugin = Boolean(readContextMethod(ctx, 'use') || readContextMethod(ctx, 'plugin'))
+	if (canMountPlugin && !ctx.get?.('githubProjectsReader')) {
 		try {
 			const embeddedGitHubProjects = await import('./github-projects/index.js')
-			ctx.plugin(embeddedGitHubProjects, {})
+			mountPlugin(ctx, embeddedGitHubProjects, {})
 		} catch (error) {
 			log('embedded github-projects mount skipped', error)
 		}
 	}
-	if (typeof ctx?.plugin === 'function' && !ctx.get?.('teamConfig')) {
+	if (canMountPlugin && !ctx.get?.('teamConfig')) {
 		try {
 			await Promise.all([
 				import('@deepseek-ai/dsh-storage-domain'),
@@ -233,7 +279,7 @@ export async function apply(ctx, config) {
 			])
 			const mod = await import('./agent-team/lib/index.js')
 			const embeddedAgentTeam = mod?.default ?? mod
-			if (embeddedAgentTeam) ctx.plugin(embeddedAgentTeam, {})
+			if (embeddedAgentTeam) mountPlugin(ctx, embeddedAgentTeam, {})
 		} catch (error) {
 			const missingDep = error?.code === 'ERR_MODULE_NOT_FOUND'
 			log(missingDep

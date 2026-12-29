@@ -112,6 +112,8 @@ test('hello advertises variants and fidelity uploads only when their backends ex
 			timeline: false,
 			sessionAutoResume: false,
 			sessionReadState: false,
+			workspaceMultiDir: false,
+			cuaAccess: false,
 		},
 	}
 	const bridge = uploads => ({

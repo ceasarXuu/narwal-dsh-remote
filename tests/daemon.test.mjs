@@ -1511,7 +1511,7 @@ test('CLI smoke: help, dry-run install, and tray --print work cleanly', t => {
 	assert.match(help, /launch-dsh/)
 	assert.match(help, /tray/)
 
-	if (process.platform === 'darwin' || process.platform === 'win32') {
+	if (process.platform === 'darwin' || process.platform === 'win32' || process.platform === 'linux') {
 		const dry = JSON.parse(execFileSync(process.execPath, [CLI_PATH, 'install', '--dry-run', '--json'], { env, encoding: 'utf8' }))
 		assert.equal(dry.ok, true)
 		assert.equal(dry.dryRun, true)

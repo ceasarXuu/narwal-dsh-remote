@@ -107,6 +107,8 @@ jobs:
               'package.json', 'index.js', 'impl.js', 'client.js', 'cordis.patch.yml', 'icon.svg', 'vendor/toqr.mjs',
               'daemon/bin/narwal-tray-darwin-universal',
               'daemon/bin/narwal-tray-win32.exe',
+              'daemon/bin/narwal-tray-linux-x64',
+              'daemon/bin/narwal-tray-linux-arm64',
               'vendor/relay-crypto/index.mjs', 'vendor/relay-crypto/node.mjs',
               'vendor/relay-crypto/prebuilds/darwin-arm64/narwal_noise.node',
               'vendor/relay-crypto/prebuilds/darwin-x64/narwal_noise.node',

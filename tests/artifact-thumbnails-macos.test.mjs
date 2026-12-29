@@ -195,8 +195,8 @@ test('timeout kills the child process and reclaims its private job directory', {
 		killed = true
 		setImmediate(() => child.emit('close', null))
 	})
-	const engine = createMacThumbnailEngine({ spawnImpl: () => child, timeoutMs: 5 })
-	const service = new ArtifactThumbnails({ engine, tempRoot: root, timeoutMs: 5 })
+	const engine = createMacThumbnailEngine({ spawnImpl: () => child, timeoutMs: 250 })
+	const service = new ArtifactThumbnails({ engine, tempRoot: root, timeoutMs: 250 })
 	t.after(() => service.close())
 	await assert.rejects(service.thumbnail(request(png({ width: 20, height: 20 }))), { reason: 'timeout' })
 	assert.equal(killed, true, 'the timed-out osascript child must receive SIGKILL')

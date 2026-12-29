@@ -119,6 +119,8 @@ test('DSH 0.2.1-rc.1 (missing getPendingRemoteEvents) routes session/modelCatalo
 		timeline: false,
 		sessionAutoResume: false,
 		sessionReadState: false,
+		workspaceMultiDir: false,
+		cuaAccess: false,
 	})
 	const { bridge, device, sent } = makeBridgeAndDevice(ctx)
 	handleDeviceFrame(bridge, device, { id: 'r1', ns: 'session', method: 'modelCatalog', args: {} })

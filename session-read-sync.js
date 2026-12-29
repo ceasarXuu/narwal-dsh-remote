@@ -5,7 +5,13 @@
  * Older DSH compositions without `sessionStatus` degrade cleanly to
  * `{ available: false, items: [] }` without failing bridge startup.
  */
-export function createSessionReadSync({ ctx, onBroadcast, log } = {}) {
+export function createSessionReadSync({
+	ctx,
+	onBroadcast,
+	log,
+	initialRetryDelayMs = 1000,
+	maxRetryDelayMs = 30000,
+} = {}) {
 	const records = new Map()
 	let activeService = null
 	let abortController = null
@@ -35,14 +41,41 @@ export function createSessionReadSync({ ctx, onBroadcast, log } = {}) {
 		}
 	}
 
+	function waitWithAbort(delayMs, signal) {
+		return new Promise(resolve => {
+			if (closed || signal.aborted || delayMs <= 0) {
+				resolve()
+				return
+			}
+			const onAbort = () => {
+				clearTimeout(timer)
+				resolve()
+			}
+			const timer = setTimeout(() => {
+				signal.removeEventListener?.('abort', onAbort)
+				resolve()
+			}, delayMs)
+			timer.unref?.()
+			signal.addEventListener('abort', onAbort, { once: true })
+		})
+	}
+
 	async function runFollow(service, signal) {
-		let retried = false
+		let attempt = 0
+		const baseDelay = typeof initialRetryDelayMs === 'number' && Number.isFinite(initialRetryDelayMs) && initialRetryDelayMs >= 0
+			? initialRetryDelayMs
+			: 1000
+		const maxDelay = typeof maxRetryDelayMs === 'number' && Number.isFinite(maxRetryDelayMs) && maxRetryDelayMs >= baseDelay
+			? maxRetryDelayMs
+			: Math.max(baseDelay, 30000)
+
 		while (!closed && !signal.aborted && activeService === service) {
 			try {
 				const stream = service.follow(signal)
 				for await (const frame of stream) {
 					if (closed || signal.aborted || activeService !== service) return
 					if (frame?.type === 'baseline' && Array.isArray(frame.items)) {
+						attempt = 0
 						records.clear()
 						for (const item of frame.items) {
 							const normalized = normalizeState(item)
@@ -52,27 +85,23 @@ export function createSessionReadSync({ ctx, onBroadcast, log } = {}) {
 					} else if (frame?.type === 'changed' && frame.state) {
 						const normalized = normalizeState(frame.state)
 						if (normalized) {
+							attempt = 0
 							records.set(normalized.sessionId, normalized)
 							broadcast({ type: 'changed', state: normalized })
 						}
 					}
 				}
-				return
+				if (closed || signal.aborted || activeService !== service) return
+				const delay = Math.min(baseDelay * (2 ** attempt), maxDelay)
+				attempt = Math.min(attempt + 1, 30)
+				log?.debug?.('session-read follow ended; re-subscribing in %dms', delay)
+				await waitWithAbort(delay, signal)
 			} catch (error) {
 				if (closed || signal.aborted || activeService !== service) return
-				if (retried) {
-					log?.warn?.('session-read follow stopped: %s', error?.message ?? String(error))
-					return
-				}
-				retried = true
-				await new Promise(resolve => {
-					const timer = setTimeout(resolve, 400)
-					timer.unref?.()
-					signal.addEventListener('abort', () => {
-						clearTimeout(timer)
-						resolve()
-					}, { once: true })
-				})
+				const delay = Math.min(baseDelay * (2 ** attempt), maxDelay)
+				attempt = Math.min(attempt + 1, 30)
+				log?.warn?.('session-read follow failed (%s); re-subscribing in %dms', error?.message ?? String(error), delay)
+				await waitWithAbort(delay, signal)
 			}
 		}
 	}

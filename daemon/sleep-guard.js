@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -12,6 +12,44 @@ export const SLEEP_GUARD_MODES = Object.freeze({
 })
 export const SLEEP_GUARD_RESTART_DELAY_MS = 5_000
 export const SLEEP_GUARD_MAX_RESTARTS = 5
+export const LINUX_AC_POLL_INTERVAL_MS = 15_000
+
+const LINUX_AC_SUPPLY_TYPES = new Set(['Mains', 'USB_PD', 'USB_PD_DRP'])
+
+export function isLinuxOnAcPower({
+	powerSupplyDir = '/sys/class/power_supply',
+	readdir = readdirSync,
+	readFile = readFileSync,
+} = {}) {
+	let entries
+	try {
+		entries = readdir(powerSupplyDir)
+	} catch {
+		// Desktop, container, or VM without /sys/class/power_supply: treat as AC power.
+		return true
+	}
+	let batteryCount = 0
+	let mainsOnline = false
+	for (const entry of entries) {
+		const dir = join(powerSupplyDir, String(entry))
+		let type = ''
+		try {
+			type = String(readFile(join(dir, 'type'), 'utf8')).trim()
+		} catch {
+			continue
+		}
+		if (type === 'Battery') {
+			batteryCount += 1
+		} else if (LINUX_AC_SUPPLY_TYPES.has(type)) {
+			try {
+				if (String(readFile(join(dir, 'online'), 'utf8')).trim() === '1') {
+					mainsOnline = true
+				}
+			} catch { /* ignore unreadable online flag */ }
+		}
+	}
+	return mainsOnline || batteryCount === 0
+}
 
 export function resolveWindowsSleepGuardScript(baseDir = DAEMON_DIR) {
 	return join(baseDir, 'sleep-guard-windows.ps1')
@@ -69,6 +107,9 @@ export function buildSleepGuardCommand({
 	if (platform === 'linux') {
 		const bin = ['/usr/bin/systemd-inhibit', '/bin/systemd-inhibit'].find(candidate => exists(candidate))
 		if (!bin) return null
+		// Prefer stdin-EOF-bound `cat` so even SIGKILL on the daemon closes the pipe
+		// and releases the sleep inhibitor immediately without leaving an orphan.
+		const catBin = ['/usr/bin/cat', '/bin/cat'].find(candidate => exists(candidate))
 		return {
 			command: bin,
 			args: [
@@ -76,10 +117,10 @@ export function buildSleepGuardCommand({
 				'--who=Narwal',
 				'--why=Keep DeepSeek Harness reachable',
 				'--mode=block',
-				'/bin/sleep',
-				'infinity',
+				...(catBin ? [catBin] : ['/bin/sleep', 'infinity']),
 			],
 			mode: SLEEP_GUARD_MODES.AC_ONLY,
+			bindStdinEof: Boolean(catBin),
 		}
 	}
 	return null
@@ -100,6 +141,8 @@ export function createSleepGuard({
 	logger = null,
 	restartDelayMs = SLEEP_GUARD_RESTART_DELAY_MS,
 	maxRestarts = SLEEP_GUARD_MAX_RESTARTS,
+	acPowerCheck = null,
+	acPollIntervalMs = LINUX_AC_POLL_INTERVAL_MS,
 } = {}) {
 	let isEnabled = Boolean(enabled)
 	let stopped = false
@@ -109,7 +152,11 @@ export function createSleepGuard({
 	let pid = null
 	let restartCount = 0
 	let restartTimer = null
+	let acPollTimer = null
 	let loggedUnsupported = false
+	const checkAcPower = typeof acPowerCheck === 'function'
+		? acPowerCheck
+		: (platform === 'linux' ? () => isLinuxOnAcPower() : () => true)
 
 	const clearRestartTimer = () => {
 		if (restartTimer) {
@@ -118,8 +165,18 @@ export function createSleepGuard({
 		}
 	}
 
+	const clearAcPollTimer = () => {
+		if (acPollTimer) {
+			clearInterval(acPollTimer)
+			acPollTimer = null
+		}
+	}
+
 	const terminateChild = (proc) => {
 		if (!proc) return
+		try {
+			proc.stdin?.end?.()
+		} catch { /* ignore */ }
 		try {
 			if (platform === 'win32') proc.kill()
 			else proc.kill('SIGTERM')
@@ -143,8 +200,40 @@ export function createSleepGuard({
 		pid,
 	})
 
+	const syncAcPower = () => {
+		if (stopped || !isEnabled || platform !== 'linux') return snapshot()
+		const onAc = Boolean(checkAcPower())
+		if (!onAc) {
+			if (active || child || restartTimer) {
+				logger?.info('sleep guard paused: system running on battery power')
+			}
+			stopChild()
+			restartCount = 0
+			reason = 'on-battery'
+			return snapshot()
+		}
+		if (!active && !child && !restartTimer) {
+			if (restartCount < maxRestarts && (reason === 'on-battery' || reason === 'not-started')) {
+				return start()
+			}
+		}
+		return snapshot()
+	}
+
+	const ensureAcPollTimer = () => {
+		if (platform !== 'linux' || stopped || !isEnabled || acPollTimer) return
+		acPollTimer = setInterval(() => {
+			syncAcPower()
+		}, Math.max(100, Number(acPollIntervalMs) || LINUX_AC_POLL_INTERVAL_MS))
+		acPollTimer.unref?.()
+	}
+
 	const scheduleRestart = () => {
 		if (stopped || !isEnabled || restartTimer) return
+		if (platform === 'linux' && !checkAcPower()) {
+			reason = 'on-battery'
+			return
+		}
 		if (restartCount >= maxRestarts) {
 			reason = 'exited'
 			logger?.warn(`sleep guard reached max restarts (${maxRestarts}); giving up until next wake/toggle`)
@@ -163,8 +252,15 @@ export function createSleepGuard({
 	const start = () => {
 		if (stopped) return snapshot()
 		if (!isEnabled) {
+			clearAcPollTimer()
 			stopChild()
 			reason = 'disabled'
+			return snapshot()
+		}
+		ensureAcPollTimer()
+		if (platform === 'linux' && !checkAcPower()) {
+			stopChild()
+			reason = 'on-battery'
 			return snapshot()
 		}
 		if (active && child) return snapshot()
@@ -185,7 +281,7 @@ export function createSleepGuard({
 		let currentChild
 		try {
 			currentChild = spawnImpl(spec.command, spec.args, {
-				stdio: 'ignore',
+				stdio: spec.bindStdinEof ? ['pipe', 'ignore', 'ignore'] : 'ignore',
 				windowsHide: true,
 			})
 		} catch (error) {
@@ -228,6 +324,7 @@ export function createSleepGuard({
 		if (isEnabled) {
 			return start()
 		}
+		clearAcPollTimer()
 		stopChild()
 		reason = 'disabled'
 		logger?.info('sleep guard disabled by user')
@@ -236,8 +333,14 @@ export function createSleepGuard({
 
 	const refresh = () => {
 		restartCount = 0
-		if (isEnabled && !stopped && !active) {
-			return start()
+		if (isEnabled && !stopped) {
+			if (platform === 'linux') {
+				if (!active && !child && !restartTimer && reason === 'exited') {
+					reason = 'not-started'
+				}
+				return syncAcPower()
+			}
+			if (!active) return start()
 		}
 		return snapshot()
 	}
@@ -245,6 +348,7 @@ export function createSleepGuard({
 	const stop = () => {
 		if (stopped) return snapshot()
 		stopped = true
+		clearAcPollTimer()
 		stopChild()
 		reason = 'stopped'
 		return snapshot()

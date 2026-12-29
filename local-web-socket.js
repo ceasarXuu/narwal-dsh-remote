@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 
-import { createLoopbackConnection } from './local-web-http.js'
+import { loopbackAgent } from './local-web-http.js'
 
 const HANDSHAKE_TIMEOUT = 5_000
 export const LEGACY_READ_WAIT = 8_000
@@ -44,8 +44,7 @@ export class LocalWebSocket {
 		const hostname = grant?.host === '[::1]' ? '::1' : grant?.host === 'localhost' ? 'localhost' : '127.0.0.1'
 		return new Promise((resolve, reject) => {
 			const request = this.request = httpRequest({
-				hostname, port, path, headers, agent: false, maxHeaderSize,
-				createConnection: (_options, callback) => createLoopbackConnection(grant, port, callback),
+				hostname, port, path, headers, agent: loopbackAgent, _narwalGrant: grant, maxHeaderSize,
 			})
 			const timer = setTimeout(() => request.destroy(new Error('WebSocket upgrade timed out')), HANDSHAKE_TIMEOUT).unref()
 			request.once('error', error => {

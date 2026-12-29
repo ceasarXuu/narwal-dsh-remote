@@ -10,6 +10,14 @@ import { createPushNotifications, listenForPushRequests } from '../push-notifica
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+async function waitFor(predicate, timeoutMs = 2000) {
+	const start = Date.now()
+	while (!predicate()) {
+		if (Date.now() - start > timeoutMs) throw new Error('waitFor timeout')
+		await delay(10)
+	}
+}
+
 test('global Live Activity pushes running, waiting, and completed updates via v2 sink', async t => {
 	const dir = mkdtempSync(join(tmpdir(), 'narwal-live-global-'))
 	t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -94,7 +102,7 @@ test('global Live Activity pushes running, waiting, and completed updates via v2
 	assert.equal(tracked.pending, 0)
 
 	// Wait for debounced initial global running delivery.
-	await delay(450)
+	await waitFor(() => deliveries.length >= 1, 2000)
 	assert.equal(deliveries.length, 1)
 	assert.equal(deliveries[0].method, 'POST')
 	assert.equal(deliveries[0].url, `/v1/bindings/${'a'.repeat(32)}/activity/deliveries`)
@@ -116,7 +124,7 @@ test('global Live Activity pushes running, waiting, and completed updates via v2
 		},
 		() => new Promise(resolve => { resolveQuestion = resolve }),
 	)
-	await delay(450)
+	await waitFor(() => deliveries.length >= 2, 2000)
 	assert.equal(deliveries.length, 2)
 	assert.equal(deliveries[1].body.state, 'waiting')
 	assert.equal(deliveries[1].body.pending, 1)
@@ -132,7 +140,7 @@ test('global Live Activity pushes running, waiting, and completed updates via v2
 		type: 'turn/end',
 		data: { turn: 1, reason: { kind: 'completed' } },
 	})
-	await delay(450)
+	await waitFor(() => deliveries.length >= 3 && !push.activities.has('pair-1'), 2000)
 	assert.equal(deliveries.length, 3)
 	assert.equal(deliveries[2].body.state, 'completed')
 	assert.equal(deliveries[2].body.pending, 0)
@@ -188,6 +196,6 @@ test('global Live Activity clears watch cleanly on 410 Gone', async t => {
 		language: 'en',
 		preview: true,
 	})
-	await delay(450)
+	await waitFor(() => !push.activities.has('pair-1'), 2000)
 	assert.equal(push.activities.has('pair-1'), false)
 })

@@ -1,13 +1,27 @@
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
-import { readJsonSafe, resolveProfileDataDirs, writeShutdownMarker } from './paths.js'
+import { fileURLToPath } from 'node:url'
+import { defaultPidAlive, readJsonSafe, resolveProfileDataDirs, writeShutdownMarker } from './paths.js'
 
 export const DEFAULT_BRIDGE_PORT = 48317
 export const MAC_DSH_BUNDLE_ID = 'com.deepseek.dsh'
 export const MAC_DSH_APP_NAME = 'DeepSeek Harness'
 export const PID_VERIFY_CACHE_TTL_MS = 5 * 60_000
+export const LINUX_GUI_ENV_KEYS = Object.freeze([
+	'DISPLAY',
+	'WAYLAND_DISPLAY',
+	'XDG_RUNTIME_DIR',
+	'DBUS_SESSION_BUS_ADDRESS',
+	'XAUTHORITY',
+	'XDG_SESSION_TYPE',
+])
+const APPIMAGE_MOUNT_RE = /^\/tmp\/\.mount_[^/]+(?:\/|$)/
+const LINUX_DSH_BASENAME_RE = /^(?:deepseek[\s_-]*harness(?:\.appimage)?|dsh)$/i
+const LINUX_APPIMAGE_FILE_RE = /deepseek[\s_-]*harness.*\.appimage$/i
+const LINUX_DESKTOP_FILE_RE = /(?:deepseek[\s_-]*harness|com\.deepseek\.dsh).*\.desktop$/i
+const ELECTRON_SUBPROCESS_FLAG_RE = /^--type=(?:renderer|gpu-process|utility|zygote|crashpad-handler|broker|ppapi)\b/i
 
 const defaultPidVerifyCache = new Map()
 
@@ -15,18 +29,20 @@ export function clearPidVerifyCache() {
 	defaultPidVerifyCache.clear()
 }
 
-export function defaultIsPidAlive(pid) {
-	if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false
-	try {
-		process.kill(pid, 0)
-		return true
-	} catch (error) {
-		return error?.code === 'EPERM'
-	}
+export function defaultIsPidAlive(pid, options) {
+	return defaultPidAlive(pid, options)
 }
 
-export function resolveDshPathFromExecPath(execPath, platform = process.platform) {
+export function resolveDshPathFromExecPath(execPath, platform = process.platform, { appImage = null } = {}) {
 	const raw = String(execPath ?? '').trim()
+	if (platform === 'linux') {
+		const cleanAppImage = String(appImage ?? '').trim()
+		if (cleanAppImage && !APPIMAGE_MOUNT_RE.test(cleanAppImage)) {
+			return cleanAppImage
+		}
+		if (!raw || APPIMAGE_MOUNT_RE.test(raw) || /\/node$/i.test(raw)) return null
+		return LINUX_DSH_BASENAME_RE.test(posix.basename(raw)) ? raw : null
+	}
 	if (!raw) return null
 	if (platform === 'win32') {
 		return /deepseek\s*harness\.exe$/i.test(raw) ? raw : null
@@ -42,11 +58,106 @@ export function resolveDshPathFromExecPath(execPath, platform = process.platform
 	return null
 }
 
+function tokenizeDesktopExecLine(execValue) {
+	const tokens = []
+	let i = 0
+	const len = execValue.length
+	while (i < len) {
+		while (i < len && /\s/.test(execValue[i])) i += 1
+		if (i >= len) break
+		let token = ''
+		let quote = null
+		while (i < len) {
+			const ch = execValue[i]
+			if (quote) {
+				if (ch === '\\' && quote === '"' && i + 1 < len) {
+					token += execValue[i + 1]
+					i += 2
+				} else if (ch === quote) {
+					quote = null
+					i += 1
+				} else {
+					token += ch
+					i += 1
+				}
+			} else if (ch === '"' || ch === "'") {
+				quote = ch
+				i += 1
+			} else if (ch === '\\' && i + 1 < len) {
+				token += execValue[i + 1]
+				i += 2
+			} else if (/\s/.test(ch)) {
+				break
+			} else {
+				token += ch
+				i += 1
+			}
+		}
+		if (token) tokens.push(token)
+	}
+	return tokens
+}
+
+function parseDesktopExecPath(content) {
+	let inDesktopEntry = false
+	for (const rawLine of String(content ?? '').split(/\r?\n/)) {
+		const line = rawLine.trim()
+		if (!line || line.startsWith('#')) continue
+		if (line.startsWith('[') && line.endsWith(']')) {
+			inDesktopEntry = line === '[Desktop Entry]'
+			continue
+		}
+		if (!inDesktopEntry || !line.startsWith('Exec=')) continue
+		const execValue = line.slice('Exec='.length).trim()
+		if (!execValue) return null
+		const tokens = tokenizeDesktopExecLine(execValue)
+		let idx = 0
+		if (tokens[idx] === '/usr/bin/env' || tokens[idx] === 'env') {
+			idx += 1
+			while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) {
+				idx += 1
+			}
+		}
+		const token = (tokens[idx] || '').replace(/%[fFuUdDnNickvm]/g, '').trim()
+		return token || null
+	}
+	return null
+}
+
+export function backfillLinuxGuiEnv(env = {}, {
+	fallbackGuiEnv = null,
+	exists = existsSync,
+	uid = typeof process.getuid === 'function' ? process.getuid() : null,
+} = {}) {
+	const result = { ...env }
+	if (fallbackGuiEnv && typeof fallbackGuiEnv === 'object') {
+		for (const key of LINUX_GUI_ENV_KEYS) {
+			if (String(result[key] ?? '').trim()) continue
+			const fallbackValue = typeof fallbackGuiEnv[key] === 'string' ? fallbackGuiEnv[key].trim() : ''
+			if (fallbackValue) result[key] = fallbackValue
+		}
+	}
+	if (uid !== null && Number.isInteger(uid) && uid >= 0) {
+		const runtimeDir = `/run/user/${uid}`
+		if (!String(result.XDG_RUNTIME_DIR ?? '').trim() && exists(runtimeDir)) {
+			result.XDG_RUNTIME_DIR = runtimeDir
+		}
+		const busPath = `${runtimeDir}/bus`
+		if (!String(result.DBUS_SESSION_BUS_ADDRESS ?? '').trim() && exists(busPath)) {
+			result.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath}`
+		}
+	}
+	return result
+}
+
 export function detectDshInstallation({
 	platform = process.platform,
 	env = process.env,
 	home = homedir(),
 	exists = existsSync,
+	readdir = readdirSync,
+	readFile = readFileSync,
+	stat = statSync,
 	statusFile = null,
 	persistedAppPath = null,
 } = {}) {
@@ -62,7 +173,7 @@ export function detectDshInstallation({
 	}
 
 	const saved = String(persistedAppPath ?? '').trim()
-	if (saved && exists(saved)) {
+	if (saved && !(platform === 'linux' && APPIMAGE_MOUNT_RE.test(saved)) && exists(saved)) {
 		return {
 			platform,
 			found: true,
@@ -74,7 +185,7 @@ export function detectDshInstallation({
 
 	if (statusFile) {
 		const status = readJsonSafe(statusFile)
-		const fromStatus = resolveDshPathFromExecPath(status?.execPath, platform)
+		const fromStatus = resolveDshPathFromExecPath(status?.execPath, platform, { appImage: status?.appImage })
 		if (fromStatus && exists(fromStatus)) {
 			return {
 				platform,
@@ -114,6 +225,93 @@ export function detectDshInstallation({
 		return { platform, found: false, appPath: candidates[0], bundleId: null, source: 'default-missing' }
 	}
 
+	// Tier 4: env.APPIMAGE if pointing to a persistent DeepSeek Harness AppImage
+	const envAppImage = String(env.APPIMAGE ?? '').trim()
+	if (
+		envAppImage
+		&& !APPIMAGE_MOUNT_RE.test(envAppImage)
+		&& /deepseek[\s_-]*harness/i.test(posix.basename(envAppImage))
+		&& exists(envAppImage)
+	) {
+		return { platform, found: true, appPath: envAppImage, bundleId: null, source: 'env:APPIMAGE' }
+	}
+
+	// Tier 5: Official DSH Linux symlink
+	const launchSymlink = posix.join(home, '.local', 'share', 'deepseek-harness', 'launch')
+	if (exists(launchSymlink)) {
+		return { platform, found: true, appPath: launchSymlink, bundleId: null, source: 'dsh-launch-symlink' }
+	}
+
+	// Tier 6: XDG .desktop entries
+	const desktopDirs = [
+		posix.join(home, '.local', 'share', 'applications'),
+		'/usr/local/share/applications',
+		'/usr/share/applications',
+	]
+	for (const dir of desktopDirs) {
+		let entries
+		try {
+			entries = readdir(dir)
+		} catch {
+			continue
+		}
+		for (const entry of entries) {
+			const name = String(entry)
+			if (!LINUX_DESKTOP_FILE_RE.test(name)) continue
+			try {
+				const execTarget = parseDesktopExecPath(readFile(posix.join(dir, name), 'utf8'))
+				if (execTarget && !APPIMAGE_MOUNT_RE.test(execTarget) && exists(execTarget)) {
+					return { platform, found: true, appPath: execTarget, bundleId: null, source: 'desktop-entry' }
+				}
+			} catch { /* unreadable desktop file */ }
+		}
+	}
+
+	// Tier 7: AppImage scan (newest mtime first)
+	const appImageDirs = [
+		posix.join(home, 'Applications'),
+		posix.join(home, 'Desktop'),
+		posix.join(home, '.local', 'bin'),
+	]
+	const foundAppImages = []
+	for (const dir of appImageDirs) {
+		let entries
+		try {
+			entries = readdir(dir)
+		} catch {
+			continue
+		}
+		for (const entry of entries) {
+			const name = String(entry)
+			if (!LINUX_APPIMAGE_FILE_RE.test(name)) continue
+			const fullPath = posix.join(dir, name)
+			if (!exists(fullPath)) continue
+			let mtimeMs = 0
+			try {
+				mtimeMs = Number(stat(fullPath)?.mtimeMs) || 0
+			} catch { /* ignore stat failure */ }
+			foundAppImages.push({ fullPath, mtimeMs })
+		}
+	}
+	if (foundAppImages.length > 0) {
+		foundAppImages.sort((a, b) => b.mtimeMs - a.mtimeMs)
+		return { platform, found: true, appPath: foundAppImages[0].fullPath, bundleId: null, source: 'appimage' }
+	}
+
+	// Tier 8: System desktop binaries
+	const desktopBinaries = [
+		'/opt/DeepSeek Harness/deepseek-harness',
+		'/usr/lib/deepseek-harness/deepseek-harness',
+		'/usr/bin/deepseek-harness',
+		'/usr/local/bin/deepseek-harness',
+	]
+	for (const candidate of desktopBinaries) {
+		if (exists(candidate)) {
+			return { platform, found: true, appPath: candidate, bundleId: null, source: 'applications' }
+		}
+	}
+
+	// Tier 9: CLI fallback
 	const linuxCandidates = [
 		posix.join(home, '.local', 'bin', 'dsh'),
 		'/usr/local/bin/dsh',
@@ -136,19 +334,63 @@ function execFileAsync(runExecFile, cmd, args, options = {}) {
 	})
 }
 
-import { fileURLToPath } from 'node:url'
-
 const WIN_NATIVE_HELPER = fileURLToPath(new URL('./bin/narwal-tray-win32.exe', import.meta.url))
-const DAEMON_CMD_PATTERN = /narwal-dsh-remote|daemon[\\/](?:daemon|cli)\.js/i
+const DAEMON_CMD_PATTERN = /narwal-dsh-remote|narwal-tray-linux|appimagelauncher|daemon[\\/](?:daemon|cli)\.js/i
 
-export function sanitizeGuiLaunchEnv(env = process.env) {
+export function sanitizeGuiLaunchEnv(env = process.env, {
+	platform = process.platform,
+	fallbackGuiEnv = null,
+	exists = existsSync,
+	uid = typeof process.getuid === 'function' ? process.getuid() : null,
+} = {}) {
 	const clean = { ...env }
 	for (const key of Object.keys(clean)) {
-		if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+		const upper = key.toUpperCase()
+		if (upper === 'ELECTRON_RUN_AS_NODE') {
+			delete clean[key]
+			continue
+		}
+		if (platform === 'linux' && (upper === 'APPDIR' || upper === 'APPIMAGE' || upper === 'ARGV0' || upper === 'OWD')) {
 			delete clean[key]
 		}
 	}
+	if (platform === 'linux') {
+		if (typeof clean.LD_LIBRARY_PATH === 'string') {
+			const filtered = clean.LD_LIBRARY_PATH
+				.split(':')
+				.filter(entry => entry && !APPIMAGE_MOUNT_RE.test(entry))
+			if (filtered.length > 0) clean.LD_LIBRARY_PATH = filtered.join(':')
+			else delete clean.LD_LIBRARY_PATH
+		}
+		clean.APPIMAGELAUNCHER_DISABLE = clean.APPIMAGELAUNCHER_DISABLE || '1'
+		return backfillLinuxGuiEnv(clean, { fallbackGuiEnv, exists, uid })
+	}
 	return clean
+}
+
+function readLinuxProcStatInfo(procDir, pid, readFile) {
+	try {
+		const statText = String(readFile(posix.join(procDir, String(pid), 'stat'), 'utf8'))
+		const closeIdx = statText.lastIndexOf(') ')
+		if (closeIdx === -1) return null
+		const rest = statText.slice(closeIdx + 2).trim().split(/\s+/)
+		return {
+			state: rest[0] || '',
+			ppid: Number(rest[1]) || 0,
+		}
+	} catch {
+		return null
+	}
+}
+
+function readLinuxProcArgv(procDir, pid, readFile) {
+	try {
+		const raw = readFile(posix.join(procDir, String(pid), 'cmdline'))
+		const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '')
+		return text.split('\0').filter(Boolean)
+	} catch {
+		return []
+	}
 }
 
 export async function probeDshProcess({
@@ -160,6 +402,9 @@ export async function probeDshProcess({
 	runExecFile = execFile,
 	pidVerifyCache = defaultPidVerifyCache,
 	pidVerifyCacheTtlMs = PID_VERIFY_CACHE_TTL_MS,
+	procDir = '/proc',
+	readdir = readdirSync,
+	readFile = readFileSync,
 	now = Date.now(),
 } = {}) {
 	// Never mistake the daemon itself (e.g. running under Electron with ELECTRON_RUN_AS_NODE=1) for DSH.
@@ -235,6 +480,26 @@ export async function probeDshProcess({
 		const status = readJsonSafe(statusFile)
 		const statusPid = Number(status?.pid)
 		if (isCandidate(statusPid) && checkAliveAndTrackCache(statusPid) && !(await isDaemonCommandLine(statusPid))) {
+			if (platform === 'linux') {
+				let cursor = statusPid
+				for (let hop = 0; hop < 4; hop += 1) {
+					const info = readLinuxProcStatInfo(procDir, cursor, readFile)
+					if (!info || !isCandidate(info.ppid)) break
+					const parentInfo = readLinuxProcStatInfo(procDir, info.ppid, readFile)
+					if (!parentInfo || parentInfo.state === 'Z') break
+					const parentArgv = readLinuxProcArgv(procDir, info.ppid, readFile)
+					if (
+						parentArgv.length > 0
+						&& !DAEMON_CMD_PATTERN.test(parentArgv.join(' '))
+						&& !parentArgv.some(arg => ELECTRON_SUBPROCESS_FLAG_RE.test(arg))
+						&& LINUX_DSH_BASENAME_RE.test(posix.basename(parentArgv[0]))
+						&& checkAliveAndTrackCache(info.ppid)
+					) {
+						return { running: true, pid: info.ppid, source: 'status-json-parent' }
+					}
+					cursor = info.ppid
+				}
+			}
 			return { running: true, pid: statusPid, source: 'status-json' }
 		}
 	}
@@ -266,14 +531,42 @@ export async function probeDshProcess({
 			}
 		} catch { /* not running or tasklist unavailable */ }
 	} else {
+		let scannedProc = false
 		try {
-			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-f', 'deepseek-harness|DeepSeek Harness'])
-			const pids = stdout.split(/\s+/).map(v => Number(v)).filter(isCandidate)
-			for (const pid of pids) {
-				if (await isDaemonCommandLine(pid)) continue
-				return { running: true, pid, source: 'pgrep' }
+			const entries = readdir(procDir)
+			scannedProc = true
+			for (const entry of entries) {
+				const name = String(entry)
+				if (!/^\d+$/.test(name)) continue
+				const pid = Number(name)
+				if (!isCandidate(pid)) continue
+				const info = readLinuxProcStatInfo(procDir, pid, readFile)
+				if (info && info.state === 'Z') continue
+				const argv = readLinuxProcArgv(procDir, pid, readFile)
+				if (argv.length === 0) continue
+				if (DAEMON_CMD_PATTERN.test(argv.join(' '))) continue
+				if (argv.some(arg => ELECTRON_SUBPROCESS_FLAG_RE.test(arg))) continue
+				if (!LINUX_DSH_BASENAME_RE.test(posix.basename(argv[0]))) continue
+				return { running: true, pid, source: 'proc' }
 			}
-		} catch { /* not running */ }
+		} catch { /* /proc unavailable, fall back to ps */ }
+		if (!scannedProc) {
+			try {
+				const { stdout } = await execFileAsync(runExecFile, 'ps', ['-eo', 'pid=,args='])
+				for (const rawLine of stdout.split(/\r?\n/)) {
+					const match = /^\s*(\d+)\s+(.+)$/.exec(rawLine)
+					if (!match) continue
+					const pid = Number(match[1])
+					const argsText = match[2]
+					if (!isCandidate(pid)) continue
+					if (DAEMON_CMD_PATTERN.test(argsText)) continue
+					const tokens = argsText.split(/\s+/).filter(Boolean)
+					if (tokens.some(arg => ELECTRON_SUBPROCESS_FLAG_RE.test(arg))) continue
+					if (!LINUX_DSH_BASENAME_RE.test(posix.basename(tokens[0]))) continue
+					return { running: true, pid, source: 'ps' }
+				}
+			} catch { /* not running */ }
+		}
 	}
 
 	return { running: false, pid: null, source: 'none' }
@@ -450,6 +743,7 @@ export async function launchDsh({
 	bundleId = MAC_DSH_BUNDLE_ID,
 	background = false,
 	env = process.env,
+	fallbackGuiEnv = null,
 	spawnImpl = spawn,
 	exists = existsSync,
 	statusFile = null,
@@ -457,7 +751,7 @@ export async function launchDsh({
 	onError = null,
 	spawnTimeoutMs = 5_000,
 } = {}) {
-	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, exists, statusFile, persistedAppPath })
+	const install = appPath ? { appPath, bundleId } : detectDshInstallation({ platform, env, exists, statusFile, persistedAppPath })
 	const { command, args } = buildLaunchCommand({
 		platform,
 		appPath: install.appPath,
@@ -479,7 +773,7 @@ export async function launchDsh({
 			detached: true,
 			stdio: 'ignore',
 			windowsHide: false,
-			env: sanitizeGuiLaunchEnv(env),
+			env: sanitizeGuiLaunchEnv(env, { platform, fallbackGuiEnv, exists }),
 		})
 	} catch (error) {
 		const message = String(error?.code || error?.message || error)
@@ -538,15 +832,27 @@ export async function stopDsh({
 	platform = process.platform,
 	pid = null,
 	markerFile = null,
+	statusFile = null,
+	probeProcess = probeDshProcess,
 	killImpl = (target, sig) => process.kill(target, sig),
 	runExecFile = execFile,
 	isPidAlive = defaultIsPidAlive,
 	timeoutMs = 8000,
 	reason = 'dsh-quit',
 } = {}) {
+	let targetPid = pid
+	if (platform === 'linux' && !targetPid && typeof probeProcess === 'function') {
+		try {
+			const probed = await probeProcess({ platform: 'linux', statusFile, isPidAlive, runExecFile })
+			if (probed?.running && Number.isInteger(probed.pid) && probed.pid > 0) {
+				targetPid = probed.pid
+			}
+		} catch { /* ignore probe failure */ }
+	}
+
 	// Always write clean-stop marker BEFORE terminating so daemon never treats it as a crash.
 	if (markerFile) {
-		writeShutdownMarker(markerFile, { kind: 'dsh-quit', pid, reason })
+		writeShutdownMarker(markerFile, { kind: 'dsh-quit', pid: targetPid, reason })
 	}
 
 	let quitError = null
@@ -555,17 +861,24 @@ export async function stopDsh({
 			await execFileAsync(runExecFile, 'osascript', ['-e', `tell application "${MAC_DSH_APP_NAME}" to quit`])
 		} catch (error) {
 			quitError = error
-			if (pid) {
+			if (targetPid) {
 				try {
-					killImpl(pid, 'SIGTERM')
+					killImpl(targetPid, 'SIGTERM')
 					quitError = null
 				} catch (killErr) {
 					quitError = killErr
 				}
 			}
 		}
-	} else if (pid) {
-		try { killImpl(pid, 'SIGTERM') } catch (error) { quitError = error }
+	} else if (targetPid) {
+		try {
+			killImpl(targetPid, 'SIGTERM')
+		} catch (error) {
+			if (error?.code === 'ESRCH') {
+				return { ok: true, waited: false, clean: true }
+			}
+			quitError = error
+		}
 	} else if (platform === 'win32') {
 		try {
 			if (existsSync(WIN_NATIVE_HELPER)) {
@@ -580,7 +893,7 @@ export async function stopDsh({
 		quitError = new Error('no-pid-to-stop')
 	}
 
-	if (!pid) {
+	if (!targetPid) {
 		if (quitError) {
 			return {
 				ok: false,
@@ -591,10 +904,23 @@ export async function stopDsh({
 		}
 		return { ok: true, waited: false }
 	}
-	const deadline = Date.now() + timeoutMs
+	const gracefulMs = platform === 'linux' ? Math.min(timeoutMs, 6000) : timeoutMs
+	const deadline = Date.now() + gracefulMs
 	while (Date.now() < deadline) {
-		if (!isPidAlive(pid)) return { ok: true, waited: true, clean: true }
+		if (!isPidAlive(targetPid)) return { ok: true, waited: true, clean: true }
 		await new Promise(resolve => setTimeout(resolve, 150))
+	}
+	if (platform === 'linux') {
+		try {
+			killImpl(targetPid, 'SIGKILL')
+		} catch (error) {
+			if (error?.code === 'ESRCH') return { ok: true, waited: true, clean: true }
+		}
+		const killDeadline = Date.now() + 2000
+		while (Date.now() < killDeadline) {
+			if (!isPidAlive(targetPid)) return { ok: true, waited: true, clean: false, forcedKill: true }
+			await new Promise(resolve => setTimeout(resolve, 100))
+		}
 	}
 	return { ok: false, waited: true, clean: false, error: 'stop-timeout' }
 }

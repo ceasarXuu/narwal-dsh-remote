@@ -10,6 +10,7 @@ import {
 	DEFAULT_BRIDGE_PORT,
 	defaultIsPidAlive,
 	launchDsh,
+	LINUX_GUI_ENV_KEYS,
 	openDsh,
 	probeDshProcess,
 	probePluginHealth,
@@ -44,7 +45,23 @@ import { createStandbyServer } from './standby-server.js'
 import { buildTrayModel } from './tray-model.js'
 import { detectDefaultLocale, startTrayAdapter } from './tray.js'
 
-export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT, platform = process.platform, getPersistedAppPath = null } = {}) {
+function sanitizeGuiEnvMap(raw) {
+	if (!raw || typeof raw !== 'object') return {}
+	const clean = {}
+	for (const key of LINUX_GUI_ENV_KEYS) {
+		const value = typeof raw[key] === 'string' ? raw[key].trim() : ''
+		if (value) clean[key] = value
+	}
+	return clean
+}
+
+export function createDefaultLauncher({
+	paths,
+	bridgePort = DEFAULT_BRIDGE_PORT,
+	platform = process.platform,
+	getPersistedAppPath = null,
+	getFallbackGuiEnv = null,
+} = {}) {
 	return {
 		probeProcess: ({ expectedPid } = {}) => probeDshProcess({
 			platform,
@@ -60,16 +77,19 @@ export function createDefaultLauncher({ paths, bridgePort = DEFAULT_BRIDGE_PORT,
 			background,
 			statusFile: paths.pluginStatusFile,
 			persistedAppPath: typeof getPersistedAppPath === 'function' ? getPersistedAppPath() : null,
+			fallbackGuiEnv: typeof getFallbackGuiEnv === 'function' ? getFallbackGuiEnv() : null,
 			onError,
 		}),
 		openDsh: () => openDsh({
 			platform,
 			statusFile: paths.pluginStatusFile,
 			persistedAppPath: typeof getPersistedAppPath === 'function' ? getPersistedAppPath() : null,
+			fallbackGuiEnv: typeof getFallbackGuiEnv === 'function' ? getFallbackGuiEnv() : null,
 		}),
 		stopDsh: ({ pid, reason = 'dsh-quit' } = {}) => stopDsh({
 			platform,
 			pid,
+			statusFile: paths.pluginStatusFile,
 			markerFile: paths.shutdownMarkerFile,
 			reason,
 		}),
@@ -127,6 +147,7 @@ export class NarwalDaemon {
 		this.dshAppPath = typeof persistedConfig?.dshAppPath === 'string' && persistedConfig.dshAppPath.trim()
 			? persistedConfig.dshAppPath.trim()
 			: null
+		this.guiEnv = sanitizeGuiEnvMap(persistedConfig?.guiEnv)
 		this.preventSleepOnAc = typeof options.preventSleepOnAc === 'boolean'
 			? options.preventSleepOnAc
 			: (typeof persistedConfig?.preventSleepOnAc === 'boolean'
@@ -153,6 +174,7 @@ export class NarwalDaemon {
 			bridgePort: this.bridgePort,
 			platform: this.platform,
 			getPersistedAppPath: () => this.dshAppPath,
+			getFallbackGuiEnv: () => this.guiEnv,
 		})
 		this.trayFactory = options.trayFactory ?? startTrayAdapter
 		this.enableAutoUpdateCheck = options.enableAutoUpdateCheck ?? true
@@ -302,23 +324,36 @@ export class NarwalDaemon {
 	persistConfig() {
 		const existing = readJsonSafe(this.paths.configFile)
 		const base = existing && typeof existing === 'object' ? existing : {}
+		const hasGuiEnv = this.guiEnv && Object.keys(this.guiEnv).length > 0
 		writeJsonAtomic(this.paths.configFile, {
 			...base,
 			preventSleepOnAc: Boolean(this.preventSleepOnAc),
 			wakeReconnectEnabled: Boolean(this.wakeReconnectEnabled),
 			...(this.dshAppPath ? { dshAppPath: this.dshAppPath } : {}),
+			...(hasGuiEnv ? { guiEnv: this.guiEnv } : {}),
 			updatedAt: new Date(this.clock()).toISOString(),
 		})
 	}
 
 	syncDiscoveredDshAppPath() {
 		const status = readJsonSafe(this.paths.pluginStatusFile)
-		const discovered = resolveDshPathFromExecPath(status?.execPath, this.platform)
+		let dirty = false
+		const discovered = resolveDshPathFromExecPath(status?.execPath, this.platform, { appImage: status?.appImage })
 		if (discovered && discovered !== this.dshAppPath) {
 			this.dshAppPath = discovered
-			this.persistConfig()
+			dirty = true
 			this.logger.info(`recorded DSH executable path: ${discovered}`)
 		}
+		if (this.platform === 'linux' && status?.guiEnv && typeof status.guiEnv === 'object') {
+			const incoming = sanitizeGuiEnvMap(status.guiEnv)
+			for (const [key, value] of Object.entries(incoming)) {
+				if (this.guiEnv[key] !== value) {
+					this.guiEnv[key] = value
+					dirty = true
+				}
+			}
+		}
+		if (dirty) this.persistConfig()
 	}
 
 	sleepGuardSnapshot() {
@@ -601,6 +636,7 @@ export class NarwalDaemon {
 				ipcToken: this.ipc.token,
 				locale: this.locale,
 				enabled: this.enableTray,
+				fallbackGuiEnv: this.guiEnv,
 				logger: this.logger,
 			})
 
@@ -814,7 +850,8 @@ export class NarwalDaemon {
 						cliPath: this.cliPath,
 						daemonHome: this.paths.daemonHome,
 						extraEnv,
-						...(this.platform === 'darwin' ? { load: false } : {}),
+						...(this.dshAppPath ? { appImagePath: this.dshAppPath } : {}),
+						...((this.platform === 'darwin' || this.platform === 'linux') ? { load: false } : {}),
 					})
 					if (res?.ok === false) {
 						const error = res.error ?? 'autostart-install-failed'
@@ -827,7 +864,7 @@ export class NarwalDaemon {
 				} else {
 					const res = await this.autostart.uninstall({
 						daemonHome: this.paths.daemonHome,
-						...(this.platform === 'darwin' ? { unload: false } : {}),
+						...((this.platform === 'darwin' || this.platform === 'linux') ? { unload: false } : {}),
 					})
 					if (res?.ok === false) {
 						const error = res.error ?? 'autostart-uninstall-failed'

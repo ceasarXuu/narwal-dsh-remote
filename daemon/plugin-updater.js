@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { chmodSync, existsSync, readdirSync, readFileSync } from 'node:fs'
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -148,7 +148,36 @@ export function resolveTarCommand(platform = process.platform, env = process.env
 		const systemTar = win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
 		if (exists(systemTar)) return systemTar
 	}
+	if (platform === 'linux') {
+		for (const candidate of ['/usr/bin/tar', '/bin/tar']) {
+			if (exists(candidate)) return candidate
+		}
+	}
 	return 'tar'
+}
+
+export function ensureLinuxTrayBinPermissions(packageDir, {
+	readdir = readdirSync,
+	chmod = chmodSync,
+} = {}) {
+	const binDir = join(packageDir, 'daemon', 'bin')
+	let entries
+	try {
+		entries = readdir(binDir)
+	} catch {
+		return []
+	}
+	const updated = []
+	for (const entry of entries) {
+		const name = String(entry)
+		if (!name.startsWith('narwal-tray-linux-')) continue
+		const fullPath = join(binDir, name)
+		try {
+			chmod(fullPath, 0o755)
+			updated.push(fullPath)
+		} catch { /* best effort */ }
+	}
+	return updated
 }
 
 function defaultRunExecFile(execFileImpl, cmd, args, options = {}) {
@@ -636,6 +665,9 @@ export function createPluginUpdater({
 				new Error(`Extracted package version mismatch (expected ${targetVersion}, got ${stagedManifest?.version ?? 'unknown'})`),
 				{ code: 'version-mismatch' },
 			)
+		}
+		if (platform === 'linux') {
+			ensureLinuxTrayBinPermissions(stagedPackageDir)
 		}
 		await rm(tgzPath, { force: true }).catch(() => {})
 		return stagedPackageDir

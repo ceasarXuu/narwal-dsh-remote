@@ -1,13 +1,16 @@
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DAEMON_DIR = fileURLToPath(new URL('./', import.meta.url))
 
 export const MAC_LAUNCH_AGENT_LABEL = 'com.xuyutech.narwal.daemon'
 export const WIN_TASK_NAME = 'NarwalDshDaemon'
+export const LINUX_SYSTEMD_UNIT = 'narwal-daemon.service'
+export const LINUX_DESKTOP_ENTRY = 'narwal-daemon.desktop'
+const APPIMAGE_MOUNT_RE = /^\/tmp\/\.mount_[^/]+(?:\/|$)/
 
 export function resolveWindowsNativeHelper(baseDir = DAEMON_DIR) {
 	return join(baseDir, 'bin', 'narwal-tray-win32.exe')
@@ -528,6 +531,478 @@ export async function getWindowsAutostartStatus({
 	}
 }
 
+/* ---------------- Linux systemd user unit / XDG autostart ---------------- */
+
+export function isEphemeralAppImageMount(filePath) {
+	return APPIMAGE_MOUNT_RE.test(String(filePath ?? '').trim())
+}
+
+export function escapeSystemdArg(value) {
+	const escaped = String(value ?? '')
+		.replace(/[\r\n\0]/g, '')
+		.replace(/\\/g, '\\\\')
+		.replace(/"/g, '\\"')
+		.replace(/%/g, '%%')
+	return `"${escaped}"`
+}
+
+export function escapeSystemdEnv(value) {
+	return String(value ?? '')
+		.replace(/[\r\n\0]/g, '')
+		.replace(/\\/g, '\\\\')
+		.replace(/"/g, '\\"')
+		.replace(/%/g, '%%')
+}
+
+export function escapeDesktopExecArg(value) {
+	const escaped = String(value ?? '')
+		.replace(/[\r\n\0]/g, '')
+		.replace(/\\/g, '\\\\')
+		.replace(/"/g, '\\"')
+		.replace(/`/g, '\\`')
+		.replace(/\$/g, '\\$')
+		.replace(/%/g, '%%')
+	return `"${escaped}"`
+}
+
+function escapeShSingleQuoted(value) {
+	return `'${String(value ?? '').replace(/'/g, "'\\''")}'`
+}
+
+export function getLinuxAutostartPaths({ home = homedir(), env = process.env, daemonHome = '' } = {}) {
+	const xdgConfigHome = env?.XDG_CONFIG_HOME || posix.join(home, '.config')
+	return {
+		xdgConfigHome,
+		servicePath: posix.join(xdgConfigHome, 'systemd', 'user', LINUX_SYSTEMD_UNIT),
+		desktopPath: posix.join(xdgConfigHome, 'autostart', LINUX_DESKTOP_ENTRY),
+		launcherScriptPath: daemonHome
+			? posix.join(daemonHome, 'narwal-daemon-start.sh')
+			: posix.join(xdgConfigHome, 'narwal', 'narwal-daemon-start.sh'),
+	}
+}
+
+export function resolveLinuxAutostartRuntime({
+	nodePath = process.execPath,
+	cliPath = '',
+	home = homedir(),
+	env = process.env,
+	daemonHome = '',
+	appImagePath: explicitAppImagePath = '',
+} = {}) {
+	const cleanNode = String(nodePath ?? '').trim()
+	const paths = getLinuxAutostartPaths({ home, env, daemonHome })
+	if (isEphemeralAppImageMount(cleanNode)) {
+		const cleanExplicit = String(explicitAppImagePath ?? '').trim()
+		const envAppImage = String(env?.APPIMAGE ?? '').trim()
+		const officialLaunch = posix.join(home, '.local', 'share', 'deepseek-harness', 'launch')
+		const appImagePath = (cleanExplicit && !isEphemeralAppImageMount(cleanExplicit))
+			? cleanExplicit
+			: ((envAppImage && !isEphemeralAppImageMount(envAppImage))
+				? envAppImage
+				: officialLaunch)
+		return {
+			mode: 'wrapper',
+			usesWrapper: true,
+			execCommand: paths.launcherScriptPath,
+			execArgs: [],
+			appImagePath,
+			launcherScriptPath: paths.launcherScriptPath,
+			needsElectronRunAsNode: false,
+		}
+	}
+	const isElectronHost = Boolean(
+		(process.versions?.electron || env?.ELECTRON_RUN_AS_NODE === '1')
+		&& !/\/node$/i.test(cleanNode),
+	)
+	return {
+		mode: 'direct',
+		usesWrapper: false,
+		execCommand: cleanNode || 'node',
+		execArgs: cliPath ? [cliPath, 'start', '--foreground'] : ['start', '--foreground'],
+		appImagePath: null,
+		launcherScriptPath: paths.launcherScriptPath,
+		needsElectronRunAsNode: isElectronHost,
+	}
+}
+
+export function generateLinuxLauncherScript({
+	appImagePath,
+	cliPath,
+	daemonHome = '',
+	home = homedir(),
+	extraEnv = {},
+} = {}) {
+	if (!cliPath) throw new Error('cliPath is required to generate Linux AppImage launcher script')
+	const fallbackLaunch = posix.join(home, '.local', 'share', 'deepseek-harness', 'launch')
+	const lines = [
+		'#!/bin/sh',
+		'set -eu',
+		`CLI_PATH=${escapeShSingleQuoted(cliPath)}`,
+		`APPIMAGE_PRIMARY=${escapeShSingleQuoted(appImagePath || fallbackLaunch)}`,
+		`APPIMAGE_FALLBACK=${escapeShSingleQuoted(fallbackLaunch)}`,
+	]
+	if (daemonHome) {
+		lines.push(`export NARWAL_DAEMON_HOME=${escapeShSingleQuoted(daemonHome)}`)
+	}
+	for (const [k, v] of Object.entries(extraEnv)) {
+		if (!k || k === 'ELECTRON_RUN_AS_NODE' || k === 'NARWAL_DAEMON_HOME') continue
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue
+		lines.push(`export ${k}=${escapeShSingleQuoted(v)}`)
+	}
+	lines.push(
+		'',
+		'is_node24() {',
+		'  [ -n "${1:-}" ] && [ -x "$1" ] || return 1',
+		'  "$1" -e "process.exit(Number(process.versions.node.split(\'.\')[0]) >= 24 ? 0 : 1)" >/dev/null 2>&1',
+		'}',
+		'',
+		'for candidate in "$(command -v node 2>/dev/null || true)" /usr/local/bin/node /usr/bin/node; do',
+		'  if is_node24 "$candidate"; then',
+		'    exec "$candidate" "$CLI_PATH" start --foreground',
+		'  fi',
+		'done',
+		'',
+		'APP_BIN=""',
+		'for candidate in "$APPIMAGE_PRIMARY" "$APPIMAGE_FALLBACK"; do',
+		'  if [ -n "$candidate" ] && [ -x "$candidate" ]; then',
+		'    APP_BIN="$candidate"',
+		'    break',
+		'  fi',
+		'done',
+		'if [ -z "$APP_BIN" ]; then',
+		'  echo "narwal-daemon: DeepSeek Harness AppImage not found" >&2',
+		'  exit 1',
+		'fi',
+		'',
+		'export APPIMAGELAUNCHER_DISABLE=1',
+		'',
+		'if ELECTRON_RUN_AS_NODE=1 "$APP_BIN" --version >/dev/null 2>&1; then',
+		'  exec env ELECTRON_RUN_AS_NODE=1 "$APP_BIN" "$CLI_PATH" start --foreground',
+		'fi',
+		'',
+		'# Fallback for Ubuntu AppArmor environments where AppRun injects --no-sandbox.',
+		'MOUNT_PID=""',
+		'MOUNT_DIR=""',
+		'TMP_OUT="$(mktemp)"',
+		'cleanup() {',
+		'  rm -f "$TMP_OUT"',
+		'  if [ -n "$MOUNT_PID" ]; then kill "$MOUNT_PID" >/dev/null 2>&1 || true; fi',
+		'}',
+		'trap cleanup EXIT INT TERM',
+		'if command -v setpriv >/dev/null 2>&1; then',
+		'  setpriv --pdeathsig TERM "$APP_BIN" --appimage-mount >"$TMP_OUT" 2>/dev/null &',
+		'else',
+		'  "$APP_BIN" --appimage-mount >"$TMP_OUT" 2>/dev/null &',
+		'fi',
+		'MOUNT_PID=$!',
+		'i=0',
+		'while [ "$i" -lt 100 ]; do',
+		'  if [ -s "$TMP_OUT" ]; then',
+		'    MOUNT_DIR="$(head -n 1 "$TMP_OUT")"',
+		'    break',
+		'  fi',
+		'  kill -0 "$MOUNT_PID" >/dev/null 2>&1 || break',
+		'  i=$((i + 1))',
+		'  sleep 0.1',
+		'done',
+		'if [ -n "$MOUNT_DIR" ] && [ -x "$MOUNT_DIR/deepseek-harness" ]; then',
+		'  APPIMAGE="$APP_BIN" ELECTRON_RUN_AS_NODE=1 "$MOUNT_DIR/deepseek-harness" "$CLI_PATH" start --foreground',
+		'  exit $?',
+		'fi',
+		'echo "narwal-daemon: failed to mount AppImage for daemon startup" >&2',
+		'exit 1',
+		'',
+	)
+	return lines.join('\n')
+}
+
+function normalizeLinuxPathEnv(pathEnv) {
+	const raw = String(pathEnv ?? process.env.PATH ?? '').trim()
+	const parts = raw ? raw.split(':').filter(Boolean) : []
+	for (const req of ['/usr/local/bin', '/usr/bin', '/bin']) {
+		if (!parts.includes(req)) parts.push(req)
+	}
+	return parts.join(':')
+}
+
+export function generateLinuxSystemdUnit({
+	nodePath = process.execPath,
+	cliPath,
+	daemonHome = '',
+	pathEnv,
+	extraEnv = {},
+	home = homedir(),
+	env = process.env,
+	appImagePath = '',
+	runtime = null,
+} = {}) {
+	if (!cliPath) throw new Error('cliPath is required to generate systemd user unit')
+	const rt = runtime ?? resolveLinuxAutostartRuntime({ nodePath, cliPath, home, env, daemonHome, appImagePath })
+	const execStart = [rt.execCommand, ...rt.execArgs].map(escapeSystemdArg).join(' ')
+	const mergedEnv = {
+		PATH: normalizeLinuxPathEnv(pathEnv ?? env?.PATH),
+		...(rt.needsElectronRunAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+		...(daemonHome ? { NARWAL_DAEMON_HOME: daemonHome } : {}),
+		...extraEnv,
+	}
+	if (rt.usesWrapper) delete mergedEnv.ELECTRON_RUN_AS_NODE
+	const envLines = Object.entries(mergedEnv)
+		.filter(([k, v]) => k && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v !== undefined && v !== null && String(v) !== '')
+		.map(([k, v]) => `Environment="${escapeSystemdEnv(`${k}=${v}`)}"`)
+	return [
+		'[Unit]',
+		'Description=Narwal Desktop Daemon for DeepSeek Harness',
+		'After=network-online.target graphical-session.target',
+		'',
+		'[Service]',
+		'Type=simple',
+		`ExecStart=${execStart}`,
+		'Restart=on-failure',
+		'RestartSec=10',
+		...envLines,
+		'',
+		'[Install]',
+		'WantedBy=default.target',
+		'',
+	].join('\n')
+}
+
+export function generateLinuxDesktopEntry({
+	nodePath = process.execPath,
+	cliPath,
+	daemonHome = '',
+	extraEnv = {},
+	home = homedir(),
+	env = process.env,
+	appImagePath = '',
+	runtime = null,
+} = {}) {
+	if (!cliPath) throw new Error('cliPath is required to generate XDG desktop entry')
+	const rt = runtime ?? resolveLinuxAutostartRuntime({ nodePath, cliPath, home, env, daemonHome, appImagePath })
+	const envAssignments = []
+	if (daemonHome) envAssignments.push(`NARWAL_DAEMON_HOME=${daemonHome}`)
+	if (rt.needsElectronRunAsNode) envAssignments.push('ELECTRON_RUN_AS_NODE=1')
+	for (const [k, v] of Object.entries(extraEnv)) {
+		if (!k || k === 'NARWAL_DAEMON_HOME' || k === 'ELECTRON_RUN_AS_NODE') continue
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue
+		if (v === undefined || v === null || String(v) === '') continue
+		envAssignments.push(`${k}=${v}`)
+	}
+	const execParts = ['/usr/bin/env', ...envAssignments, rt.execCommand, ...rt.execArgs]
+	return [
+		'[Desktop Entry]',
+		'Type=Application',
+		'Name=Narwal Desktop Daemon',
+		'Comment=Keep DeepSeek Harness reachable from Narwal',
+		`Exec=${execParts.map(escapeDesktopExecArg).join(' ')}`,
+		'Terminal=false',
+		'Hidden=false',
+		'X-GNOME-Autostart-enabled=true',
+		'',
+	].join('\n')
+}
+
+async function isSystemdUserAvailable(runExecFile) {
+	try {
+		await defaultExecFile(runExecFile, 'systemctl', ['--user', 'show-environment'])
+		return true
+	} catch {
+		return false
+	}
+}
+
+export async function installLinuxAutostart({
+	home = homedir(),
+	env = process.env,
+	daemonHome = '',
+	nodePath = process.execPath,
+	cliPath,
+	appImagePath = '',
+	mode = 'auto',
+	load = false,
+	dryRun = false,
+	extraEnv = {},
+	pathEnv,
+	runExecFile = execFile,
+	exists = existsSync,
+} = {}) {
+	const paths = getLinuxAutostartPaths({ home, env, daemonHome })
+	const runtime = resolveLinuxAutostartRuntime({ nodePath, cliPath, home, env, daemonHome, appImagePath })
+	const effectiveMode = mode === 'auto'
+		? ((await isSystemdUserAvailable(runExecFile)) ? 'systemd' : 'xdg')
+		: mode
+	if (effectiveMode !== 'systemd' && effectiveMode !== 'xdg') {
+		return { ok: false, platform: 'linux', error: `unsupported-linux-autostart-mode:${effectiveMode}` }
+	}
+	const launcherScriptContent = runtime.usesWrapper
+		? generateLinuxLauncherScript({ appImagePath: runtime.appImagePath, cliPath, daemonHome, home, extraEnv })
+		: null
+	const content = effectiveMode === 'systemd'
+		? generateLinuxSystemdUnit({ nodePath, cliPath, daemonHome, pathEnv, extraEnv, home, env, appImagePath, runtime })
+		: generateLinuxDesktopEntry({ nodePath, cliPath, daemonHome, extraEnv, home, env, appImagePath, runtime })
+	const enableArgs = ['--user', 'enable', ...(load ? ['--now'] : []), LINUX_SYSTEMD_UNIT]
+	const commands = effectiveMode === 'systemd'
+		? [['systemctl', '--user', 'daemon-reload'], ['systemctl', ...enableArgs]]
+		: []
+
+	if (dryRun) {
+		return {
+			ok: true,
+			platform: 'linux',
+			dryRun: true,
+			mode: effectiveMode,
+			servicePath: paths.servicePath,
+			desktopPath: paths.desktopPath,
+			...(runtime.usesWrapper ? { launcherScriptPath: paths.launcherScriptPath, launcherScriptContent } : {}),
+			content,
+			commands,
+		}
+	}
+
+	if (runtime.usesWrapper && launcherScriptContent) {
+		mkdirSync(dirname(paths.launcherScriptPath), { recursive: true })
+		writeFileSync(paths.launcherScriptPath, launcherScriptContent, { encoding: 'utf8', mode: 0o700 })
+	}
+
+	if (effectiveMode === 'systemd') {
+		mkdirSync(dirname(paths.servicePath), { recursive: true })
+		writeFileSync(paths.servicePath, content, { encoding: 'utf8', mode: 0o644 })
+		await defaultExecFile(runExecFile, 'systemctl', ['--user', 'daemon-reload'])
+		await defaultExecFile(runExecFile, 'systemctl', enableArgs)
+		if (exists(paths.desktopPath)) rmSync(paths.desktopPath, { force: true })
+		return {
+			ok: true,
+			platform: 'linux',
+			mode: 'systemd',
+			servicePath: paths.servicePath,
+			desktopPath: paths.desktopPath,
+			...(runtime.usesWrapper ? { launcherScriptPath: paths.launcherScriptPath } : {}),
+			loaded: Boolean(load),
+			commands,
+		}
+	}
+
+	mkdirSync(dirname(paths.desktopPath), { recursive: true })
+	writeFileSync(paths.desktopPath, content, { encoding: 'utf8', mode: 0o644 })
+	return {
+		ok: true,
+		platform: 'linux',
+		mode: 'xdg',
+		servicePath: paths.servicePath,
+		desktopPath: paths.desktopPath,
+		...(runtime.usesWrapper ? { launcherScriptPath: paths.launcherScriptPath } : {}),
+		loaded: false,
+		commands,
+	}
+}
+
+export async function uninstallLinuxAutostart({
+	home = homedir(),
+	env = process.env,
+	daemonHome = '',
+	unload = false,
+	dryRun = false,
+	runExecFile = execFile,
+	exists = existsSync,
+} = {}) {
+	const paths = getLinuxAutostartPaths({ home, env, daemonHome })
+	const disableArgs = ['--user', 'disable', ...(unload ? ['--now'] : []), LINUX_SYSTEMD_UNIT]
+	const commands = [
+		['systemctl', ...disableArgs],
+		['systemctl', '--user', 'daemon-reload'],
+	]
+	if (dryRun) {
+		return {
+			ok: true,
+			platform: 'linux',
+			dryRun: true,
+			servicePath: paths.servicePath,
+			desktopPath: paths.desktopPath,
+			launcherScriptPath: paths.launcherScriptPath,
+			commands,
+		}
+	}
+
+	let unloaded = false
+	try {
+		await defaultExecFile(runExecFile, 'systemctl', disableArgs)
+		unloaded = Boolean(unload)
+	} catch { /* ignore if unit or systemd unavailable */ }
+
+	const removedService = exists(paths.servicePath)
+	if (removedService) rmSync(paths.servicePath, { force: true })
+	if (removedService) {
+		try {
+			await defaultExecFile(runExecFile, 'systemctl', ['--user', 'daemon-reload'])
+		} catch { /* ignore */ }
+	}
+	const removedDesktop = exists(paths.desktopPath)
+	if (removedDesktop) rmSync(paths.desktopPath, { force: true })
+	const removedLauncher = exists(paths.launcherScriptPath)
+	if (removedLauncher) rmSync(paths.launcherScriptPath, { force: true })
+
+	return {
+		ok: true,
+		platform: 'linux',
+		servicePath: paths.servicePath,
+		desktopPath: paths.desktopPath,
+		launcherScriptPath: paths.launcherScriptPath,
+		removedService,
+		removedDesktop,
+		removedLauncher,
+		unloaded,
+	}
+}
+
+export async function getLinuxAutostartStatus({
+	home = homedir(),
+	env = process.env,
+	daemonHome = '',
+	runExecFile = execFile,
+	exists = existsSync,
+	readFile = readFileSync,
+} = {}) {
+	const paths = getLinuxAutostartPaths({ home, env, daemonHome })
+	const systemdInstalled = Boolean(exists(paths.servicePath))
+	let systemdEnabled = false
+	let systemdActive = false
+	if (systemdInstalled) {
+		try {
+			const { stdout } = await defaultExecFile(runExecFile, 'systemctl', ['--user', 'is-enabled', LINUX_SYSTEMD_UNIT])
+			const state = stdout.trim()
+			systemdEnabled = state === 'enabled' || state === 'enabled-runtime'
+		} catch { /* disabled or systemd unavailable */ }
+		try {
+			const { stdout } = await defaultExecFile(runExecFile, 'systemctl', ['--user', 'is-active', LINUX_SYSTEMD_UNIT])
+			const state = stdout.trim()
+			systemdActive = state === 'active' || state === 'activating'
+		} catch { /* inactive */ }
+	}
+	let desktopInstalled = false
+	if (exists(paths.desktopPath)) {
+		try {
+			const content = String(readFile(paths.desktopPath, 'utf8'))
+			const hidden = /^\s*Hidden\s*=\s*true\s*$/mi.test(content)
+			const disabled = /^\s*X-GNOME-Autostart-enabled\s*=\s*false\s*$/mi.test(content)
+			desktopInstalled = !hidden && !disabled
+		} catch {
+			desktopInstalled = true
+		}
+	}
+	const mode = systemdInstalled ? 'systemd' : (desktopInstalled ? 'xdg' : 'none')
+	return {
+		platform: 'linux',
+		mode,
+		servicePath: paths.servicePath,
+		desktopPath: paths.desktopPath,
+		systemdInstalled,
+		systemdEnabled,
+		desktopInstalled,
+		installed: Boolean(systemdEnabled || desktopInstalled),
+		loaded: Boolean(systemdActive),
+	}
+}
+
 /* ---------------- Cross-platform Dispatch ---------------- */
 
 export async function installAutostart({ platform = process.platform, ...opts } = {}) {
@@ -546,18 +1021,23 @@ export async function installAutostart({ platform = process.platform, ...opts } 
 	if (platform === 'win32') {
 		return installWindowsAutostart(opts)
 	}
+	if (platform === 'linux') {
+		return installLinuxAutostart(opts)
+	}
 	return { ok: false, platform, error: 'unsupported-platform' }
 }
 
 export async function uninstallAutostart({ platform = process.platform, ...opts } = {}) {
 	if (platform === 'darwin') return uninstallMacLaunchAgent(opts)
 	if (platform === 'win32') return uninstallWindowsAutostart(opts)
+	if (platform === 'linux') return uninstallLinuxAutostart(opts)
 	return { ok: false, platform, error: 'unsupported-platform' }
 }
 
 export async function getAutostartStatus({ platform = process.platform, ...opts } = {}) {
 	if (platform === 'darwin') return getMacLaunchAgentStatus(opts)
 	if (platform === 'win32') return getWindowsAutostartStatus(opts)
+	if (platform === 'linux') return getLinuxAutostartStatus(opts)
 	return { platform, installed: false, loaded: false, unsupported: true }
 }
 

@@ -913,7 +913,7 @@ namespace NarwalTrayWin
                 p.Text = "#1A1A1A";
                 p.Secondary = "#6B6B6B";
                 p.Hover = "#ECECEC";
-                p.Accent = "#0067C0";
+                p.Accent = "#34C759";
                 p.AccentText = "#005A9E";
                 p.TrackOff = "#DCDCDC";
                 p.TrackOffBorder = "#9E9E9E";
@@ -934,12 +934,12 @@ namespace NarwalTrayWin
                 p.Text = "#FFFFFF";
                 p.Secondary = "#A8A8A8";
                 p.Hover = "#383838";
-                p.Accent = "#60CDFF";
+                p.Accent = "#34C759";
                 p.AccentText = "#60CDFF";
                 p.TrackOff = "#3A3A3A";
                 p.TrackOffBorder = "#8C8C8C";
                 p.ThumbOff = "#D0D0D0";
-                p.ThumbOn = "#0D1E2B";
+                p.ThumbOn = "#FFFFFF";
                 p.DotLan = "#34C759";
                 p.DotRelay = "#60CDFF";
                 p.DotOffline = "#8E8E93";

@@ -336,8 +336,8 @@ function normalizePairedDevices(snapshot) {
 }
 
 /**
- * Minimal tray/menu bar view model consumed by macOS Swift helper, Windows PowerShell
- * NotifyIcon helper, CLI status output, and unit tests.
+ * Minimal tray/menu bar view model consumed by macOS Swift helper, Windows native/PowerShell
+ * NotifyIcon helper, Linux SNI/DBusMenu helper, CLI status output, and unit tests.
  */
 export function buildTrayModel(snapshot = {}, { locale = 'en' } = {}) {
 	const lang = normalizeTrayLocale(locale)

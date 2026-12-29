@@ -30,6 +30,7 @@ function parseOptionalModelSelection(input) {
 const CONCURRENCY = 3
 const DELIVERY_RETRIES = 2
 const STANDARD_PRESET = 'standard'
+const FALLBACK_PRESET = 'ptc'
 const now = () => Date.now()
 const sessionId = () => 'session-' + randomUUID()
 const textContent = content => content.filter(block => block.type === 'text').map(block => block.text).join('\n')
@@ -619,15 +620,33 @@ export function createRuntime(ctx, { store, persona, memory, profile }) {
     if (result.error) throw result.error
     const presets = ctx.get?.('agentPresets')
     if (presets && presets.presetForSession(result.agent.session) !== STANDARD_PRESET) {
+      let selected = false
       try {
         await presets.select(result.agent, STANDARD_PRESET)
+        selected = true
       } catch (error) {
-        // DSH locks the preset after the first turn. Keep the existing session and its history.
-        if (error?.code !== 'agent-preset/locked') throw error
-        await syncMainSessionTitle(result.agent.session).catch(() => {})
-        return { sessionId: main }
+        if (error?.code === 'agent-preset/locked') {
+          // DSH locks the preset after the first turn. Keep the existing session and its history.
+          await syncMainSessionTitle(result.agent.session).catch(() => {})
+          return { sessionId: main }
+        }
+        if (error?.code !== 'agent-preset/not-found') throw error
+        // DSH 0.4.1+ may omit the 'standard' preset; fall back to 'ptc' or keep the session default.
+        if (presets.presetForSession(result.agent.session) !== FALLBACK_PRESET) {
+          try {
+            await presets.select(result.agent, FALLBACK_PRESET)
+            selected = true
+          } catch (fallbackError) {
+            if (fallbackError?.code === 'agent-preset/locked') {
+              await syncMainSessionTitle(result.agent.session).catch(() => {})
+              return { sessionId: main }
+            }
+            if (fallbackError?.code !== 'agent-preset/not-found') throw fallbackError
+            logWarn(ctx, 'Narwal agent presets standard/ptc unavailable; keeping session default preset')
+          }
+        }
       }
-      if (!await ctx.sessions.flush(result.agent.session)) throw new Error('Narwal 模式尚未写入磁盘。')
+      if (selected && !await ctx.sessions.flush(result.agent.session)) throw new Error('Narwal 模式尚未写入磁盘。')
     }
     await syncMainSessionTitle(result.agent.session).catch(() => {})
     return { sessionId: main }

@@ -10,3 +10,4 @@ vs-review/
 .vs-review/
 .vs_review/
 narwal-server/
+daemon/tray-linux/target/

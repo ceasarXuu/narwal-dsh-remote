@@ -21,6 +21,7 @@ import {
 	isHostFloorCompatible,
 	MAID_REQUIRED_SERVICES,
 	MIN_DSH_VERSION,
+	mountPlugin,
 	probeDshCapabilities,
 } from './dsh-compat.js'
 import { createResponseDrain } from './http-teardown.js'
@@ -308,23 +309,64 @@ class NarwalBridge {
 
 		/* heartbeat: 保活 NAT/WiFi 链路,杀掉死 socket */
 		this.aliveFails = new Map()
-		this.heartbeat = setInterval(() => {
-			this.push?.flushRevocations()
-			for (const device of [...this.devices.values()]) {
-				const fails = (this.aliveFails.get(device.sessionId) ?? 0) + 1
-				this.aliveFails.set(device.sessionId, fails)
-				if (fails > 2) {
-					try { device.socket.terminate() } catch { }
-					continue
-				}
-				try {
-					device.socket.once?.('pong', () => this.aliveFails.set(device.sessionId, 0))
-					device.socket.ping?.()
-				} catch { /* closing */ }
-			}
-		}, 30000)
+		this.aliveLastInbound = new Map()
+		this.alivePongPending = new Map()
+		this.heartbeat = setInterval(() => this.heartbeatTick(), 30000)
 		/* 清理统一由 disposeAll 负责：插件被热重载时 apply 不会重新执行，
 		 * 挂在 ctx.effect 上会逐次累积，这里不再注册。 */
+	}
+
+	heartbeatTick() {
+		this.push?.flushRevocations()
+		for (const device of [...this.devices.values()]) {
+			const id = device.sessionId
+			const lastInbound = Math.max(device.lastInboundAt || 0, device.socket?.lastInboundAt || 0)
+			const hadInboundBaseline = this.aliveLastInbound.has(id)
+			const prevInbound = hadInboundBaseline ? this.aliveLastInbound.get(id) : lastInbound
+			const hasInboundActivity = hadInboundBaseline && lastInbound > prevInbound
+			if (lastInbound > prevInbound || !hadInboundBaseline) {
+				this.aliveLastInbound.set(id, lastInbound)
+			}
+			const fails = hasInboundActivity ? 0 : (this.aliveFails.get(id) ?? 0) + 1
+			this.aliveFails.set(id, fails)
+			if (fails > 2) {
+				this.clearPendingPong(device)
+				this.aliveLastInbound.delete(id)
+				try { device.socket.terminate() } catch { }
+				continue
+			}
+			try {
+				if (!this.alivePongPending.has(id) && typeof device.socket.once === 'function') {
+					const onPong = () => {
+						if (this.alivePongPending.get(id) === onPong) {
+							this.alivePongPending.delete(id)
+						}
+						if (device.disposed || this.devices.get(id) !== device) return
+						this.aliveFails.set(id, 0)
+					}
+					this.alivePongPending.set(id, onPong)
+					try {
+						device.socket.once('pong', onPong)
+					} catch (err) {
+						this.alivePongPending.delete(id)
+						throw err
+					}
+				}
+				device.socket.ping?.()
+			} catch { /* closing */ }
+		}
+	}
+
+	clearPendingPong(device) {
+		const id = device?.sessionId
+		if (!id) return
+		const pending = this.alivePongPending?.get(id)
+		if (!pending) return
+		this.alivePongPending.delete(id)
+		try {
+			if (typeof device.socket?.off === 'function') device.socket.off('pong', pending)
+			else device.socket?.removeListener?.('pong', pending)
+		} catch { /* ignore */ }
 	}
 
 	/**
@@ -385,7 +427,9 @@ class NarwalBridge {
 		this.fanoutOffs = []
 		if (this.heartbeat) clearInterval(this.heartbeat)
 		this.aliveFails?.clear()
+		this.aliveLastInbound?.clear()
 		for (const device of [...this.devices.values()]) this.teardown(device)
+		this.alivePongPending?.clear()
 		this.devices.clear()
 		for (const socket of this.wss?.clients ?? []) socket.terminate()
 		this.v2wss?.close()
@@ -553,18 +597,24 @@ class NarwalBridge {
 		} catch { peer = null }
 		const { transport } = tokenRecord
 		if (transport && !peer && !this.hostIncompatible) return ws.terminate()
+		const connectedAt = Date.now()
 		const device = {
 			socket: ws, peer, label: tokenRecord.label ?? tokenRecord.id, tokenId: tokenRecord.id, sessionId, transport,
 			active, activityRevision: 0, streams: new Map(), pendingUnsub: new Set(),
-			terminalSubscriptions: new Map(), terminalUnsubEpochs: new Map(), explicitTerminalSubs: false, connectedAt: Date.now(),
+			terminalSubscriptions: new Map(), terminalUnsubEpochs: new Map(), explicitTerminalSubs: false, connectedAt,
+			lastInboundAt: connectedAt,
 			pushForeground: tokenRecord.pushForeground === true,
 			focusedSessionId: null,
-			pushPresenceAt: tokenRecord.pushForeground === true ? Date.now() : 0,
+			pushPresenceAt: tokenRecord.pushForeground === true ? connectedAt : 0,
 		}
 		this.devices.set(sessionId, device)
+		this.aliveLastInbound?.set(sessionId, Math.max(connectedAt, ws?.lastInboundAt || 0))
 		this.refreshQuestionWatcher()
 
-		ws.on('message', (data) => handleDeviceFrame(this, device, transport ? data : data.toString('utf8')))
+		ws.on('message', (data) => {
+			device.lastInboundAt = Date.now()
+			handleDeviceFrame(this, device, transport ? data : data.toString('utf8'))
+		})
 		ws.on('close', () => {
 			if (this.devices.get(sessionId) === device) {
 				this.teardown(device)
@@ -629,6 +679,9 @@ class NarwalBridge {
 	}
 
 	teardown(device) {
+		this.clearPendingPong(device)
+		this.aliveFails?.delete(device?.sessionId)
+		this.aliveLastInbound?.delete(device?.sessionId)
 		if (device?.tokenId) void flushTerminalRelayMeters(this, device.tokenId)
 		const affectedTerminals = device?.terminalSubscriptions
 			? [...device.terminalSubscriptions.keys()]
@@ -690,6 +743,10 @@ class NarwalBridge {
 		if (changed && active) {
 			const account = device.transport === 'relay' ? this.relayAccount : lazyAvatar ? this.lazyAvatarAccount : this.account
 			this.send(device, { event: 'narwal/active', payload: { account } }, { compress: false })
+			const readSnapshot = this.sessionReadSync?.snapshot?.()
+			if (readSnapshot?.available && Array.isArray(readSnapshot.items) && readSnapshot.items.length > 0) {
+				this.send(device, { event: 'narwal/session-read', payload: { type: 'baseline', items: readSnapshot.items } })
+			}
 		}
 	}
 
@@ -842,7 +899,7 @@ export async function start(ctx, config, runtime) {
 			try {
 				// 显式在独立 Fiber 上声明 Maid 运行期需要的全部宿主服务，并将同步创建与 await 均纳入兼容降级隔离。
 				const maidInject = collectMaidInjectServices(ctx)
-				maid = ctx.plugin({
+				maid = mountPlugin(ctx, {
 					name: 'narwal-maid-release',
 					inject: maidInject,
 					async apply(inner) {
@@ -868,7 +925,7 @@ export async function start(ctx, config, runtime) {
 			if (runtime.maid && typeof runtime.maid === 'object' && typeof ctx.inject === 'function') {
 				maidInjectDispose = ctx.inject(MAID_REQUIRED_SERVICES, inner => {
 					let disposed = false
-					const sub = inner.plugin({
+					const sub = mountPlugin(inner, {
 						name: 'narwal-maid-release',
 						inject: collectMaidInjectServices(inner),
 						async apply(scoped) {

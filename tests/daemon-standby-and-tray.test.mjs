@@ -578,7 +578,11 @@ test('relay-standby: reads active routes, triggers onWake on { wake: true }, and
 		onWake: meta => { wakes.push(meta) },
 	})
 	assert.equal(handle.active, true)
-	await new Promise(resolve => setTimeout(resolve, 80))
+	const waitStart = Date.now()
+	while (wakes.length < 1) {
+		if (Date.now() - waitStart > 2000) throw new Error(`waitFor timeout: wakes=${wakes.length}`)
+		await new Promise(resolve => setTimeout(resolve, 10))
+	}
 	await handle.stop()
 
 	assert.equal(wakes.length, 1)

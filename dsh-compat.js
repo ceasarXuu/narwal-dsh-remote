@@ -17,6 +17,30 @@ export const MAID_OPTIONAL_SERVICES = [
 	'tools', 'systemPrompt',
 ]
 
+function readContextMethod(target, name) {
+	if (!target) return undefined
+	try {
+		const fn = target[name]
+		return typeof fn === 'function' ? fn : undefined
+	} catch {
+		// Cordis 4.x Proxy contexts throw when probing undeclared properties without inject.
+		return undefined
+	}
+}
+
+/**
+ * Cordis 4.x+ forward-compat plugin mount helper: prefers `target.use(...)` and falls back to `target.plugin(...)`.
+ * Safe on Cordis Proxy contexts where accessing an absent `use` (or `plugin`) throws.
+ */
+export function mountPlugin(target, plugin, config) {
+	const hasConfig = config !== undefined
+	const useFn = readContextMethod(target, 'use')
+	if (useFn) return hasConfig ? useFn.call(target, plugin, config) : useFn.call(target, plugin)
+	const pluginFn = readContextMethod(target, 'plugin')
+	if (pluginFn) return hasConfig ? pluginFn.call(target, plugin, config) : pluginFn.call(target, plugin)
+	throw new TypeError('Cordis context does not support use() or plugin()')
+}
+
 export function hasMaidSessionServices(ctx) {
 	return MAID_SESSION_SERVICES.every(service => Boolean(safeService(ctx, service)))
 }
@@ -210,6 +234,10 @@ export function probeDshCapabilities(ctx, { transport, maidReady } = {}) {
 		sessionAutoResume: hasGatewayMethod(gateway, ['sessionAutoResume/watch'], false)
 			|| Boolean(safeService(ctx, 'sessionAutoResume')),
 		sessionReadState: Boolean(safeService(ctx, 'sessionStatus')),
+		workspaceMultiDir: hasGatewayMethod(gateway, ['workspace/updateEnvironment'], false)
+			|| Boolean(workspaceRegistry?.environments),
+		cuaAccess: hasGatewayMethod(gateway, ['cuaAccess/applications', 'cuaAccess/sessionApps'], false)
+			|| Boolean(safeService(ctx, 'cuaAccess')),
 	}
 }
 
@@ -242,7 +270,7 @@ export function buildCompatSnapshot(bridge) {
 	const OPTIONAL_EXTENSION_FEATURES = new Set([
 		'readAloud', 'sideChat', 'codeReview',
 		'pluginManager', 'pluginMarket', 'pluginRegistryProbe', 'settings',
-		'timeline', 'sessionAutoResume',
+		'timeline', 'sessionAutoResume', 'workspaceMultiDir', 'cuaAccess',
 	])
 	const degradedFeatures = hostIncompatible
 		? ['core']

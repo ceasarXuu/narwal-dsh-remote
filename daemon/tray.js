@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { backfillLinuxGuiEnv } from './dsh-launcher.js'
 import { ensureDir } from './paths.js'
 import { normalizeTrayLocale } from './tray-model.js'
 
@@ -24,7 +25,27 @@ export function resolveTrayAssets(baseDir = DAEMON_DIR) {
 		macHelperSource: join(baseDir, 'tray-macos.swift'),
 		winBundledBinary: join(baseDir, 'bin', 'narwal-tray-win32.exe'),
 		winHelperScript: join(baseDir, 'tray-windows.ps1'),
+		linuxBundledBinaryX64: join(baseDir, 'bin', 'narwal-tray-linux-x64'),
+		linuxBundledBinaryArm64: join(baseDir, 'bin', 'narwal-tray-linux-arm64'),
 	}
+}
+
+export function resolveLinuxTrayBinary(assets = resolveTrayAssets(), arch = process.arch) {
+	if (arch === 'x64') return assets.linuxBundledBinaryX64
+	if (arch === 'arm64') return assets.linuxBundledBinaryArm64
+	return null
+}
+
+export function hasLinuxDbusSession({
+	env = process.env,
+	exists = existsSync,
+	uid = typeof process.getuid === 'function' ? process.getuid() : null,
+} = {}) {
+	if (String(env?.DBUS_SESSION_BUS_ADDRESS ?? '').trim()) return true
+	if (uid !== null && Number.isInteger(uid) && uid >= 0 && exists(`/run/user/${uid}/bus`)) {
+		return true
+	}
+	return false
 }
 
 function execFileAsync(runExecFile, cmd, args, timeout = 30_000) {
@@ -72,12 +93,17 @@ export async function ensureMacTrayBinary({
 
 export function buildTrayLaunchSpec({
 	platform = process.platform,
+	arch = process.arch,
 	ipcUrl,
 	ipcToken,
 	locale = detectDefaultLocale(),
 	assets = resolveTrayAssets(),
 	macBinaryPath = null,
 	winBinaryPath = null,
+	linuxBinaryPath = null,
+	fallbackGuiEnv = null,
+	hostEnv = process.env,
+	uid = typeof process.getuid === 'function' ? process.getuid() : null,
 	exists = existsSync,
 } = {}) {
 	const env = {
@@ -115,6 +141,26 @@ export function buildTrayLaunchSpec({
 				assets.winHelperScript,
 			],
 			env: { ...env, NARWAL_TRAY_ICON: assets.ico },
+		}
+	}
+	if (platform === 'linux') {
+		const linuxBinary = linuxBinaryPath ?? resolveLinuxTrayBinary(assets, arch)
+		if (!linuxBinary || !exists(linuxBinary)) return null
+		const backfilled = backfillLinuxGuiEnv(hostEnv, { fallbackGuiEnv, exists, uid })
+		const guiEntries = {}
+		for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'XDG_SESSION_TYPE']) {
+			if (typeof backfilled[key] === 'string' && backfilled[key].trim()) {
+				guiEntries[key] = backfilled[key].trim()
+			}
+		}
+		return {
+			command: linuxBinary,
+			args: [],
+			env: {
+				...guiEntries,
+				...env,
+				NARWAL_TRAY_ICON: exists(assets.png64) ? assets.png64 : assets.png32,
+			},
 		}
 	}
 	return null
@@ -198,6 +244,7 @@ async function spawnAndAwaitStart(spawnImpl, spec, { spawnTimeoutMs = 5_000, log
  */
 export async function startTrayAdapter({
 	platform = process.platform,
+	arch = process.arch,
 	binDir,
 	ipcUrl,
 	ipcToken,
@@ -207,7 +254,12 @@ export async function startTrayAdapter({
 	runExecFile = execFile,
 	exists = existsSync,
 	isExecutable = defaultIsExecutable,
+	chmodImpl = chmodSync,
 	macBundledBinaryPath = null,
+	linuxBundledBinaryPath = null,
+	fallbackGuiEnv = null,
+	hostEnv = process.env,
+	uid = typeof process.getuid === 'function' ? process.getuid() : null,
 	logger = null,
 } = {}) {
 	const noop = (reason) => ({
@@ -280,7 +332,49 @@ export async function startTrayAdapter({
 		return fallbackLaunched.handle
 	}
 
-	const spec = buildTrayLaunchSpec({ platform, ipcUrl, ipcToken, locale, assets, exists })
+	if (platform === 'linux') {
+		const mergedEnv = backfillLinuxGuiEnv(hostEnv, { fallbackGuiEnv, exists, uid })
+		if (!hasLinuxDbusSession({ env: mergedEnv, exists, uid })) {
+			logger?.info('no D-Bus session bus detected; tray helper skipped (headless mode)')
+			return noop('no-dbus-session')
+		}
+		const linuxBinary = linuxBundledBinaryPath ?? resolveLinuxTrayBinary(assets, arch)
+		if (!linuxBinary || !exists(linuxBinary)) {
+			logger?.warn(`bundled Linux tray binary missing for arch=${arch}; continuing headless`)
+			return noop('missing-linux-tray-binary')
+		}
+		if (!isExecutable(linuxBinary)) {
+			try {
+				chmodImpl(linuxBinary, 0o755)
+			} catch { /* best effort */ }
+			if (!isExecutable(linuxBinary)) {
+				logger?.warn(`bundled Linux tray binary is not executable: ${linuxBinary}`)
+				return noop('not-executable')
+			}
+		}
+		const linuxSpec = buildTrayLaunchSpec({
+			platform,
+			arch,
+			ipcUrl,
+			ipcToken,
+			locale,
+			assets,
+			linuxBinaryPath: linuxBinary,
+			fallbackGuiEnv,
+			hostEnv,
+			uid,
+			exists,
+		})
+		if (!linuxSpec) return noop('unsupported-platform')
+		const launched = await tryLaunchSpec(linuxSpec)
+		if (!launched.ok) {
+			logger?.warn(`failed to launch Linux tray helper: ${launched.error?.message ?? launched.error}`)
+			return noop('spawn-failed')
+		}
+		return launched.handle
+	}
+
+	const spec = buildTrayLaunchSpec({ platform, arch, ipcUrl, ipcToken, locale, assets, exists, fallbackGuiEnv, hostEnv, uid })
 	if (!spec) return noop('unsupported-platform')
 
 	const launched = await tryLaunchSpec(spec)
