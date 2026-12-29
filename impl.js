@@ -1,4 +1,3 @@
-import { once } from 'node:events'
 import { createServer, STATUS_CODES } from 'node:http'
 import { hostname } from 'node:os'
 import { createArtifactDownloads, supportsArtifactDownloads } from './artifact-downloads.js'
@@ -167,6 +166,9 @@ class NarwalBridge {
 		this.#mountTerminalPanelRoute()
 		this.maidRequests = new Set()
 		this.stopping = false
+		this.releaseStandby = typeof deps.releaseStandby === 'function' ? deps.releaseStandby : null
+		this.listenRetryOptions = deps.listenRetryOptions ?? null
+		this._listenRetryCancel = null
 		this.fanoutOffs = []
 		this._hostIncompatibleOverride = undefined
 		this._maidIncompatibleOverride = undefined
@@ -292,8 +294,6 @@ class NarwalBridge {
 				} catch { /* socket already gone */ }
 			})
 		})
-		this.server.on('error', (err) => this.log.warn('bridge http error: %s', err?.message))
-
 		this.wss = new this.deps.WebSocketServer({ noServer: true })
 		if (this.relayV2) this.v2wss = new this.deps.WebSocketServer({
 			noServer: true, maxPayload: 65535, maxFragments: 8, maxBufferedChunks: 128,
@@ -302,7 +302,8 @@ class NarwalBridge {
 		this.server.on('upgrade', (req, socket, head) => this.handleUpgrade(req, socket, head))
 
 		const port = (this.config && Number(this.config.port)) || 48317
-		await once(this.server.listen(port, '0.0.0.0'), 'listening')
+		await this.listenWithRetry(port)
+		this.server.on('error', (err) => this.log.warn('bridge http error: %s', err?.message))
 		this.log.info('narwal bridge listening on %d (ws /ws?token=...)', port)
 		this.push = createPushNotifications(this)
 		this.listenForHostEvents()
@@ -314,6 +315,71 @@ class NarwalBridge {
 		this.heartbeat = setInterval(() => this.heartbeatTick(), 30000)
 		/* 清理统一由 disposeAll 负责：插件被热重载时 apply 不会重新执行，
 		 * 挂在 ctx.effect 上会逐次累积，这里不再注册。 */
+	}
+
+	async listenWithRetry(port) {
+		const opts = this.listenRetryOptions ?? {}
+		const maxAttempts = Number.isInteger(opts.maxAttempts) && opts.maxAttempts > 0 ? opts.maxAttempts : 10
+		const delays = Array.isArray(opts.delays) && opts.delays.length > 0
+			? opts.delays
+			: [150, 250, 400, 500, 600, 700, 800, 800, 800]
+
+		try { await this.releaseStandby?.() } catch { /* fail-open */ }
+
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			if (this.stopping) {
+				throw Object.assign(new Error('Narwal bridge is stopping'), { code: 'ABORT_ERR' })
+			}
+			try {
+				await new Promise((resolve, reject) => {
+					const cleanup = () => {
+						this.server.off('listening', onListening)
+						this.server.off('error', onError)
+					}
+					const onListening = () => {
+						cleanup()
+						resolve()
+					}
+					const onError = (err) => {
+						cleanup()
+						reject(err)
+					}
+					this.server.once('listening', onListening)
+					this.server.once('error', onError)
+					this.server.listen(port, '0.0.0.0')
+				})
+				return
+			} catch (error) {
+				if (error?.code !== 'EADDRINUSE' || this.stopping || attempt >= maxAttempts) {
+					throw error
+				}
+				this.log.warn(
+					'narwal bridge port %d busy (EADDRINUSE), waiting for standby/previous host to release (attempt %d/%d)',
+					port,
+					attempt,
+					maxAttempts,
+				)
+				if (attempt === 1 || attempt % 3 === 0) {
+					try { await this.releaseStandby?.() } catch { /* fail-open */ }
+				}
+				const delayMs = delays[Math.min(attempt - 1, delays.length - 1)]
+				if (delayMs > 0 && !this.stopping) {
+					await new Promise((resolve) => {
+						const timer = setTimeout(() => {
+							this._listenRetryCancel = null
+							resolve()
+						}, delayMs)
+						timer.unref?.()
+						this._listenRetryCancel = () => {
+							clearTimeout(timer)
+							this._listenRetryCancel = null
+							resolve()
+						}
+					})
+				}
+				if (this.stopping) throw error
+			}
+		}
 	}
 
 	heartbeatTick() {
@@ -394,6 +460,8 @@ class NarwalBridge {
 	disposeAll() {
 		if (this.stopping) return this.stopTask
 		this.stopping = true
+		try { this._listenRetryCancel?.() } catch { /* ignore */ }
+		this._listenRetryCancel = null
 		let stopHostInject
 		if (this._hostInjectDispose) {
 			const disposeHostInject = this._hostInjectDispose
@@ -798,7 +866,10 @@ async function build(ctx, config, runtime) {
 		invoke: (request) => getGateway()?.invoke?.(request),
 		stream: (request) => getGateway()?.stream?.(request),
 		openQuestionEvents: (device) => openQuestionEvents(getGateway(), getQuestionRpc(), device),
-		githubProjectsInstaller: createGitHubProjectsInstaller(() => ctx.get('pluginManager')), store,
+		githubProjectsInstaller: createGitHubProjectsInstaller(() => ctx.get('pluginManager')),
+		store,
+		releaseStandby: runtime.releaseStandby,
+		listenRetryOptions: runtime.listenRetryOptions,
 	})
 	/* 自更新控制器由引导壳创建（状态、兼容表与运行时热切换都在那里），桥只负责暴露给面板。 */
 	bridge.updates = runtime.updates ?? null

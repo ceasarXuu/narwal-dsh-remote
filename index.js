@@ -136,6 +136,51 @@ export function resolveDaemonStartupPlan(config, development = false, env = proc
 }
 
 /**
+ * Ask the desktop daemon to release its standby LAN listener before the bridge
+ * binds the same port. Fail-open so daemon issues never block plugin startup.
+ */
+export async function requestDaemonStandbyRelease({ daemonHome, timeoutMs = 1200, log, createClient } = {}) {
+	const explicitDaemonHome = daemonHome !== undefined
+	const hasTestDisable = process.env.NARWAL_DISABLE_DAEMON_AUTOSTART === '1'
+		|| process.env.CI === 'true'
+		|| process.env.NODE_ENV === 'test'
+	if (hasTestDisable && !createClient && !explicitDaemonHome) {
+		return { ok: true, skipped: 'disabled' }
+	}
+	const resolvedHome = explicitDaemonHome
+		? daemonHome
+		: (process.env.NARWAL_DAEMON_HOME || join(STATUS_DIR, 'daemon'))
+	const stateFile = join(resolvedHome, 'daemon.json')
+	if (!createClient && !existsSync(stateFile)) {
+		return { ok: true, skipped: 'no-daemon' }
+	}
+	try {
+		const client = createClient
+			? createClient({ stateFile, timeoutMs })
+			: (await import('./daemon/ipc.js')).createIpcClient({ stateFile, timeoutMs })
+		const res = await client.sendAction('release-standby')
+		if (res?.ok === false && res?.error === 'unknown-action') {
+			const st = await client.getStatus()
+			if (st?.ok && st.status?.standby?.lanActive === true) {
+				await client.sendAction('quit-daemon').catch(() => {})
+				const deadline = Date.now() + 1_500
+				while (Date.now() < deadline) {
+					await new Promise(resolve => setTimeout(resolve, 100))
+					const check = await client.getStatus().catch(() => null)
+					if (!check?.ok) break
+				}
+				return { ok: true, released: true, legacyQuit: true }
+			}
+			return { ok: true, skipped: 'legacy-not-standby' }
+		}
+		return res?.ok ? { ok: true, released: true } : { ok: false, skipped: res?.error ?? 'unreachable' }
+	} catch (error) {
+		log?.('daemon standby release failed', error)
+		return { ok: false, skipped: String(error?.message ?? error) }
+	}
+}
+
+/**
  * Ensure the detached Narwal desktop daemon + tray icon is running while DSH runs.
  * OS login auto-start (LaunchAgent / systemd user unit / XDG autostart / Task Scheduler) defaults to OFF and is only
  * registered here when explicitly opted in via `daemonAutoStart: true` or the tray menu.
@@ -347,12 +392,16 @@ export async function apply(ctx, config) {
 	const start = async (release, port = configuredPort()) => {
 		if (stopped) return
 		let dispose
+		const releaseStandby = resolveDaemonStartupPlan(config, development, process.env).skipped
+			? undefined
+			: () => requestDaemonStandbyRelease({ log })
 		try {
 			const handle = await release.start(ctx, { ...config, port }, {
 				ws, maid, bundledNoiseDirectory, requireNative, version: release.version,
 				dshVersion: bootstrapDshVersion,
 				hostManagedUpdates,
 				updates: updatesController,
+				releaseStandby,
 				registerStop(stop) { dispose = stop },
 			})
 			if (typeof handle?.stop !== 'function') throw new Error('Narwal runtime did not return a stop function')

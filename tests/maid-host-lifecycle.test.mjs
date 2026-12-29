@@ -12,7 +12,7 @@ import { buildRepoRelease, jsonResponse, repoFile, sha512Integrity, table, tarGz
 import { phoneClient } from './helpers/noise-phone.mjs'
 import { RelayPairingStore } from '../relay-pairing-store.js'
 
-const options = { timeout: 10_000 }
+const options = { timeout: 20_000 }
 const sessionId = 'session-maid-lifecycle-test'
 /* 下一个补丁版本：候选发行版必须严格新于随包版本，升版本时不必再改断言。 */
 const nextPatch = version => {
@@ -377,10 +377,11 @@ async function installUpdateFixture(t, env, configuredPort = env.port) {
 			assert.equal(response.status, 202, await response.text())
 		},
 		async settled(status) {
-			for (let i = 0; i < 200; i++) {
+			const deadline = Date.now() + 12_000
+			while (Date.now() < deadline) {
 				const state = await fetch(endpoint).then(response => response.json()).catch(() => null)
 				if (state?.status === status) return state
-				await delay(10)
+				await delay(25)
 			}
 			assert.fail(`runtime did not reach ${status}`)
 		},

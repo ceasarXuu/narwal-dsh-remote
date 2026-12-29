@@ -15,6 +15,7 @@ export const ALLOWED_IPC_ACTIONS = new Set([
 	'system-wake',
 	'check-plugin-update',
 	'apply-plugin-update',
+	'release-standby',
 	'quit-daemon',
 ])
 

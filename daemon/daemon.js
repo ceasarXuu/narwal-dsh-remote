@@ -947,6 +947,13 @@ export class NarwalDaemon {
 			}
 		}
 
+		if (action === 'release-standby') {
+			this.launchCooldownUntil = Math.max(this.launchCooldownUntil, now + 15_000)
+			await this.stopStandby()
+			this.persistState()
+			return { ok: true, released: true }
+		}
+
 		if (action === 'quit-daemon') {
 			// Delay teardown slightly so the HTTP IPC response flushes cleanly first.
 			setImmediate(() => {
