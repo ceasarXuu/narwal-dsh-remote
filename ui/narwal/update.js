@@ -31,7 +31,7 @@ const ACTION_REASONS = {
 	integrity: 'updateActionSource',
 	'untrusted-archive': 'updateActionSource',
 	'download-failed': 'updateActionSource',
-	'too-large': 'updateActionSource',
+	'too-large': 'updateActionManual',
 	rejected: 'updateActionSource',
 	unavailable: 'updateActionSource',
 	/* 202 没能发出去、事务在启动前就放弃：这一版一次都没试过，重试有意义。 */

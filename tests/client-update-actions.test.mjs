@@ -452,3 +452,13 @@ test('a not-started switch keeps the actions enabled so the user can retry', asy
 		assert.equal(button.props.disabled, false, 'an aborted switch must leave the controls usable')
 	}
 })
+
+test('too-large errorCode maps to updateActionManual', async t => {
+	const { fetchImpl } = panelFetch(() => json({
+		...AVAILABLE, status: 'failed', errorCode: 'too-large',
+	}))
+	const view = await mount(t, fetchImpl)
+	const text = view.text()
+	assert.match(text, /updateActionManual/, 'too-large must direct the user to DSH Plugin Manager')
+	assert.doesNotMatch(text, /updateActionSource/, 'too-large must not say the update source is unavailable')
+})

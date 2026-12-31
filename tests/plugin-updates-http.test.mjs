@@ -271,3 +271,172 @@ test('an overlay release is ignored once the bootstrap format no longer matches'
 	const updates = createRuntimeUpdates(dir, '0.6.5', async () => new Response(''))
 	assert.deepEqual(updates.installed().releases, [], 'a format-1 release must not be loaded by the format-2 bootstrap')
 })
+
+test('stage() accepts a 5.2 MiB archive under the 16 MiB limit and rejects > 16 MiB as too-large without fallback', async t => {
+	const { randomBytes } = await import('node:crypto')
+	const { tarGz } = await import('./helpers/updates-fixtures.mjs')
+	const base = await buildRepoRelease({ version: '0.6.6' })
+	// Add an incompressible inert docs file so the compressed .tgz is ~5.2 MiB (> 4 MiB, < 16 MiB).
+	const bigArchive = tarGz([...base.files, ['docs/fixture-blob.bin', randomBytes(Math.ceil(5.2 * 1024 * 1024))]])
+	assert.ok(bigArchive.length > 5 * 1024 * 1024 && bigArchive.length < 16 * 1024 * 1024, `archive size was ${bigArchive.length}`)
+	const integrity = await sha512Integrity(bigArchive)
+	const tarball = 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.6.tgz'
+	const dir = await tempDir(t)
+	const updates = createRuntimeUpdates(dir, '0.6.5', async (url) => {
+		if (String(url) === 'https://registry.npmjs.org/narwal-dsh-remote/0.6.6') {
+			return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball, integrity } })
+		}
+		return new Response(bigArchive, { status: 200 })
+	})
+	const staged = await updates.stage('0.6.6')
+	assert.equal(staged.mode, 'overlay')
+	assert.equal(staged.version, '0.6.6')
+
+	const tooBigCalls = []
+	const overLimit = Buffer.alloc(16 * 1024 * 1024 + 1)
+	const overDir = await tempDir(t)
+	const overUpdates = createRuntimeUpdates(overDir, '0.6.5', async (url) => {
+		tooBigCalls.push(String(url))
+		if (String(url) === 'https://registry.npmjs.org/narwal-dsh-remote/0.6.6') {
+			return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball, integrity } })
+		}
+		return new Response(overLimit, { status: 200 })
+	})
+	const { stagingErrorCode } = await import('../update-policy.js')
+	await assert.rejects(overUpdates.stage('0.6.6'), (err) => {
+		assert.match(err.message, /exceeds size limit/)
+		assert.equal(err.code, 'too-large')
+		assert.equal(stagingErrorCode(err), 'too-large')
+		return true
+	})
+	assert.equal(tooBigCalls.some(url => url.includes('npmmirror')), false, 'must never fall back on too-large')
+})
+
+test('stage() falls back to registry.npmmirror.com with exact 302 cdn.npmmirror.com redirect on primary failure', async t => {
+	const release = await buildRepoRelease({ version: '0.6.6' })
+	const integrity = await sha512Integrity(release.archive)
+	const mirrorMeta = 'https://registry.npmmirror.com/narwal-dsh-remote/0.6.6'
+	const mirrorTarball = 'https://registry.npmmirror.com/narwal-dsh-remote/-/narwal-dsh-remote-0.6.6.tgz'
+	const cdnTarball = 'https://cdn.npmmirror.com/packages/narwal-dsh-remote/0.6.6/narwal-dsh-remote-0.6.6.tgz'
+
+	for (const primaryFailure of [
+		async () => { throw new TypeError('fetch failed') },
+		async () => new Response('service unavailable', { status: 503 }),
+	]) {
+		const calls = []
+		const dir = await tempDir(t)
+		const updates = createRuntimeUpdates(dir, '0.6.5', async (url, options) => {
+			const target = String(url)
+			calls.push({ url: target, redirect: options?.redirect })
+			if (target.startsWith('https://registry.npmjs.org/')) return primaryFailure()
+			if (target === mirrorMeta) {
+				return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball: mirrorTarball, integrity } })
+			}
+			if (target === mirrorTarball) {
+				return new Response(null, { status: 302, headers: { location: cdnTarball } })
+			}
+			if (target === cdnTarball) {
+				return new Response(release.archive, { status: 200 })
+			}
+			throw new Error(`unexpected url ${target}`)
+		})
+		const staged = await updates.stage('0.6.6')
+		assert.equal(staged.mode, 'overlay')
+		assert.equal(staged.version, '0.6.6')
+		assert.deepEqual(calls, [
+			{ url: 'https://registry.npmjs.org/narwal-dsh-remote/0.6.6', redirect: 'error' },
+			{ url: mirrorMeta, redirect: 'error' },
+			{ url: mirrorTarball, redirect: 'manual' },
+			{ url: cdnTarball, redirect: 'error' },
+		])
+	}
+})
+
+test('stage() rejects untrusted 302 redirects and second redirect hops from npmmirror without following', async t => {
+	const { stagingErrorCode } = await import('../update-policy.js')
+	const release = await buildRepoRelease({ version: '0.6.6' })
+	const integrity = await sha512Integrity(release.archive)
+	const mirrorMeta = 'https://registry.npmmirror.com/narwal-dsh-remote/0.6.6'
+	const mirrorTarball = 'https://registry.npmmirror.com/narwal-dsh-remote/-/narwal-dsh-remote-0.6.6.tgz'
+	const cdnTarball = 'https://cdn.npmmirror.com/packages/narwal-dsh-remote/0.6.6/narwal-dsh-remote-0.6.6.tgz'
+
+	for (const location of [
+		'https://evil.example/packages/narwal-dsh-remote/0.6.6/narwal-dsh-remote-0.6.6.tgz',
+		`${cdnTarball}?extra=1`,
+		'http://cdn.npmmirror.com/packages/narwal-dsh-remote/0.6.6/narwal-dsh-remote-0.6.6.tgz',
+		'',
+	]) {
+		const calls = []
+		const dir = await tempDir(t)
+		const updates = createRuntimeUpdates(dir, '0.6.5', async (url) => {
+			const target = String(url)
+			calls.push(target)
+			if (target.startsWith('https://registry.npmjs.org/')) return new Response('', { status: 503 })
+			if (target === mirrorMeta) {
+				return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball: mirrorTarball, integrity } })
+			}
+			if (target === mirrorTarball) {
+				return new Response(null, { status: 302, headers: location ? { location } : {} })
+			}
+			throw new Error(`must not follow untrusted redirect to ${target}`)
+		})
+		await assert.rejects(updates.stage('0.6.6'), (err) => {
+			assert.equal(err.code, 'untrusted-archive')
+			assert.equal(stagingErrorCode(err), 'untrusted-archive')
+			return true
+		})
+		assert.deepEqual(calls, [
+			'https://registry.npmjs.org/narwal-dsh-remote/0.6.6',
+			mirrorMeta,
+			mirrorTarball,
+		])
+	}
+
+	// Second redirect hop on cdn.npmmirror.com must also be rejected as untrusted-archive.
+	const dir = await tempDir(t)
+	const updates = createRuntimeUpdates(dir, '0.6.5', async (url) => {
+		const target = String(url)
+		if (target.startsWith('https://registry.npmjs.org/')) return new Response('', { status: 503 })
+		if (target === mirrorMeta) {
+			return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball: mirrorTarball, integrity } })
+		}
+		if (target === mirrorTarball) {
+			return new Response(null, { status: 302, headers: { location: cdnTarball } })
+		}
+		if (target === cdnTarball) {
+			return new Response(null, { status: 302, headers: { location: 'https://evil.example/second.tgz' } })
+		}
+		throw new Error(`unexpected ${target}`)
+	})
+	await assert.rejects(updates.stage('0.6.6'), (err) => {
+		assert.equal(err.code, 'untrusted-archive')
+		assert.equal(stagingErrorCode(err), 'untrusted-archive')
+		return true
+	})
+})
+
+test('stage() never falls back to npmmirror on integrity mismatch or untrusted metadata', async t => {
+	const release = await buildRepoRelease({ version: '0.6.6' })
+	const badIntegrity = await sha512Integrity(Buffer.from('wrong'))
+	const goodIntegrity = await sha512Integrity(release.archive)
+	const tarball = 'https://registry.npmjs.org/narwal-dsh-remote/-/narwal-dsh-remote-0.6.6.tgz'
+
+	const integrityCalls = []
+	const integrityUpdates = createRuntimeUpdates(await tempDir(t), '0.6.5', async (url) => {
+		integrityCalls.push(String(url))
+		if (String(url).endsWith('/0.6.6')) {
+			return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball, integrity: badIntegrity } })
+		}
+		return new Response(release.archive, { status: 200 })
+	})
+	await assert.rejects(integrityUpdates.stage('0.6.6'), /integrity/)
+	assert.equal(integrityCalls.some(url => url.includes('npmmirror')), false)
+
+	const metaCalls = []
+	const metaUpdates = createRuntimeUpdates(await tempDir(t), '0.6.5', async (url) => {
+		metaCalls.push(String(url))
+		return jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.6', dist: { tarball: 'https://evil.example/x.tgz', integrity: goodIntegrity } })
+	})
+	await assert.rejects(metaUpdates.stage('0.6.6'), /Untrusted/)
+	assert.equal(metaCalls.some(url => url.includes('npmmirror')), false)
+})

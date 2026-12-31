@@ -300,7 +300,10 @@ test('disabling an in-flight automatic check prevents its npm fallback', options
 		method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"action":"check"}',
 	})
 	assert.equal(manual.status, 200)
-	assert.match(outbound.at(-1), /registry\.npmjs\.org\/narwal-dsh-remote\/latest$/)
+	assert.deepEqual(outbound.slice(-2), [
+		'https://registry.npmjs.org/narwal-dsh-remote/latest',
+		'https://registry.npmmirror.com/narwal-dsh-remote/latest',
+	])
 })
 
 test('stopping the merged release reaps its live Chrome MCP subprocess', options, async t => {

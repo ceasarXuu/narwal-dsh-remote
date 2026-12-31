@@ -5,11 +5,18 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
 const PACKAGE = 'narwal-dsh-remote'
-const REGISTRY = 'https://registry.npmjs.org'
+const REGISTRIES = Object.freeze([
+	'https://registry.npmjs.org',
+	'https://registry.npmmirror.com',
+])
+const NPMMIRROR_REGISTRY = 'https://registry.npmmirror.com'
+const NPMMIRROR_CDN = 'https://cdn.npmmirror.com'
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const NON_FALLBACK_CODES = new Set(['integrity', 'too-large', 'untrusted-archive'])
 /** 格式 3 以桥与 Maid 一同起停为契约，格式 1/2 的缓存必须经整包引导替换。 */
 export const RUNTIME_FORMAT = 3
 const ENTRY = 'impl.js'
-const ARCHIVE_LIMIT = 4 * 1024 * 1024
+const ARCHIVE_LIMIT = 16 * 1024 * 1024
 const VERSION = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/
 const DIGEST = /^[0-9a-f]{128}$/
 /** 引导指纹：`bootstrapFingerprint()` 的 sha256 hex。 */
@@ -170,9 +177,34 @@ export function newerVersion(candidate, current) {
 	return false
 }
 
-async function download(fetcher, url, limit, timeout) {
-	const response = await fetcher(url, { redirect: 'error', signal: AbortSignal.timeout(timeout) })
-	if (!response.ok || !response.body) throw new Error(`Runtime download failed (${response.status})`)
+async function download(fetcher, url, limit, timeout, options = {}) {
+	const allowedRedirectUrl = typeof options.allowedRedirectUrl === 'string' ? options.allowedRedirectUrl : null
+	let response = await fetcher(url, {
+		redirect: allowedRedirectUrl ? 'manual' : 'error',
+		signal: AbortSignal.timeout(timeout),
+	})
+	if (allowedRedirectUrl && REDIRECT_STATUSES.has(response?.status)) {
+		const location = response.headers?.get?.('location')
+		void response.body?.cancel?.().catch(() => {})
+		let target
+		try {
+			target = location ? new URL(location, url).toString() : null
+		} catch {
+			target = null
+		}
+		if (target !== allowedRedirectUrl) {
+			throw Object.assign(new Error('Untrusted Narwal runtime package redirect'), { code: 'untrusted-archive' })
+		}
+		response = await fetcher(target, { redirect: 'error', signal: AbortSignal.timeout(timeout) })
+		if (REDIRECT_STATUSES.has(response?.status)) {
+			void response.body?.cancel?.().catch(() => {})
+			throw Object.assign(new Error('Untrusted Narwal runtime package redirect'), { code: 'untrusted-archive' })
+		}
+	}
+	if (!response?.ok || !response.body) {
+		void response?.body?.cancel?.().catch(() => {})
+		throw new Error(`Runtime download failed (${response?.status ?? 'no-response'})`)
+	}
 	let size = 0
 	const chunks = []
 	const reader = response.body.getReader()
@@ -181,7 +213,7 @@ async function download(fetcher, url, limit, timeout) {
 			const { done, value } = await reader.read()
 			if (done) return Buffer.concat(chunks, size)
 			size += value.length
-			if (size > limit) throw new Error('Narwal runtime download exceeds size limit')
+			if (size > limit) throw Object.assign(new Error('Narwal runtime download exceeds size limit'), { code: 'too-large' })
 			chunks.push(value)
 		}
 	} finally {
@@ -383,16 +415,45 @@ export function createRuntimeUpdates(directory, bundledVersion, fetcher = fetch,
 		 */
 		async stage(version, rejectedVersion) {
 			if (!VERSION.test(String(version)) || version === rejectedVersion || !newerVersion(version, bundledVersion)) return null
-			const metadataUrl = `${REGISTRY}/${PACKAGE}/${version}`
-			const metadata = JSON.parse(await download(fetcher, metadataUrl, 256 * 1024, 10_000))
-			const url = `${REGISTRY}/${PACKAGE}/-/${PACKAGE}-${version}.tgz`
-			const integrity = typeof metadata.dist?.integrity === 'string' && metadata.dist.integrity.match(INTEGRITY)
-			if (metadata.name !== PACKAGE || metadata.version !== version || metadata.dist?.tarball !== url || !integrity) {
-				throw new Error('Untrusted Narwal runtime package metadata')
+			let primaryError = null
+			let archive = null
+			let digest = null
+			for (const reg of REGISTRIES) {
+				const metadataUrl = `${reg}/${PACKAGE}/${version}`
+				let metadataText
+				try {
+					metadataText = await download(fetcher, metadataUrl, 256 * 1024, 10_000)
+				} catch (error) {
+					if (NON_FALLBACK_CODES.has(error?.code)) throw error
+					primaryError ??= error
+					continue
+				}
+				const metadata = JSON.parse(metadataText)
+				const url = `${reg}/${PACKAGE}/-/${PACKAGE}-${version}.tgz`
+				const integrity = typeof metadata.dist?.integrity === 'string' && metadata.dist.integrity.match(INTEGRITY)
+				if (metadata.name !== PACKAGE || metadata.version !== version || metadata.dist?.tarball !== url || !integrity) {
+					throw Object.assign(new Error('Untrusted Narwal runtime package metadata'), { code: 'untrusted-archive' })
+				}
+				const downloadOptions = reg === NPMMIRROR_REGISTRY
+					? { allowedRedirectUrl: `${NPMMIRROR_CDN}/packages/${PACKAGE}/${version}/${PACKAGE}-${version}.tgz` }
+					: undefined
+				let candidate
+				try {
+					candidate = await download(fetcher, url, ARCHIVE_LIMIT, 20_000, downloadOptions)
+				} catch (error) {
+					if (NON_FALLBACK_CODES.has(error?.code)) throw error
+					primaryError ??= error
+					continue
+				}
+				const candidateDigest = createHash('sha512').update(candidate).digest()
+				if (candidateDigest.toString('base64') !== integrity[1]) {
+					throw Object.assign(new Error('Narwal runtime integrity check failed'), { code: 'integrity' })
+				}
+				archive = candidate
+				digest = candidateDigest
+				break
 			}
-			const archive = await download(fetcher, url, ARCHIVE_LIMIT, 20_000)
-			const digest = createHash('sha512').update(archive).digest()
-			if (digest.toString('base64') !== integrity[1]) throw new Error('Narwal runtime integrity check failed')
+			if (!archive || !digest) throw primaryError ?? new Error('Runtime download failed')
 			const files = readArchive(archive)
 			const classified = classifyRelease(files, readInstalled, version)
 			if (classified.mode === 'bundle') return { mode: 'bundle', version }

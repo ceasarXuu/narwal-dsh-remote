@@ -137,6 +137,7 @@ export function stagingErrorCode(error) {
 	 * 交给已有的 `state-unwritable` 文案，绝不能落进 `download-failed` 误导排障。
 	 */
 	if (error?.code === 'release-unwritable' || error?.code === 'runtime-marker-unwritable') return 'state-unwritable'
+	if (error?.code === 'untrusted-archive') return 'untrusted-archive'
 	const message = String(error?.message ?? '')
 	if (/integrity/i.test(message)) return 'integrity'
 	if (/metadata|Unexpected|version mismatch|Incomplete|Invalid/i.test(message)) return 'untrusted-archive'

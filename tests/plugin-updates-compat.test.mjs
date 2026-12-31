@@ -162,7 +162,7 @@ test('a timeout is a network failure, not an empty result', async t => {
 	assert.deepEqual(await compatFor(t, dir, fetcher).resolve('0.6.4'), { source: 'npm-latest', status: 'unavailable', version: null })
 })
 
-test('the table request is bounded: 3s timeout, redirects refused, 64 KiB limit', async t => {
+test('the table request is bounded: 8s timeout, redirects refused, 64 KiB limit', async t => {
 	const dir = await tempDir(t)
 	const seen = []
 	const { fetcher } = scriptedFetch([(url, options) => {
@@ -264,4 +264,44 @@ test('a cache whose compatible list loses its latest after canonicalisation is r
 	const { fetcher, calls } = scriptedFetch([table({ latest: '0.6.5', compatible: ['0.6.5'] })])
 	assert.equal((await compatFor(t, dir, fetcher).resolve('0.6.4')).version, '0.6.5')
 	assert.equal(calls.length, 1, 'a cache with no valid compatible entry must be ignored')
+})
+
+test('npmLatest falls back to registry.npmmirror.com on network, HTTP, timeout, and invalid JSON errors', async t => {
+	const cases = [
+		{ name: 'network', fail: async () => { throw new TypeError('fetch failed') } },
+		{ name: 'http-502', fail: new Response('', { status: 502 }) },
+		{ name: 'timeout', fail: async () => { throw new DOMException('The operation was aborted', 'TimeoutError') } },
+		{ name: 'invalid-json', fail: new Response('{bad json', { status: 200, headers: { 'content-type': 'application/json' } }) },
+	]
+	for (const { name, fail } of cases) {
+		const dir = await tempDir(t)
+		const { fetcher, calls } = scriptedFetch([
+			new Response('', { status: 503 }),
+			fail,
+			jsonResponse({ name: 'narwal-dsh-remote', version: '0.6.7' }),
+		])
+		const answer = await compatFor(t, dir, fetcher).resolve('0.6.5')
+		assert.deepEqual(answer, { source: 'npm-latest', status: 'available', version: '0.6.7' }, name)
+		assert.equal(calls[1].url, 'https://registry.npmjs.org/narwal-dsh-remote/latest', name)
+		assert.equal(calls[2].url, 'https://registry.npmmirror.com/narwal-dsh-remote/latest', name)
+		assert.equal(calls[2].options.redirect, 'error', name)
+	}
+})
+
+test('npmLatest still enforces package name and canonical version on npmmirror fallback', async t => {
+	const dir = await tempDir(t)
+	const { fetcher } = scriptedFetch([
+		new Response('', { status: 503 }),
+		async () => { throw new TypeError('fetch failed') },
+		jsonResponse({ name: 'other-pkg', version: '0.6.7' }),
+	])
+	assert.deepEqual(await compatFor(t, dir, fetcher).resolve('0.6.5'), { source: 'npm-latest', status: 'unavailable', version: null })
+
+	const preDir = await tempDir(t)
+	const pre = scriptedFetch([
+		new Response('', { status: 503 }),
+		async () => { throw new TypeError('fetch failed') },
+		jsonResponse({ name: 'narwal-dsh-remote', version: '0.7.0-alpha.1' }),
+	])
+	assert.deepEqual(await compatFor(t, preDir, pre.fetcher).resolve('0.6.5'), { source: 'npm-latest', status: 'unavailable', version: null })
 })

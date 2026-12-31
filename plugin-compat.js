@@ -16,14 +16,17 @@ export const COMPAT_FORMAT = 1
 /** 表超过 6 小时就重新验证；验证失败时旧表仍然可用，不回退 npm。 */
 export const COMPAT_TTL = 6 * 60 * 60_000
 
-const REGISTRY = 'https://registry.npmjs.org'
+const REGISTRIES = Object.freeze([
+	'https://registry.npmjs.org',
+	'https://registry.npmmirror.com',
+])
 const CACHE_FILE = 'compat-cache.json'
 const CACHE_VERSION = 1
 const TABLE_LIMIT = 64 * 1024
 const NPM_LIMIT = 256 * 1024
 /** 一张表的容量上限：条目数与被改坏的兼容列表都不能无限膨胀。 */
 const ENTRY_LIMIT = 200
-const TABLE_TIMEOUT = 3_000
+const TABLE_TIMEOUT = 8_000
 const NPM_TIMEOUT = 10_000
 /** 规范 X.Y.Z：不接受 `v` 前缀、范围、预发布与构建元数据。 */
 const VERSION = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/
@@ -186,16 +189,26 @@ export function createCompatClient(options = {}) {
 		return { kind: 'table', plugins, etag: typeof header === 'string' && header ? header : undefined }
 	}
 
-	async function npmLatest(currentVersion) {
-		let metadata
-		try {
-			const response = await fetcher(`${REGISTRY}/${name}/latest`, {
-				redirect: 'error', headers: { accept: 'application/json' },
-				signal: AbortSignal.timeout(NPM_TIMEOUT),
-			})
-			if (!response.ok) return { source: 'npm-latest', status: 'unavailable', version: null }
-			metadata = JSON.parse(await readBody(response, NPM_LIMIT))
-		} catch { return { source: 'npm-latest', status: 'unavailable', version: null } }
+	async function npmLatest(currentVersion, allowNetwork = () => true) {
+		let metadata = null
+		for (const registry of REGISTRIES) {
+			if (!allowNetwork()) return null
+			try {
+				const response = await fetcher(`${registry}/${name}/latest`, {
+					redirect: 'error', headers: { accept: 'application/json' },
+					signal: AbortSignal.timeout(NPM_TIMEOUT),
+				})
+				if (!response?.ok) {
+					void response?.body?.cancel?.().catch(() => {})
+					continue
+				}
+				metadata = JSON.parse(await readBody(response, NPM_LIMIT))
+				break
+			} catch {
+				continue
+			}
+		}
+		if (!metadata) return { source: 'npm-latest', status: 'unavailable', version: null }
 		/* 即使走到 npm，也只认稳定版与同名包：不拿 dist-tags 的猜测当候选。 */
 		const version = canonicalVersion(metadata?.version)
 		if (metadata?.name !== name || !version) return { source: 'npm-latest', status: 'unavailable', version: null }
@@ -247,7 +260,7 @@ export function createCompatClient(options = {}) {
 				return { source: 'compat-table', status: 'available', version: entry.latest }
 			}
 			// A scheduled check can be disabled while the table request is in flight.
-			return allowNetwork() ? npmLatest(currentVersion) : null
+			return allowNetwork() ? npmLatest(currentVersion, allowNetwork) : null
 		},
 	}
 }
