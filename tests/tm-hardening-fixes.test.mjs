@@ -28,6 +28,8 @@ import { chargeTerminalRelay, flushTerminalRelayMeters } from '../relay-billing-
 import { createRemoteTerminalManager } from '../remote-terminal.js'
 import { listDesktopDirectory } from '../workspace-fs.js'
 
+const FUTURE_ISO = new Date(Date.now() + 30 * 86_400_000).toISOString()
+
 const PAIR = '1'.repeat(32)
 const PHONE = '9'.repeat(64)
 const ACCOUNT = 'a'.repeat(64)
@@ -1494,9 +1496,9 @@ test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-
 				relayDesktopId: 'desk_1',
 				entitlement: {
 					userId: 'user_us', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
@@ -1583,7 +1585,7 @@ test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-
 		http: {
 			billingReserve: async () => ({
 				reservationId: 'a'.repeat(32), grantedBytes: 2 * 1024 * 1024,
-				usedBytes: 0, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+				usedBytes: 0, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 			}),
 			billingSettle: async ({ watermark }) => {
 				if (!settle429Triggered) {
@@ -1595,7 +1597,7 @@ test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-
 				}
 				settleWatermarks.push(watermark)
 				return {
-					usedBytes: watermark, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+					usedBytes: watermark, limitBytes: 10 * 1024 * 1024, windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 				}
 			},
 		},
@@ -1604,9 +1606,9 @@ test('Round 7 plugin fixes: R7-01 local registration bypasses blocked queue, R7-
 	r7Billing.beginConnection(pairB, { routeId: routeB, connectionGen: 1 })
 	r7Billing.bind(pairB, {
 		userId: 'user_us', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
-		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: FUTURE_ISO, threshold: 0 },
 	}, { routeId: routeB, connectionGen: 1 })
 
 	const drainUpload = async ({ data }) => {
@@ -1739,9 +1741,9 @@ test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-
 				relayDesktopId: 'desk_1',
 				entitlement: {
 					userId: 'user_gl', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
@@ -1817,7 +1819,7 @@ test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-
 				res.end(JSON.stringify({
 					reservationId: 'e'.repeat(32), grantedBytes: body.bytes,
 					usedBytes: settledTotal, limitBytes: 10 * 1024 * 1024,
-					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+					windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 				}))
 				return
 			}
@@ -1827,7 +1829,7 @@ test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-
 				res.writeHead(200, { 'content-type': 'application/json' })
 				res.end(JSON.stringify({
 					usedBytes: settledTotal, limitBytes: 10 * 1024 * 1024,
-					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+					windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 				}))
 				return
 			}
@@ -1859,9 +1861,9 @@ test('Round 8 plugin fixes: R8-01/A1 commercial no pre-bind & overlapping cross-
 	realBilling.beginConnection(pairB, { routeId: routeB, connectionGen: 1 })
 	realBilling.bind(pairB, {
 		userId: 'user_gl', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['desk_1'],
-		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 10 * 1024 * 1024, resetsAt: FUTURE_ISO, threshold: 0 },
 	}, { routeId: routeB, connectionGen: 1 })
 	t.after(() => realBilling.close())
 
@@ -1942,9 +1944,9 @@ test('R9-02/R9-03/R9-C-01/R9-A-P2-01: 0.6.5 Wi-Fi migration enablement, low-quot
 
 	const makeEntitlement = () => ({
 		userId: 'user_r903', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_r903'],
-		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 	})
 	let nextRouteIdx = 0
 	const routeIds = ['e5'.repeat(16), 'e6'.repeat(16)]
@@ -2189,9 +2191,9 @@ test('R10-C-01/R10-02: realistic 0.6.5 default-off migration recovery & shared-a
 	const nextIds = ['e1'.repeat(16), 'e3'.repeat(16)]
 	const makeEnt = () => ({
 		userId: 'user_r10c01', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 3, allowedHostIds: ['desk_r10'],
-		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 	})
 	const routeDeps = {
 		controller,
@@ -2397,9 +2399,9 @@ test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves 
 				userId: 'user_opt', relayDesktopId: 'desk_opt',
 				entitlement: {
 					userId: 'user_opt', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_opt'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
@@ -2432,7 +2434,7 @@ test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves 
 				res.writeHead(200, { 'content-type': 'application/json' })
 				res.end(JSON.stringify({
 					reservationId: body.opId, grantedBytes: granted, usedBytes: permUsed, limitBytes: totalLimit,
-					windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+					windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 				}))
 				return
 			}
@@ -2447,7 +2449,7 @@ test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves 
 				res.writeHead(200, { 'content-type': 'application/json' })
 				res.end(JSON.stringify({
 					usedBytes: permUsed, limitBytes: totalLimit, windowId: '2026-12',
-					resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1,
+					resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1,
 				}))
 				return
 			}
@@ -2464,9 +2466,9 @@ test('R11-01/R11-C-01/R11-02: boot recovers stuck cached 0.6.6 route, preserves 
 	t.after(() => realBilling.close())
 	const makeSnap = () => ({
 		userId: 'user_r1102', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 2, allowedHostIds: ['desk_11'],
-		usage: { windowId: '2026-12', usedBytes: permUsed, limitBytes: totalLimit, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: permUsed, limitBytes: totalLimit, resetsAt: FUTURE_ISO, threshold: 0 },
 	})
 	for (const [p, r] of [[p1, r1], [p2, r2]]) {
 		realBilling.beginConnection(p, { routeId: r, connectionGen: 1 })
@@ -2578,7 +2580,7 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 	const dialedFree = []
 	const freeRelay = {
 		access: storeFree,
-		http: { fetchEntitlement: async () => ({ entitlement: { userId: 'u_free', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2, entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_free'], usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 } } }) },
+		http: { fetchEntitlement: async () => ({ entitlement: { userId: 'u_free', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2, entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_free'], usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 } } }) },
 		pairings: { paired: id => (id === pFree ? { id: pFree, phoneKey: kFree } : null) },
 		bridge: { store: { getDesktopId: () => 'd_free' }, localWeb: { revoke() {} } },
 		startDialer: rec => dialedFree.push(rec.id),
@@ -2588,9 +2590,9 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 	freeBilling.beginConnection(pFree, { routeId: rFree, connectionGen: 1 })
 	freeBilling.bind(pFree, {
 		userId: 'u_free', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 2,
-		entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+		entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 		canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_free'],
-		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+		usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 	}, { routeId: rFree, connectionGen: 1 })
 	for (let i = 0; i < 40 && dialedFree.length === 0; i += 1) await new Promise(r => setTimeout(r, 10))
 	await freeBilling.flushLifecycle(pFree)
@@ -2634,9 +2636,9 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 				userId: 'u_opt', relayDesktopId: 'd_opt',
 				entitlement: {
 					userId: 'u_opt', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_opt'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
@@ -2673,14 +2675,14 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 				}
 				held3.set(b.opId, { granted, wm: 0 })
 				res.writeHead(200, { 'content-type': 'application/json' })
-				res.end(JSON.stringify({ reservationId: b.opId, grantedBytes: granted, usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1 }))
+				res.end(JSON.stringify({ reservationId: b.opId, grantedBytes: granted, usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1 }))
 				return
 			}
 			if (req.url === '/v3/billing/usage/settle') {
 				const r = held3.get(b.opId)
 				if (r) { used3 += Math.max(0, (b.watermark ?? 0) - r.wm); r.wm = b.watermark ?? 0; if (b.final) held3.delete(b.opId) }
 				res.writeHead(200, { 'content-type': 'application/json' })
-				res.end(JSON.stringify({ usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: '2027-01-01T00:00:00Z', threshold: 0, entitlementRevision: 1 }))
+				res.end(JSON.stringify({ usedBytes: used3, limitBytes: limit128, windowId: '2026-12', resetsAt: FUTURE_ISO, threshold: 0, entitlementRevision: 1 }))
 				return
 			}
 			res.writeHead(404).end()
@@ -2694,7 +2696,7 @@ test('R12-01/R12-02/R12-03/R12-04: genuine 0.6.6 unconfigured/paused recovery, l
 		credentials: p => ({ origin: srv3Origin, routeId: p, desktopToken: 'f8'.repeat(32) }),
 	})
 	t.after(() => billing3.close())
-	const snap3 = () => ({ userId: 'u_shared3', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1, entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 3, allowedHostIds: ['d_3'], usage: { windowId: '2026-12', usedBytes: used3, limitBytes: limit128, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 } })
+	const snap3 = () => ({ userId: 'u_shared3', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1, entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null, canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 3, allowedHostIds: ['d_3'], usage: { windowId: '2026-12', usedBytes: used3, limitBytes: limit128, resetsAt: FUTURE_ISO, threshold: 0 } })
 	for (const p of [pA, pB, pC]) {
 		billing3.beginConnection(p, { routeId: p, connectionGen: 1 })
 		billing3.bind(p, snap3(), { routeId: p, connectionGen: 1 })
@@ -2794,9 +2796,9 @@ test('R13-01/R13-02/R13-04: 0.6.5 migrated desktop enables new paying phones, se
 				userId: 'u_mig', relayDesktopId: 'd_mig',
 				entitlement: {
 					userId: 'u_mig', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_mig'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
@@ -2841,9 +2843,9 @@ test('R13-01/R13-02/R13-04: 0.6.5 migrated desktop enables new paying phones, se
 				userId: 'u_exp', relayDesktopId: 'd_exp',
 				entitlement: {
 					userId: 'u_exp', plan: 'plus', subscriptionState: 'ACTIVE', entitlementRevision: 1,
-					entitlementEndsAt: '2027-01-01T00:00:00Z', willRenew: true, nextPlan: null,
+					entitlementEndsAt: FUTURE_ISO, willRenew: true, nextPlan: null,
 					canRelay: true, canRelayLocalWeb: true, maxPairedHosts: 1, allowedHostIds: ['d_exp'],
-					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: '2027-01-01T00:00:00Z', threshold: 0 },
+					usage: { windowId: '2026-12', usedBytes: 0, limitBytes: 1_000_000, resetsAt: FUTURE_ISO, threshold: 0 },
 				},
 			}),
 		},
