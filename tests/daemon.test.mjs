@@ -1765,3 +1765,104 @@ test('NarwalDaemon: Electron multi-process plugin-dispose marker suppresses auto
 	const decisionCrash = await daemon.tick()
 	assert.equal(decisionCrash.action, 'schedule-restart', 'unrelated stale marker must still allow crash recovery')
 })
+
+test('dsh-launcher: win32 probeDshProcess prefers Electron main PID over status.json host and helper subprocesses', async t => {
+	const dir = makeTempDir(t, 'narwal-win-probe-')
+	const statusFile = join(dir, 'status.json')
+	writeFileSync(statusFile, JSON.stringify({ ok: true, pid: 8068 }))
+	const cmdlines = {
+		'11476': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" C:\\pkg\\narwal-dsh-remote\\daemon\\cli.js start --foreground',
+		'8068': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" --expose-internals D:\\DeepSeekHarness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js',
+		'33140': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" --type=gpu-process',
+		'2152': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" --type=renderer',
+		'16636': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe"',
+	}
+	const probed = await probeDshProcess({
+		platform: 'win32',
+		statusFile,
+		expectedPid: 8068,
+		selfPid: 11476,
+		isPidAlive: () => true,
+		pidVerifyCache: new Map(),
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'tasklist') {
+				return {
+					stdout: [
+						'"DeepSeek Harness.exe","11476","Console","1","80,000 K"',
+						'"DeepSeek Harness.exe","33140","Console","1","90,000 K"',
+						'"DeepSeek Harness.exe","8068","Console","1","120,000 K"',
+						'"DeepSeek Harness.exe","2152","Console","1","110,000 K"',
+						'"DeepSeek Harness.exe","16636","Console","1","250,000 K"',
+					].join('\r\n'),
+				}
+			}
+			if (cmd.endsWith('narwal-tray-win32.exe') && args.includes('--pid-cmdline')) {
+				const pid = args[args.indexOf('--pid') + 1]
+				return { stdout: JSON.stringify({ ok: true, commandLine: cmdlines[pid] || '' }) + '\r\n' }
+			}
+			return { stdout: '' }
+		}),
+	})
+	assert.equal(probed.running, true)
+	assert.equal(probed.pid, 16636, 'must resolve Electron main process rather than dsh-desktop-host or helper subprocess')
+	assert.equal(probed.source, 'tasklist')
+})
+
+test('dsh-launcher: win32 stopDsh closes Electron main PID, waits for host subprocess, force-stops lingerers, and never kills daemon', async () => {
+	const alive = new Set([11476, 16636, 8068, 2152])
+	const stopCalls = []
+	const cmdlines = {
+		'11476': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" C:\\pkg\\narwal-dsh-remote\\daemon\\cli.js start --foreground',
+		'8068': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" --expose-internals D:\\DeepSeekHarness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js',
+		'2152': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe" --type=renderer',
+		'16636': '"D:\\DeepSeekHarness\\DeepSeek Harness.exe"',
+	}
+	const res = await stopDsh({
+		platform: 'win32',
+		pid: 8068,
+		selfPid: 11476,
+		timeoutMs: 300,
+		exists: () => true,
+		isPidAlive: p => alive.has(p),
+		runExecFile: mockExecFile([], (cmd, args) => {
+			if (cmd === 'tasklist') {
+				return {
+					stdout: [
+						'"DeepSeek Harness.exe","11476","Console","1","80,000 K"',
+						'"DeepSeek Harness.exe","8068","Console","1","120,000 K"',
+						'"DeepSeek Harness.exe","2152","Console","1","110,000 K"',
+						'"DeepSeek Harness.exe","16636","Console","1","250,000 K"',
+					].join('\r\n'),
+				}
+			}
+			if (cmd.endsWith('narwal-tray-win32.exe') && args.includes('--pid-cmdline')) {
+				const pid = args[args.indexOf('--pid') + 1]
+				return { stdout: JSON.stringify({ ok: true, commandLine: cmdlines[pid] || '' }) + '\r\n' }
+			}
+			if (cmd.endsWith('narwal-tray-win32.exe') && args.includes('--stop-process')) {
+				stopCalls.push(args.slice())
+				assert.equal(args.includes('--name'), false, 'must never use --name on win32 when PIDs are known')
+				const pid = Number(args[args.indexOf('--pid') + 1])
+				assert.notEqual(pid, 11476, 'must never kill daemon PID')
+				const force = args.includes('--force')
+				if (pid === 16636) {
+					alive.delete(16636)
+					alive.delete(2152)
+				}
+				if (force && pid === 8068) {
+					alive.delete(8068)
+				}
+				return { stdout: JSON.stringify({ ok: true, count: 1 }) + '\r\n' }
+			}
+			return { stdout: '' }
+		}),
+	})
+	assert.equal(res.ok, true)
+	assert.equal(res.forcedKill, true)
+	assert.equal(alive.has(11476), true, 'daemon must remain alive')
+	assert.equal(alive.has(16636), false)
+	assert.equal(alive.has(8068), false)
+	assert.equal(alive.has(2152), false)
+	assert.ok(stopCalls.some(a => a.includes('--pid') && a.includes('16636') && !a.includes('--force')), 'must gracefully close Electron main PID first')
+	assert.ok(stopCalls.some(a => a.includes('--pid') && a.includes('8068') && a.includes('--force')), 'must force-stop lingering non-daemon subprocess')
+})

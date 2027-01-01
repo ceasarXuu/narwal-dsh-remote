@@ -336,6 +336,68 @@ function execFileAsync(runExecFile, cmd, args, options = {}) {
 
 const WIN_NATIVE_HELPER = fileURLToPath(new URL('./bin/narwal-tray-win32.exe', import.meta.url))
 const DAEMON_CMD_PATTERN = /narwal-dsh-remote|narwal-tray-linux|appimagelauncher|daemon[\\/](?:daemon|cli)\.js/i
+const WIN_DSH_SUBPROCESS_PATTERN = /--type=(?:renderer|gpu-process|utility|zygote|crashpad-handler|broker|ppapi)\b|dsh-desktop-host|dsh-subprocess-local/i
+
+async function readWin32PidCommandLine(pid, { runExecFile = execFile, exists = existsSync } = {}) {
+	if (exists(WIN_NATIVE_HELPER)) {
+		const res = await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--pid-cmdline', '--pid', String(pid)])
+		try {
+			const parsed = JSON.parse(res.stdout)
+			return String(parsed?.commandLine ?? '')
+		} catch {
+			return ''
+		}
+	}
+	const { stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
+		'-NoProfile',
+		'-NonInteractive',
+		'-Command',
+		`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+	])
+	return stdout
+}
+
+async function listWin32DshProcesses({
+	selfPid = process.pid,
+	runExecFile = execFile,
+	exists = existsSync,
+	inspectPid = null,
+} = {}) {
+	const { stdout } = await execFileAsync(
+		runExecFile,
+		'tasklist',
+		['/FI', 'IMAGENAME eq DeepSeek Harness.exe', '/FO', 'CSV', '/NH'],
+	)
+	const mainPids = []
+	const subPids = []
+	const seen = new Set()
+	for (const line of stdout.split(/\r?\n/)) {
+		if (!/DeepSeek Harness\.exe/i.test(line)) continue
+		const match = line.match(/"[^"]+","(\d+)"/)
+		const pid = match ? Number(match[1]) : null
+		if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid || seen.has(pid)) continue
+		seen.add(pid)
+		let info
+		if (typeof inspectPid === 'function') {
+			info = await inspectPid(pid)
+		} else {
+			let cmdline = ''
+			try {
+				cmdline = await readWin32PidCommandLine(pid, { runExecFile, exists })
+			} catch {
+				cmdline = ''
+			}
+			info = {
+				isDaemon: DAEMON_CMD_PATTERN.test(cmdline),
+				isSubprocess: WIN_DSH_SUBPROCESS_PATTERN.test(cmdline),
+			}
+		}
+		if (info.isDaemon) continue
+		if (info.isSubprocess) subPids.push(pid)
+		else mainPids.push(pid)
+	}
+	return { mainPids, subPids }
+}
 
 export function sanitizeGuiLaunchEnv(env = process.env, {
 	platform = process.platform,
@@ -427,51 +489,46 @@ export async function probeDshProcess({
 		return alive
 	}
 
-	const isDaemonCommandLine = async (pid) => {
-		if (!Number.isInteger(pid) || pid <= 0) return false
+	const inspectPidCommandLine = async (pid) => {
+		if (!Number.isInteger(pid) || pid <= 0) return { isDaemon: false, isSubprocess: false }
 		if (pidVerifyCache) {
 			const cached = pidVerifyCache.get(pid)
 			if (cached && cached.platform === platform && (now - cached.verifiedAt) < pidVerifyCacheTtlMs) {
-				return cached.isDaemon
+				return {
+					isDaemon: Boolean(cached.isDaemon),
+					isSubprocess: Boolean(cached.isSubprocess),
+				}
 			}
 		}
 		try {
 			let stdout = ''
 			if (platform === 'win32') {
-				if (existsSync(WIN_NATIVE_HELPER)) {
-					const res = await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--pid-cmdline', '--pid', String(pid)])
-					try {
-						const parsed = JSON.parse(res.stdout)
-						stdout = String(parsed?.commandLine ?? '')
-					} catch {
-						stdout = ''
-					}
-				} else {
-					({ stdout } = await execFileAsync(runExecFile, 'powershell.exe', [
-						'-NoProfile',
-						'-NonInteractive',
-						'-Command',
-						`(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
-					]))
-				}
+				stdout = await readWin32PidCommandLine(pid, { runExecFile })
 			} else {
 				({ stdout } = await execFileAsync(runExecFile, 'ps', ['-p', String(pid), '-o', 'args=']))
 			}
 			const isDaemon = DAEMON_CMD_PATTERN.test(stdout)
+			const isSubprocess = platform === 'win32' ? WIN_DSH_SUBPROCESS_PATTERN.test(stdout) : false
 			if (pidVerifyCache) {
 				pruneVerifyCache()
-				pidVerifyCache.set(pid, { platform, isDaemon, verifiedAt: now })
+				pidVerifyCache.set(pid, { platform, isDaemon, isSubprocess, verifiedAt: now })
 			}
-			return isDaemon
+			return { isDaemon, isSubprocess }
 		} catch {
-			return false
+			return { isDaemon: false, isSubprocess: false }
 		}
 	}
 
+	let winFallbackSubprocess = null
+
 	// 1. Fast path: previously tracked PID (also guard against PID reuse by an Electron daemon).
 	if (typeof expectedPid === 'number' && isCandidate(expectedPid) && checkAliveAndTrackCache(expectedPid)) {
-		if (!(await isDaemonCommandLine(expectedPid))) {
-			return { running: true, pid: expectedPid, source: 'tracked-pid' }
+		const info = await inspectPidCommandLine(expectedPid)
+		if (!info.isDaemon) {
+			if (platform !== 'win32' || !info.isSubprocess) {
+				return { running: true, pid: expectedPid, source: 'tracked-pid' }
+			}
+			winFallbackSubprocess = { pid: expectedPid, source: 'tracked-pid' }
 		}
 	}
 
@@ -479,28 +536,36 @@ export async function probeDshProcess({
 	if (statusFile) {
 		const status = readJsonSafe(statusFile)
 		const statusPid = Number(status?.pid)
-		if (isCandidate(statusPid) && checkAliveAndTrackCache(statusPid) && !(await isDaemonCommandLine(statusPid))) {
-			if (platform === 'linux') {
-				let cursor = statusPid
-				for (let hop = 0; hop < 4; hop += 1) {
-					const info = readLinuxProcStatInfo(procDir, cursor, readFile)
-					if (!info || !isCandidate(info.ppid)) break
-					const parentInfo = readLinuxProcStatInfo(procDir, info.ppid, readFile)
-					if (!parentInfo || parentInfo.state === 'Z') break
-					const parentArgv = readLinuxProcArgv(procDir, info.ppid, readFile)
-					if (
-						parentArgv.length > 0
-						&& !DAEMON_CMD_PATTERN.test(parentArgv.join(' '))
-						&& !parentArgv.some(arg => ELECTRON_SUBPROCESS_FLAG_RE.test(arg))
-						&& LINUX_DSH_BASENAME_RE.test(posix.basename(parentArgv[0]))
-						&& checkAliveAndTrackCache(info.ppid)
-					) {
-						return { running: true, pid: info.ppid, source: 'status-json-parent' }
+		if (isCandidate(statusPid) && checkAliveAndTrackCache(statusPid)) {
+			const info = await inspectPidCommandLine(statusPid)
+			if (!info.isDaemon) {
+				if (platform === 'linux') {
+					let cursor = statusPid
+					for (let hop = 0; hop < 4; hop += 1) {
+						const statInfo = readLinuxProcStatInfo(procDir, cursor, readFile)
+						if (!statInfo || !isCandidate(statInfo.ppid)) break
+						const parentInfo = readLinuxProcStatInfo(procDir, statInfo.ppid, readFile)
+						if (!parentInfo || parentInfo.state === 'Z') break
+						const parentArgv = readLinuxProcArgv(procDir, statInfo.ppid, readFile)
+						if (
+							parentArgv.length > 0
+							&& !DAEMON_CMD_PATTERN.test(parentArgv.join(' '))
+							&& !parentArgv.some(arg => ELECTRON_SUBPROCESS_FLAG_RE.test(arg))
+							&& LINUX_DSH_BASENAME_RE.test(posix.basename(parentArgv[0]))
+							&& checkAliveAndTrackCache(statInfo.ppid)
+						) {
+							return { running: true, pid: statInfo.ppid, source: 'status-json-parent' }
+						}
+						cursor = statInfo.ppid
 					}
-					cursor = info.ppid
+				}
+				if (platform !== 'win32' || !info.isSubprocess) {
+					return { running: true, pid: statusPid, source: 'status-json' }
+				}
+				if (!winFallbackSubprocess) {
+					winFallbackSubprocess = { pid: statusPid, source: 'status-json' }
 				}
 			}
-			return { running: true, pid: statusPid, source: 'status-json' }
 		}
 	}
 
@@ -510,26 +575,27 @@ export async function probeDshProcess({
 			const { stdout } = await execFileAsync(runExecFile, 'pgrep', ['-x', MAC_DSH_APP_NAME])
 			const pids = stdout.split(/\s+/).map(v => Number(v)).filter(isCandidate)
 			for (const pid of pids) {
-				if (await isDaemonCommandLine(pid)) continue
+				if ((await inspectPidCommandLine(pid)).isDaemon) continue
 				return { running: true, pid, source: 'pgrep' }
 			}
 		} catch { /* not running or pgrep unavailable */ }
 	} else if (platform === 'win32') {
 		try {
-			const { stdout } = await execFileAsync(
+			const { mainPids, subPids } = await listWin32DshProcesses({
+				selfPid,
 				runExecFile,
-				'tasklist',
-				['/FI', 'IMAGENAME eq DeepSeek Harness.exe', '/FO', 'CSV', '/NH'],
-			)
-			for (const line of stdout.split(/\r?\n/)) {
-				if (!/DeepSeek Harness\.exe/i.test(line)) continue
-				const match = line.match(/"[^"]+","(\d+)"/)
-				const pid = match ? Number(match[1]) : null
-				if (pid !== null && !isCandidate(pid)) continue
-				if (pid !== null && await isDaemonCommandLine(pid)) continue
-				return { running: true, pid: isCandidate(pid) ? pid : null, source: 'tasklist' }
+				inspectPid: inspectPidCommandLine,
+			})
+			if (mainPids.length > 0) {
+				return { running: true, pid: mainPids[0], source: 'tasklist' }
+			}
+			if (subPids.length > 0) {
+				return { running: true, pid: subPids[0], source: 'tasklist' }
 			}
 		} catch { /* not running or tasklist unavailable */ }
+		if (winFallbackSubprocess) {
+			return { running: true, pid: winFallbackSubprocess.pid, source: winFallbackSubprocess.source }
+		}
 	} else {
 		let scannedProc = false
 		try {
@@ -869,12 +935,14 @@ export function openDsh(options = {}) {
 export async function stopDsh({
 	platform = process.platform,
 	pid = null,
+	selfPid = process.pid,
 	markerFile = null,
 	statusFile = null,
 	probeProcess = probeDshProcess,
 	killImpl = (target, sig) => process.kill(target, sig),
 	runExecFile = execFile,
 	isPidAlive = defaultIsPidAlive,
+	exists = existsSync,
 	timeoutMs = 8000,
 	reason = 'dsh-quit',
 } = {}) {
@@ -888,9 +956,69 @@ export async function stopDsh({
 		} catch { /* ignore probe failure */ }
 	}
 
+	let winMainPids = []
+	let winSubPids = []
+	if (platform === 'win32') {
+		try {
+			const discovered = await listWin32DshProcesses({ selfPid, runExecFile, exists })
+			winMainPids = discovered.mainPids
+			winSubPids = discovered.subPids
+			if (!targetPid && winMainPids.length > 0) {
+				targetPid = winMainPids[0]
+			} else if (!targetPid && winSubPids.length > 0) {
+				targetPid = winSubPids[0]
+			}
+		} catch { /* fall through to explicit pid or legacy fallback */ }
+	}
+
 	// Always write clean-stop marker BEFORE terminating so daemon never treats it as a crash.
 	if (markerFile) {
 		writeShutdownMarker(markerFile, { kind: 'dsh-quit', pid: targetPid, reason })
+	}
+
+	if (platform === 'win32' && (winMainPids.length > 0 || winSubPids.length > 0 || targetPid)) {
+		const trackedPids = new Set([...winMainPids, ...winSubPids])
+		if (trackedPids.size === 0 && Number.isInteger(targetPid) && targetPid > 0 && targetPid !== selfPid) {
+			trackedPids.add(targetPid)
+		}
+		const hasNativeHelper = exists(WIN_NATIVE_HELPER)
+		const gracefulTargets = winMainPids.length > 0 ? winMainPids : [...trackedPids]
+		for (const p of gracefulTargets) {
+			try {
+				if (hasNativeHelper) {
+					await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--stop-process', '--pid', String(p)])
+				} else {
+					killImpl(p, 'SIGTERM')
+				}
+			} catch { /* ignore individual stop errors; loop below verifies exit */ }
+		}
+
+		const gracefulMs = Math.min(timeoutMs, 6000)
+		const deadline = Date.now() + gracefulMs
+		while (Date.now() < deadline) {
+			const remaining = [...trackedPids].filter(p => isPidAlive(p))
+			if (remaining.length === 0) return { ok: true, waited: true, clean: true }
+			await new Promise(resolve => setTimeout(resolve, 150))
+		}
+
+		// Force-stop ONLY verified non-daemon DSH PIDs that lingered past graceful shutdown.
+		let remaining = [...trackedPids].filter(p => isPidAlive(p))
+		for (const p of remaining) {
+			try {
+				if (hasNativeHelper) {
+					await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--stop-process', '--pid', String(p), '--force'])
+				} else {
+					killImpl(p, 'SIGTERM')
+				}
+			} catch { /* ignore */ }
+		}
+		const killDeadline = Date.now() + 2000
+		while (Date.now() < killDeadline) {
+			remaining = [...trackedPids].filter(p => isPidAlive(p))
+			if (remaining.length === 0) return { ok: true, waited: true, clean: false, forcedKill: true }
+			await new Promise(resolve => setTimeout(resolve, 100))
+		}
+		return { ok: false, waited: true, clean: false, error: 'stop-timeout' }
 	}
 
 	let quitError = null
@@ -919,7 +1047,7 @@ export async function stopDsh({
 		}
 	} else if (platform === 'win32') {
 		try {
-			if (existsSync(WIN_NATIVE_HELPER)) {
+			if (exists(WIN_NATIVE_HELPER)) {
 				await execFileAsync(runExecFile, WIN_NATIVE_HELPER, ['--stop-process', '--name', 'DeepSeek Harness.exe'])
 			} else {
 				await execFileAsync(runExecFile, 'taskkill', ['/IM', 'DeepSeek Harness.exe'])

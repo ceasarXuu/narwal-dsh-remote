@@ -514,20 +514,32 @@ export class NarwalDaemon {
 	async #startStandbyUnlocked() {
 		if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning || this.clock() < this.launchCooldownUntil) return
 		if (!this.standbyServer) {
-			try {
-				this.standbyServer = await this.standbyFactory({
-					profileDir: this.paths.profileHome,
-					host: this.standbyHost,
-					port: this.bridgePort,
-					version: this.version,
-					clock: this.clock,
-					onWake: meta => this.handleWake(meta),
-					logger: this.logger,
-				})
-			} catch (error) {
-				this.standbyServer = null
-				const code = error?.code ?? error?.message ?? 'unknown'
-				this.logger.warn(`standby server failed to bind ${this.standbyHost}:${this.bridgePort} (${code})`)
+			const maxBindAttempts = 4
+			for (let attempt = 1; attempt <= maxBindAttempts; attempt += 1) {
+				if (!this.enableStandby || this.stopping || this.launching || this.lastProbe.dshRunning || this.clock() < this.launchCooldownUntil) {
+					break
+				}
+				try {
+					this.standbyServer = await this.standbyFactory({
+						profileDir: this.paths.profileHome,
+						host: this.standbyHost,
+						port: this.bridgePort,
+						version: this.version,
+						clock: this.clock,
+						onWake: meta => this.handleWake(meta),
+						logger: this.logger,
+					})
+					break
+				} catch (error) {
+					this.standbyServer = null
+					const code = error?.code ?? error?.message ?? 'unknown'
+					if (code === 'EADDRINUSE' && attempt < maxBindAttempts) {
+						await new Promise(resolve => setTimeout(resolve, 350))
+						continue
+					}
+					this.logger.warn(`standby server failed to bind ${this.standbyHost}:${this.bridgePort} (${code})`)
+					break
+				}
 			}
 		}
 		if (!this.relayStandby) {
