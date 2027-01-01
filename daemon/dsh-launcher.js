@@ -723,6 +723,44 @@ export async function probePluginHealth({
 	}
 }
 
+export async function notifyPluginWake({
+	port = DEFAULT_BRIDGE_PORT,
+	fetchImpl = globalThis.fetch,
+	timeoutMs = 3_000,
+	source = 'system-wake',
+} = {}) {
+	if (typeof fetchImpl !== 'function') {
+		return { ok: false, error: 'fetch-unavailable' }
+	}
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	timer.unref?.()
+	try {
+		const response = await fetchImpl(`http://127.0.0.1:${port}/daemon/system-wake`, {
+			method: 'POST',
+			headers: {
+				'content-type': 'application/json',
+				accept: 'application/json',
+			},
+			body: JSON.stringify({ source }),
+			signal: controller.signal,
+		})
+		if (!response.ok) {
+			await response.body?.cancel?.().catch(() => {})
+			return { ok: false, httpStatus: response.status, error: `http-${response.status}` }
+		}
+		const payload = await response.json().catch(() => ({}))
+		return { ok: true, ...(payload && typeof payload === 'object' ? payload : {}) }
+	} catch (error) {
+		return {
+			ok: false,
+			error: String(error?.name === 'AbortError' ? 'timeout' : (error?.message ?? error)),
+		}
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
 export function buildLaunchCommand({ platform = process.platform, appPath, bundleId = MAC_DSH_BUNDLE_ID, background = false } = {}) {
 	if (platform === 'darwin') {
 		const args = []

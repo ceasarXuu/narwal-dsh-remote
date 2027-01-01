@@ -385,7 +385,7 @@ export async function handlePanelRequest(bridge, req, res) {
 	const origin = req.headers.origin
 	const localWebPanel = localPanel && isLocalWebPanel(bridge, origin)
 	/* CORS: 面板跨端口号取路由；/device-name、/local-web 与 /daemon 仅对同源 DSH 面板（含 OPTIONS 预检）放行 CORS。 */
-	const strictPanelRoute = url.pathname === '/device-name' || url.pathname === '/local-web' || url.pathname === '/daemon'
+	const strictPanelRoute = url.pathname === '/device-name' || url.pathname === '/local-web' || url.pathname === '/daemon' || url.pathname === '/daemon/system-wake'
 	const corsHeaders = {}
 	const originAllowed = typeof origin === 'string' && (strictPanelRoute
 		? localWebPanel
@@ -414,6 +414,13 @@ export async function handlePanelRequest(bridge, req, res) {
 			if (!res.headersSent) replyJson(res, { ...corsHeaders, 'cache-control': 'no-store' }, { ok: false, error: 'relay-access-failed' }, 503)
 		}
 		return
+	}
+	if (url.pathname === '/daemon/system-wake') {
+		const noStore = { ...corsHeaders, 'cache-control': 'no-store' }
+		if (!localWebPanel) return res.writeHead(403, noStore).end()
+		if (req.method !== 'POST') return res.writeHead(405, noStore).end()
+		const result = bridge.relayV2?.reconnectDialers?.() ?? { ok: true, reconnected: 0, probed: 0, started: 0 }
+		return replyJson(res, noStore, { ok: true, ...result })
 	}
 	if (url.pathname === '/daemon') {
 		if (!localWebPanel) return res.writeHead(403, { ...corsHeaders, 'cache-control': 'no-store' }).end()

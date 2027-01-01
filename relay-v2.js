@@ -574,6 +574,14 @@ export class RelayV2 {
 		}
 	}
 
+	/** 系统唤醒后立即重连所有非终态拨号链并探测可能半开的活跃会话。 */
+	reconnectDialers() {
+		if (this.closed || !this.converged) {
+			return { ok: true, reconnected: 0, probed: 0, started: 0 }
+		}
+		return this.dialer?.reconnectAll?.() ?? { ok: true, reconnected: 0, probed: 0, started: 0 }
+	}
+
 	async revoke(id) {
 		// 入口立即进入内存撤销闸门并持续到配对删除完毕，消除入队前直连重连窗口。
 		this.revoking.add(id)

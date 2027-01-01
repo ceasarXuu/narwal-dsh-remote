@@ -130,7 +130,18 @@ export class RelayDialer {
 		if (existing && !existing.terminal && nextKey && existing.targetKey === nextKey) return
 		if (existing) this.stop(record.id)
 		if (!target) return
-		const entry = { attempts: 0, socket: null, timer: null, healthy: null, terminal: false, targetKey: nextKey }
+		const entry = {
+			attempts: 0,
+			socket: null,
+			timer: null,
+			healthy: null,
+			terminal: false,
+			targetKey: nextKey,
+			activated: false,
+			quickReconnect: false,
+			dialNow: null,
+			cancelProbe: null,
+		}
 		this.entries.set(record.id, entry)
 		const retry = ({ quick = false, retryAfterMs = 0 } = {}) => {
 			if (this.closed || entry.terminal || entry.timer) return
@@ -160,6 +171,8 @@ export class RelayDialer {
 				return
 			}
 			entry.targetKey = dialTargetKey(target)
+			entry.activated = false
+			entry.quickReconnect = false
 			let socket
 			try {
 				socket = new this.bridge.deps.WS(target.url, {
@@ -192,18 +205,115 @@ export class RelayDialer {
 				try {
 					this.accept(socket, 'session', record, 'relay', () => {
 						activated = true
+						entry.activated = true
 						entry.attempts = 0
 					})
 				} catch { socket.terminate() }
 			})
 			socket.once('close', (code, reason) => {
 				if (entry.healthy) this.cancel(entry.healthy)
-				entry.socket = null
+				entry.healthy = null
+				const quickWake = entry.quickReconnect
+				if (entry.socket === socket) {
+					entry.cancelProbe?.()
+					entry.socket = null
+					entry.activated = false
+					entry.quickReconnect = false
+				}
 				if ((code === 4003 || code === 4005) && !target.pendingUnlock) entry.terminal = true
-				retry({ quick: activated || code === 1000 || (code === 4000 && reason?.toString() === 'peer_left'), retryAfterMs })
+				retry({ quick: activated || quickWake || code === 1000 || (code === 4000 && reason?.toString() === 'peer_left'), retryAfterMs })
 			})
 		}
+		entry.dialNow = dial
 		dial()
+	}
+
+	/**
+	 * 系统唤醒后立即恢复所有非终态拨号链：
+	 * - 正在退避等待的链：取消退避计时器并立刻重拨；
+	 * - 尚未完成激活（waiting/connecting）的 socket：直接断开以触发快速重连；
+	 * - 已激活的活跃会话：发送单次 WS ping 探测，收到 pong/message/close 则保留，超时则断开重连；
+	 * - 尚未建立拨号链的已配对设备：补齐启动。
+	 */
+	reconnectAll({ probeTimeoutMs = 3_000 } = {}) {
+		if (this.closed || !this.#allowed()) {
+			return { ok: true, reconnected: 0, probed: 0, started: 0 }
+		}
+		let reconnected = 0
+		let probed = 0
+		let started = 0
+		for (const entry of [...this.entries.values()]) {
+			if (entry.terminal) continue
+			entry.attempts = 0
+			if (entry.timer !== null) {
+				this.cancel(entry.timer)
+				entry.timer = null
+				entry.cancelProbe?.()
+				entry.dialNow?.()
+				reconnected += 1
+				continue
+			}
+			const socket = entry.socket
+			if (!socket) continue
+			if (!entry.activated) {
+				entry.cancelProbe?.()
+				entry.quickReconnect = true
+				try { socket.terminate() } catch { /* already gone */ }
+				reconnected += 1
+				continue
+			}
+			if (typeof socket.ping === 'function' && socket.readyState === 1) {
+				entry.cancelProbe?.()
+				let settled = false
+				let timer = null
+				const off = (event, handler) => {
+					if (typeof socket.off === 'function') socket.off(event, handler)
+					else if (typeof socket.removeListener === 'function') socket.removeListener(event, handler)
+				}
+				const onAlive = () => cleanup()
+				const cleanup = () => {
+					if (settled) return
+					settled = true
+					if (timer !== null) {
+						this.cancel(timer)
+						timer = null
+					}
+					off('pong', onAlive)
+					off('message', onAlive)
+					off('close', onAlive)
+					if (entry.cancelProbe === cleanup) entry.cancelProbe = null
+				}
+				entry.cancelProbe = cleanup
+				socket.on('pong', onAlive)
+				socket.on('message', onAlive)
+				socket.once('close', onAlive)
+				timer = this.schedule(() => {
+					if (settled) return
+					cleanup()
+					if (this.closed || entry.terminal || entry.socket !== socket) return
+					entry.quickReconnect = true
+					try { socket.terminate() } catch { /* already gone */ }
+				}, probeTimeoutMs)
+				timer?.unref?.()
+				try {
+					socket.ping()
+				} catch {
+					cleanup()
+					if (!this.closed && !entry.terminal && entry.socket === socket) {
+						entry.quickReconnect = true
+						try { socket.terminate() } catch { /* already gone */ }
+					}
+				}
+				probed += 1
+			}
+		}
+		for (const record of this.#pairings()?.list?.() ?? []) {
+			if (!record?.id || !record.phoneKey || this.entries.has(record.id)) continue
+			const before = this.entries.size
+			this.start(record)
+			if (this.entries.has(record.id) && this.entries.size > before) started += 1
+		}
+		return { ok: true, reconnected, probed, started }
 	}
 
 	/** 停止单个设备的拨号链并清掉已排队的重试（`stopAll()` 只是遍历它）。 */
@@ -213,6 +323,7 @@ export class RelayDialer {
 		this.entries.delete(id)
 		entry.terminal = true
 		entry.delay = undefined
+		entry.cancelProbe?.()
 		if (entry.timer !== null) this.cancel(entry.timer)
 		if (entry.healthy) this.cancel(entry.healthy)
 		entry.timer = null

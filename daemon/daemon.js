@@ -11,6 +11,7 @@ import {
 	defaultIsPidAlive,
 	launchDsh,
 	LINUX_GUI_ENV_KEYS,
+	notifyPluginWake,
 	openDsh,
 	probeDshProcess,
 	probePluginHealth,
@@ -92,6 +93,10 @@ export function createDefaultLauncher({
 			statusFile: paths.pluginStatusFile,
 			markerFile: paths.shutdownMarkerFile,
 			reason,
+		}),
+		notifyPluginWake: ({ source = 'system-wake' } = {}) => notifyPluginWake({
+			port: bridgePort,
+			source,
 		}),
 		isPidAlive: defaultIsPidAlive,
 	}
@@ -406,11 +411,23 @@ export class NarwalDaemon {
 		this.sleepGuard?.refresh?.()
 		const relayReconnected = Boolean(this.relayStandby?.active && this.relayStandby.reconnectNow?.())
 		await this.tick()
+		let pluginWake = null
+		if (this.lastProbe.dshRunning) {
+			try {
+				pluginWake = (await this.launcher.notifyPluginWake?.({ source })) ?? null
+			} catch (error) {
+				pluginWake = { ok: false, error: String(error?.message ?? error) }
+			}
+			if (pluginWake && pluginWake.ok === false) {
+				this.logger.warn(`plugin wake notify failed (${pluginWake.error ?? 'unknown'})`)
+			}
+		}
 		if (this.started && !this.stopping) this.scheduleNextTick()
 		return {
 			ok: true,
 			source,
 			relayReconnected,
+			pluginWake,
 			sleepGuard: this.sleepGuardSnapshot(),
 		}
 	}
