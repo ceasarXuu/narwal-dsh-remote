@@ -16,9 +16,9 @@ function makeError(code, message) {
 	return err
 }
 
-test('package.json declares 0.6.51 and DSH <0.5.0-0 range for 0.4.0-alpha.2', () => {
+test('package.json declares 0.6.52 and DSH <0.5.0-0 range for 0.4.0-alpha.2', () => {
 	const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-	assert.equal(pkg.version, '0.6.51')
+	assert.equal(pkg.version, '0.6.52')
 	assert.equal(pkg.engines?.dsh, '>=0.2.1-rc.1 <0.5.0-0')
 	for (const dep of [
 		'@deepseek-ai/dsh-deepseek-auth',

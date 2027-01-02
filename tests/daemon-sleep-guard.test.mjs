@@ -335,3 +335,13 @@ test('dsh-launcher: discovers custom Windows DSH executable from persisted path 
 	assert.equal(fromPersisted.appPath, customWinExe)
 	assert.equal(fromPersisted.source, 'persisted')
 })
+
+test('sleep-guard: Windows native helper and PS1 fallback acquire PowerRequestExecutionRequired for Modern Standby S0', () => {
+	const cs = readFileSync(new URL('../daemon/tray-windows.cs', import.meta.url), 'utf8')
+	const ps1 = readFileSync(new URL('../daemon/sleep-guard-windows.ps1', import.meta.url), 'utf8')
+	for (const [label, src] of [['tray-windows.cs', cs], ['sleep-guard-windows.ps1', ps1]]) {
+		assert.match(src, /PowerCreateRequest/, `${label} must call PowerCreateRequest`)
+		assert.match(src, /PowerRequestExecutionRequired/, `${label} must hold PowerRequestExecutionRequired`)
+		assert.match(src, /PowerClearRequest/, `${label} must clear PowerRequest on battery/exit`)
+	}
+})

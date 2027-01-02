@@ -32,9 +32,43 @@ namespace NarwalTrayWin
     {
         public const uint ES_CONTINUOUS = 0x80000000;
         public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+        public const uint POWER_REQUEST_CONTEXT_VERSION = 0;
+        public const uint POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x1;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct REASON_CONTEXT
+        {
+            public uint Version;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.LPWStr)]
+            public string SimpleReasonString;
+        }
+
+        public enum POWER_REQUEST_TYPE : int
+        {
+            PowerRequestDisplayRequired = 0,
+            PowerRequestSystemRequired = 1,
+            PowerRequestAwayModeRequired = 2,
+            PowerRequestExecutionRequired = 3
+        }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint SetThreadExecutionState(uint esFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr PowerCreateRequest(ref REASON_CONTEXT Context);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PowerSetRequest(IntPtr PowerRequest, POWER_REQUEST_TYPE RequestType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool PowerClearRequest(IntPtr PowerRequest, POWER_REQUEST_TYPE RequestType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
@@ -166,6 +200,23 @@ namespace NarwalTrayWin
                 int.TryParse(rawPid, out parentPid);
             }
 
+            IntPtr powerReqHandle = IntPtr.Zero;
+            bool execReqHeld = false;
+            bool sysReqHeld = false;
+            try
+            {
+                NativeMethods.REASON_CONTEXT ctx = new NativeMethods.REASON_CONTEXT();
+                ctx.Version = NativeMethods.POWER_REQUEST_CONTEXT_VERSION;
+                ctx.Flags = NativeMethods.POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+                ctx.SimpleReasonString = "Keep DeepSeek Harness reachable on AC power";
+                IntPtr created = NativeMethods.PowerCreateRequest(ref ctx);
+                if (created != IntPtr.Zero && created != new IntPtr(-1))
+                {
+                    powerReqHandle = created;
+                }
+            }
+            catch { }
+
             Action updateAssertion = delegate
             {
                 try
@@ -173,10 +224,34 @@ namespace NarwalTrayWin
                     if (SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online)
                     {
                         NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS | NativeMethods.ES_SYSTEM_REQUIRED);
+                        if (powerReqHandle != IntPtr.Zero)
+                        {
+                            if (!execReqHeld)
+                            {
+                                execReqHeld = NativeMethods.PowerSetRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestExecutionRequired);
+                            }
+                            if (!sysReqHeld)
+                            {
+                                sysReqHeld = NativeMethods.PowerSetRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestSystemRequired);
+                            }
+                        }
                     }
                     else
                     {
                         NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS);
+                        if (powerReqHandle != IntPtr.Zero)
+                        {
+                            if (execReqHeld)
+                            {
+                                try { NativeMethods.PowerClearRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestExecutionRequired); } catch { }
+                                execReqHeld = false;
+                            }
+                            if (sysReqHeld)
+                            {
+                                try { NativeMethods.PowerClearRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestSystemRequired); } catch { }
+                                sysReqHeld = false;
+                            }
+                        }
                     }
                 }
                 catch { }
@@ -230,6 +305,21 @@ namespace NarwalTrayWin
             finally
             {
                 try { SystemEvents.PowerModeChanged -= handler; } catch { }
+                if (powerReqHandle != IntPtr.Zero)
+                {
+                    if (execReqHeld)
+                    {
+                        try { NativeMethods.PowerClearRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestExecutionRequired); } catch { }
+                        execReqHeld = false;
+                    }
+                    if (sysReqHeld)
+                    {
+                        try { NativeMethods.PowerClearRequest(powerReqHandle, NativeMethods.POWER_REQUEST_TYPE.PowerRequestSystemRequired); } catch { }
+                        sysReqHeld = false;
+                    }
+                    try { NativeMethods.CloseHandle(powerReqHandle); } catch { }
+                    powerReqHandle = IntPtr.Zero;
+                }
                 try { NativeMethods.SetThreadExecutionState(NativeMethods.ES_CONTINUOUS); } catch { }
             }
         }
